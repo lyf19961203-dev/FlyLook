@@ -1,5 +1,5 @@
-LIBRARY FlyPicture
+LIBRARY FlyLook
 EXPORTS
     DllGetClassObject PRIVATE
     DllCanUnloadNow PRIVATE
-    FlyPictureRenderPreviewW
+    FlyLookRenderPreviewW

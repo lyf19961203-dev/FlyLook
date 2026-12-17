@@ -1,4 +1,4 @@
-name: Build & Release Fly Picture
+name: Build & Release FlyLook
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version tag (e.g. v1.0.1)'
+        description: 'Release version tag (e.g. v1.2.0)'
         required: false
-        default: 'v1.0.1'
+        default: 'v1.2.0'
 
 permissions:
   contents: write
@@ -35,11 +35,11 @@ jobs:
           } elseif ("${{ inputs.version }}") {
             $v = "${{ inputs.version }}"
           } else {
-            $v = "v1.0.1"
+            $v = "v1.2.0"
           }
           "version=$v" >> $env:GITHUB_OUTPUT
 
-      - name: Build FlyPicture.dll, FlyPicture.exe and ZIP package
+      - name: Build FlyLook.dll, FlyLook.exe and ZIP package
         shell: pwsh
         run: |
           .\scripts\build.ps1 -Version "${{ steps.ver.outputs.version }}"
@@ -48,7 +48,7 @@ jobs:
         shell: pwsh
         run: |
           $ver = "${{ steps.ver.outputs.version }}"
-          $zip = "dist/FlyPicture-$ver-win64.zip"
+          $zip = "dist/FlyLook-$ver-win64.zip"
           $sha = (Get-FileHash $zip -Algorithm SHA256).Hash
           $sizeKB = [math]::Round((Get-Item $zip).Length / 1KB, 1)
 
@@ -64,20 +64,20 @@ jobs:
 
           | 文件 | 大小 | SHA-256 |
           | :--- | :---: | :--- |
-          | ``FlyPicture-$ver-win64.zip`` | ``$sizeKB KB`` | ``$sha`` |
+          | ``FlyLook-$ver-win64.zip`` | ``$sizeKB KB`` | ``$sha`` |
           "@
           Set-Content -Path "build/release_body.md" -Value ($notes.TrimEnd() + "`n" + $footer) -Encoding UTF8
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: FlyPicture-${{ steps.ver.outputs.version }}-win64
-          path: dist/FlyPicture-${{ steps.ver.outputs.version }}-win64.zip
+          name: FlyLook-${{ steps.ver.outputs.version }}-win64
+          path: dist/FlyLook-${{ steps.ver.outputs.version }}-win64.zip
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          name: Fly Picture ${{ steps.ver.outputs.version }}
+          name: FlyLook ${{ steps.ver.outputs.version }}
           body_path: build/release_body.md
-          files: dist/FlyPicture-${{ steps.ver.outputs.version }}-win64.zip
+          files: dist/FlyLook-${{ steps.ver.outputs.version }}-win64.zip

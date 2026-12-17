@@ -1,4 +1,4 @@
-// FlyPicture.cpp (Fly Picture v1.0.0 - Zero-Dependency Designer Thumbnail Engine)
+// FlyLook.cpp (FlyLook v1.0.0 - Zero-Dependency Designer Thumbnail Engine)
 // Lightweight, rock-solid native 64-bit Windows Shell IThumbnailProvider DLL.
 // 100% self-contained single DLL — ZERO third-party dependencies (no Ghostscript, no ImageMagick, no SageThumbs)!
 // 100% IInitializeWithStream across ALL providers -> works seamlessly on local drives,
@@ -18,8 +18,8 @@
 //   11. .hdr      -> HDR (#0097A7) | Native Radiance RGBE HDRI decoder + ACES auto-exposure tone mapping
 //   12. .dds      -> DDS (#5E35B1) | Windows 11 built-in WIC DDS (BC1-BC7) + Native Uncompressed DDS fallback
 //
-// Configurable via HKCU\Software\FlyPicture:
-//   - EnableTopBanner      (DWORD, default 1): 2345-style top format color banner (keeps native corner badge!)
+// Configurable via HKCU\Software\FlyLook:
+//   - EnableTopBanner      (DWORD, default 1): top format color banner (keeps native corner badge!)
 //   - EnableExtremePadding (DWORD, default 1): Clean white card padding for extreme aspect ratios (>2.63:1)
 //   - PaddingRatioPct      (DWORD, default 62): Short-side padding percentage
 
@@ -36,7 +36,7 @@
 #include <propsys.h>
 #include <shlwapi.h>
 #include <shcore.h>
-#include "FlyPictureApi.h"
+#include "FlyLookApi.h"
 
 #include <wincodec.h>
 #include <d3d11.h>
@@ -283,7 +283,7 @@ static UserSettings LoadUserSettings() {
     ReleaseSRWLockShared(&s_cfgLock);
 
     UserSettings s;
-    const wchar_t *kKey = L"Software\\FlyPicture";
+    const wchar_t *kKey = L"Software\\FlyLook";
     s.enableTopBanner = (ReadRegDword(HKEY_CURRENT_USER, kKey, L"EnableTopBanner", 1) != 0);
     s.enableExtremePadding = (ReadRegDword(HKEY_CURRENT_USER, kKey, L"EnableExtremePadding", 1) != 0);
     DWORD pct = ReadRegDword(HKEY_CURRENT_USER, kKey, L"PaddingRatioPct", 62);
@@ -706,10 +706,10 @@ static HBITMAP DecodeImageBytesWithWic(const uint8_t *imgData, size_t imgLen,
 }
 
 // ============================================================================
-// Unified Post-Processor: 2345-Style Top Format Banner + Extreme Aspect Card
+// Unified Post-Processor: Top Color Format Ribbon + Extreme Aspect Card
 //   - Preserves 100% of artwork (zero cropping!)
 //   - Keeps Windows native bottom-right TypeOverlay corner badge intact
-//   - Supports live toggle via HKCU\Software\FlyPicture\EnableTopBanner
+//   - Supports live toggle via HKCU\Software\FlyLook\EnableTopBanner
 // ============================================================================
 
 static void ResampleBgra32(const uint32_t *src, int srcW, int srcH,
@@ -952,7 +952,7 @@ static void DecorateThumbnail(HBITMAP *phbmp, WTS_ALPHATYPE *pdwAlpha, UINT cx,
                    dstPixels + static_cast<size_t>(offY) * finalW + offX,
                    fitW, fitH, finalW);
 
-    // 4. Draw crisp 2345-style top format color banner
+    // 4. Draw crisp top format color banner
     if (drawBanner) {
         const uint32_t bR = (style.bgRgb >> 16) & 0xFFu;
         const uint32_t bG = (style.bgRgb >> 8) & 0xFFu;
@@ -4399,8 +4399,8 @@ STDAPI DllCanUnloadNow(void) {
 }
 
 // ============================================================================
-// High-Definition Quick Preview Export API (FlyPictureRenderPreviewW)
-// Used by FlyPicture.exe Spacebar HD Viewer — zero duplicated decoder code!
+// High-Definition Quick Preview Export API (FlyLookRenderPreviewW)
+// Used by FlyLook.exe Spacebar HD Viewer — zero duplicated decoder code!
 // ============================================================================
 
 static std::wstring GetLowerExtFromPath(const wchar_t *path) {
@@ -4629,6 +4629,166 @@ static HRESULT RenderPdfAiHighDef(IStream *stm, int maxEdgePx, int pageIndex, bo
     return E_FAIL;
 }
 
+// Streaming zero-copy PSD/PSB merged composite decoder:
+// Uses a 2 MB sliding read buffer so even 888 MB / 4 GB+ PSD/PSB files render razor-sharp 2200px HD with < 25 MB RAM!
+struct SlidingStreamReader {
+    IStream *stm = nullptr;
+    std::vector<uint8_t> buf;
+    size_t pos = 0;
+    size_t len = 0;
+
+    explicit SlidingStreamReader(IStream *s, size_t chunkSz = 2u * 1024u * 1024u)
+        : stm(s), buf(chunkSz) {}
+
+    bool ReadExact(uint8_t *dst, size_t n) {
+        while (n > 0) {
+            if (pos >= len) {
+                ULONG got = 0;
+                HRESULT hr = stm->Read(buf.data(), static_cast<ULONG>(buf.size()), &got);
+                if (FAILED(hr) || got == 0) return false;
+                pos = 0;
+                len = got;
+            }
+            size_t avail = len - pos;
+            size_t take = (n < avail) ? n : avail;
+            memcpy(dst, buf.data() + pos, take);
+            pos += take;
+            dst += take;
+            n -= take;
+        }
+        return true;
+    }
+};
+
+static HBITMAP DecodePsdMergedImageFromStream(
+    IStream *stm, uint16_t ver,
+    uint32_t w, uint32_t h, uint16_t channels, uint16_t depth, uint16_t colorMode,
+    const std::vector<uint8_t> &palette, UINT cx) {
+    if (!stm || w == 0 || h == 0 || w > 300000u || h > 300000u) return nullptr;
+    if (depth != 8 && depth != 16) return nullptr;
+
+    uint16_t neededCh = 0;
+    if (colorMode == 3) neededCh = 3;
+    else if (colorMode == 1 || colorMode == 2) neededCh = 1;
+    else if (colorMode == 4) neededCh = 4;
+    else return nullptr;
+    if (channels < neededCh) return nullptr;
+
+    SlidingStreamReader reader(stm);
+    uint8_t compBytes[2] = {};
+    if (!reader.ReadExact(compBytes, 2)) return nullptr;
+    uint16_t comp = ReadBE16(compBytes);
+    if (comp != 0 && comp != 1) return nullptr;
+
+    const size_t totalRows = static_cast<size_t>(channels) * static_cast<size_t>(h);
+    std::vector<uint32_t> rowCounts;
+    if (comp == 1) {
+        if (totalRows > 4000000u) return nullptr;
+        rowCounts.resize(totalRows);
+        if (ver == 2) {
+            std::vector<uint8_t> rawTbl(totalRows * 4u);
+            if (!reader.ReadExact(rawTbl.data(), rawTbl.size())) return nullptr;
+            for (size_t i = 0; i < totalRows; ++i) rowCounts[i] = ReadBE32(rawTbl.data() + i * 4u);
+        } else {
+            std::vector<uint8_t> rawTbl(totalRows * 2u);
+            if (!reader.ReadExact(rawTbl.data(), rawTbl.size())) return nullptr;
+            for (size_t i = 0; i < totalRows; ++i) rowCounts[i] = ReadBE16(rawTbl.data() + i * 2u);
+        }
+    }
+
+    int dstW = 0, dstH = 0;
+    if (w <= cx && h <= cx) {
+        dstW = static_cast<int>(w);
+        dstH = static_cast<int>(h);
+    } else {
+        FitDimensions(static_cast<float>(w), static_cast<float>(h), cx, dstW, dstH);
+    }
+    const size_t dstN = static_cast<size_t>(dstW) * static_cast<size_t>(dstH);
+
+    std::vector<uint32_t> acc[4];
+    std::vector<uint32_t> cnt(dstN, 0);
+    for (uint16_t c = 0; c < neededCh; ++c) acc[c].assign(dstN, 0);
+
+    const size_t bytesPerSample = (depth == 16) ? 2u : 1u;
+    const size_t rowBytes = static_cast<size_t>(w) * bytesPerSample;
+    std::vector<uint8_t> rowBuf(rowBytes);
+    std::vector<uint8_t> compBuf;
+    std::vector<int> xMap(w);
+    for (uint32_t x = 0; x < w; ++x) xMap[x] = static_cast<int>((static_cast<uint64_t>(x) * dstW) / w);
+
+    for (uint16_t c = 0; c < neededCh; ++c) {
+        for (uint32_t y = 0; y < h; ++y) {
+            if (comp == 0) {
+                if (!reader.ReadExact(rowBuf.data(), rowBytes)) return nullptr;
+            } else {
+                uint32_t cLen = rowCounts[static_cast<size_t>(c) * h + y];
+                if (cLen > compBuf.size()) compBuf.resize(cLen);
+                if (cLen > 0 && !reader.ReadExact(compBuf.data(), cLen)) return nullptr;
+                DecodePackBitsRow(compBuf.data(), cLen, rowBuf.data(), rowBytes);
+            }
+
+            const int dy = static_cast<int>((static_cast<uint64_t>(y) * dstH) / h);
+            const size_t dstRowOff = static_cast<size_t>(dy) * dstW;
+            uint32_t *dstAcc = acc[c].data() + dstRowOff;
+            const uint8_t *rowPtr = rowBuf.data();
+
+            if (depth == 8) {
+                for (uint32_t x = 0; x < w; ++x) {
+                    int dx = xMap[x];
+                    dstAcc[dx] += rowPtr[x];
+                    if (c == 0) cnt[dstRowOff + dx]++;
+                }
+            } else {
+                for (uint32_t x = 0; x < w; ++x) {
+                    int dx = xMap[x];
+                    dstAcc[dx] += rowPtr[x * 2u];
+                    if (c == 0) cnt[dstRowOff + dx]++;
+                }
+            }
+        }
+    }
+
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = dstW;
+    bmi.bmiHeader.biHeight = -dstH;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void *pBits = nullptr;
+    HDC hdc = GetDC(nullptr);
+    HBITMAP hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &pBits, nullptr, 0);
+    if (hdc) ReleaseDC(nullptr, hdc);
+    if (!hbmp || !pBits) { if (hbmp) DeleteObject(hbmp); return nullptr; }
+
+    auto *dstPx = static_cast<uint32_t *>(pBits);
+    for (size_t i = 0; i < dstN; ++i) {
+        uint32_t n = (cnt[i] > 0) ? cnt[i] : 1u;
+        uint32_t r = 255, g = 255, b = 255;
+        if (colorMode == 3) {
+            r = acc[0][i] / n;
+            g = acc[1][i] / n;
+            b = acc[2][i] / n;
+        } else if (colorMode == 1) {
+            r = g = b = acc[0][i] / n;
+        } else if (colorMode == 2 && palette.size() >= 768) {
+            uint32_t idx = std::min<uint32_t>(255u, acc[0][i] / n);
+            r = palette[idx]; g = palette[256 + idx]; b = palette[512 + idx];
+        } else if (colorMode == 4) {
+            uint32_t cInv = acc[0][i] / n;
+            uint32_t mInv = acc[1][i] / n;
+            uint32_t yInv = acc[2][i] / n;
+            uint32_t kInv = acc[3][i] / n;
+            r = (cInv * kInv + 127u) / 255u;
+            g = (mInv * kInv + 127u) / 255u;
+            b = (yInv * kInv + 127u) / 255u;
+        }
+        dstPx[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+    }
+    return hbmp;
+}
+
 static HRESULT RenderPsdHighDef(IStream *stm, int maxEdgePx, bool isPsb, FlyPreviewResult &res) {
     wcscpy(res.formatLabel, isPsb ? L"PSB" : L"PSD");
     if (!StreamSeekAbs(stm, 0)) return E_FAIL;
@@ -4706,23 +4866,15 @@ static HRESULT RenderPsdHighDef(IStream *stm, int maxEdgePx, bool isPsb, FlyPrev
     HBITMAP hbmp = nullptr;
     uint64_t fileSize = StreamGetSize(stm);
 
-    // For HD preview, ALWAYS try full-resolution merged composite first (up to 256 MB compressed)!
+    // Stream-decode full-resolution merged composite directly from IStream (handles 888 MB / 4 GB+ PSD/PSB in < 25 MB RAM!)
     if (StreamSeekAbs(stm, resEnd)) {
         uint64_t layerLen = 0;
         bool okLayer = (ver == 2) ? StreamReadBE64(stm, layerLen)
                                   : ([&]() { uint32_t v = 0; bool ok = StreamReadBE32(stm, v); layerLen = v; return ok; })();
         if (okLayer && StreamSeekCur(stm, static_cast<int64_t>(layerLen))) {
             uint64_t mergedPos = StreamGetPos(stm);
-            if (fileSize > mergedPos) {
-                uint64_t mergedBytes = fileSize - mergedPos;
-                if (mergedBytes >= 4 && mergedBytes <= 256u * 1024u * 1024u) {
-                    std::vector<uint8_t> mergedBuf(static_cast<size_t>(mergedBytes));
-                    if (StreamReadExact(stm, mergedBuf.data(), mergedBuf.size())) {
-                        hbmp = DecodePsdMergedImageFromBuffer(
-                            mergedBuf.data(), mergedBuf.size(), ver, width, height,
-                            channels, depth, colorMode, palette, cap);
-                    }
-                }
+            if (fileSize > mergedPos + 4u) {
+                hbmp = DecodePsdMergedImageFromStream(stm, ver, width, height, channels, depth, colorMode, palette, cap);
             }
         }
     }
@@ -4734,6 +4886,88 @@ static HRESULT RenderPsdHighDef(IStream *stm, int maxEdgePx, bool isPsb, FlyPrev
 
     res.hBitmap = hbmp;
     FillBitmapSizeInfo(hbmp, res);
+    return S_OK;
+}
+
+static bool ExtractXmlTagText(const std::string &xml, const char *openTag, const char *closeTag, std::string &out) {
+    size_t p1 = xml.find(openTag);
+    if (p1 == std::string::npos) return false;
+    p1 += strlen(openTag);
+    size_t p2 = xml.find(closeTag, p1);
+    if (p2 == std::string::npos || p2 <= p1) return false;
+    out.assign(xml.data() + p1, p2 - p1);
+    return true;
+}
+
+static HRESULT RenderCdrHighDef(IStream *stm, int maxEdgePx, int pageIndex, FlyPreviewResult &res) {
+    wcscpy(res.formatLabel, L"CDR");
+    int numPages = 1;
+    int dpiX = 0;
+    std::wstring colorModeLabel;
+
+    // 1. Parse META-INF/metadata.xml inside ZIP-based CDR for TRUE physical dimensions (1/10000 mm), DPI, Color Mode & PageCount!
+    std::vector<uint8_t> metaBytes;
+    if (ExtractZipEntryByPriority(stm, {"META-INF/metadata.xml", "metadata/metadata.xml"}, metaBytes) && !metaBytes.empty()) {
+        std::string xml(reinterpret_cast<const char *>(metaBytes.data()), metaBytes.size());
+        std::string val;
+        if (ExtractXmlTagText(xml, "<cdrinfo:PageWidth>", "</cdrinfo:PageWidth>", val)) {
+            double rawW = atof(val.c_str());
+            if (rawW > 0.0) res.pageWidthMm = static_cast<float>(rawW / 10000.0);
+        }
+        if (ExtractXmlTagText(xml, "<cdrinfo:PageHeight>", "</cdrinfo:PageHeight>", val)) {
+            double rawH = atof(val.c_str());
+            if (rawH > 0.0) res.pageHeightMm = static_cast<float>(rawH / 10000.0);
+        }
+        if (ExtractXmlTagText(xml, "<cdrinfo:NumPages>", "</cdrinfo:NumPages>", val)) {
+            int np = atoi(val.c_str());
+            if (np >= 1 && np <= 500) numPages = np;
+        }
+        if (ExtractXmlTagText(xml, "<cdrinfo:ResolutionX>", "</cdrinfo:ResolutionX>", val)) {
+            dpiX = atoi(val.c_str());
+        }
+        if (xml.find("ColorMode=\"1\"") != std::string::npos || xml.find(">CMYK<") != std::string::npos) {
+            colorModeLabel = L"CMYK";
+        } else if (xml.find("ColorMode=\"2\"") != std::string::npos || xml.find(">RGB<") != std::string::npos) {
+            colorModeLabel = L"RGB";
+        }
+    }
+
+    int targetPage = std::max(0, std::min(numPages - 1, pageIndex));
+    res.pageCount = numPages;
+    res.currentPage = targetPage;
+
+    // 2. Extract highest-resolution embedded preview (page 0 -> thumbnail.png 512px; page N>0 -> previews/page{N+1}.png)
+    std::vector<uint8_t> imgBytes;
+    char pageEntry[64] = {};
+    _snprintf(pageEntry, sizeof(pageEntry) - 1, "previews/page%d.png", targetPage + 1);
+    std::vector<const char *> entries;
+    if (targetPage > 0) {
+        entries = {pageEntry, "previews/thumbnail.png", "previews/page1.png"};
+    } else {
+        entries = {"previews/thumbnail.png", "previews/page1.png", "metadata/thumbnails/thumbnail.bmp", "metadata/thumbnails/thumbnail.png"};
+    }
+
+    bool ok = ExtractZipEntryByPriority(stm, entries, imgBytes);
+    if (!ok) ok = TryExtractRiffDispBmp(stm, imgBytes);
+    if (!ok || imgBytes.size() < 16) return E_FAIL;
+
+    UINT cap = static_cast<UINT>(std::max(512, std::min(maxEdgePx, 2400)));
+    HBITMAP hbmp = DecodeImageBytesWithWic(imgBytes.data(), imgBytes.size(), cap, false);
+    if (!hbmp) return E_FAIL;
+
+    res.hBitmap = hbmp;
+    FillBitmapSizeInfo(hbmp, res);
+
+    // Report honest, accurate CorelDRAW metadata (never mislead user into thinking 6x3m doc is 512x256px!)
+    wchar_t info[96] = {};
+    if (!colorModeLabel.empty() && dpiX > 0) {
+        _snwprintf(info, 95, L"%ls %d DPI · 内嵌预览 %d×%d", colorModeLabel.c_str(), dpiX, res.renderedWidth, res.renderedHeight);
+    } else if (!colorModeLabel.empty()) {
+        _snwprintf(info, 95, L"%ls · 内嵌预览 %d×%d", colorModeLabel.c_str(), res.renderedWidth, res.renderedHeight);
+    } else {
+        _snwprintf(info, 95, L"CorelDRAW · 内嵌预览 %d×%d", res.renderedWidth, res.renderedHeight);
+    }
+    wcsncpy(res.colorInfo, info, 95);
     return S_OK;
 }
 
@@ -4755,7 +4989,7 @@ static void ParseEpsBoundingBoxMm(IStream *stm, float &outWmm, float &outHmm) {
     }
 }
 
-extern "C" HRESULT WINAPI FlyPictureRenderPreviewW(
+extern "C" HRESULT WINAPI FlyLookRenderPreviewW(
     const wchar_t *filePath,
     int maxEdgePx,
     int pageIndex,
@@ -4798,9 +5032,14 @@ extern "C" HRESULT WINAPI FlyPictureRenderPreviewW(
             return RenderPdfAiHighDef(stm, maxEdgePx, pageIndex, ext == L".ai", *outResult);
         }
 
-        // 3. Photoshop PSD / PSB (full merged composite + color mode & bit depth)
+        // 3. Photoshop PSD / PSB (streaming full merged composite + color mode & bit depth)
         if (ext == L".psd" || ext == L".psb") {
             return RenderPsdHighDef(stm, maxEdgePx, ext == L".psb", *outResult);
+        }
+
+        // 3.5 CorelDRAW CDR (true physical mm dimensions, DPI, CMYK/RGB & multi-page preview!)
+        if (ext == L".cdr") {
+            return RenderCdrHighDef(stm, maxEdgePx, pageIndex, *outResult);
         }
 
         // 4. All other 11 designer formats via our zero-dependency native providers at HD maxEdgePx

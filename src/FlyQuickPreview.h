@@ -1,10 +1,10 @@
 #pragma once
-// FlyQuickPreview.h — Fly Picture v1.1.0 Native Spacebar HD Quick Preview & System Tray Daemon
+// FlyQuickPreview.h — FlyLook v1.2.0 Native Spacebar HD Quick Preview & System Tray Daemon
 // Zero external dependencies (pure Win32 + COM IShellWindows + DWM + msimg32 AlphaBlend)
-// Supports: 15 designer formats + 14 raster image formats (via FlyPicture.dll HD export)
+// Supports: 15 designer formats + 14 raster image formats (via FlyLook.dll HD export)
 //           + UTF-8/16 text preview + sleek quick info card for folders/other files.
 
-#include "FlyPictureApi.h"
+#include "FlyLookApi.h"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -34,11 +34,11 @@ static void RefreshSystemThumbCache();
 
 namespace FlyPreview {
 
-static const wchar_t *kTrayMutexName  = L"Local\\FlyPictureQuickPreviewTrayMutex";
-static const wchar_t *kTrayWndClass   = L"FlyPictureTrayHostWindow";
-static const wchar_t *kViewerWndClass = L"FlyPictureQuickPreviewWindow";
+static const wchar_t *kTrayMutexName  = L"Local\\FlyLookQuickPreviewTrayMutex";
+static const wchar_t *kTrayWndClass   = L"FlyLookTrayHostWindow";
+static const wchar_t *kViewerWndClass = L"FlyLookQuickPreviewWindow";
 static const wchar_t *kRunRegKey      = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-static const wchar_t *kRunValueName   = L"FlyPictureTray";
+static const wchar_t *kRunValueName   = L"FlyLookTray";
 
 enum TrayMsg : UINT {
     WM_APP_TRAY_ICON      = WM_APP + 10,
@@ -130,19 +130,19 @@ static std::wstring FormatFileSizeW(uint64_t bytes) {
 // ============================================================================
 
 static HMODULE g_hRenderDll = nullptr;
-static PFN_FlyPictureRenderPreviewW g_pfnRenderPreview = nullptr;
+static PFN_FlyLookRenderPreviewW g_pfnRenderPreview = nullptr;
 
-static PFN_FlyPictureRenderPreviewW EnsureRenderDll() {
+static PFN_FlyLookRenderPreviewW EnsureRenderDll() {
     if (g_pfnRenderPreview) return g_pfnRenderPreview;
     std::wstring candidates[2] = {
-        GetExeDir() + L"\\FlyPicture.dll",
-        GetInstallDir() + L"\\FlyPicture.dll"
+        GetExeDir() + L"\\FlyLook.dll",
+        GetInstallDir() + L"\\FlyLook.dll"
     };
     for (const auto &p : candidates) {
         if (FileExists(p)) {
             HMODULE hm = LoadLibraryW(p.c_str());
             if (hm) {
-                auto pfn = reinterpret_cast<PFN_FlyPictureRenderPreviewW>(GetProcAddress(hm, "FlyPictureRenderPreviewW"));
+                auto pfn = reinterpret_cast<PFN_FlyLookRenderPreviewW>(GetProcAddress(hm, "FlyLookRenderPreviewW"));
                 if (pfn) {
                     g_hRenderDll = hm;
                     g_pfnRenderPreview = pfn;
@@ -474,7 +474,7 @@ static DWORD WINAPI PreviewRenderThreadProc(LPVOID param) {
     std::wstring ext = LowerExt(args->filePath);
 
     if (!res->isDirectory && IsVisualPreviewExt(ext)) {
-        PFN_FlyPictureRenderPreviewW pfn = EnsureRenderDll();
+        PFN_FlyLookRenderPreviewW pfn = EnsureRenderDll();
         if (pfn) {
             HRESULT hr = pfn(args->filePath.c_str(), args->maxEdgePx, args->pageIndex, &res->visual);
             if (SUCCEEDED(hr) && res->visual.hBitmap) {
@@ -485,7 +485,7 @@ static DWORD WINAPI PreviewRenderThreadProc(LPVOID param) {
             }
         } else {
             res->kind = PreviewContentKind::Error;
-            res->errText = L"未找到核心渲染引擎 FlyPicture.dll。";
+            res->errText = L"未找到核心渲染引擎 FlyLook.dll。";
         }
     } else if (!res->isDirectory && IsTextPreviewExt(ext)) {
         res->kind = PreviewContentKind::Text;
@@ -740,8 +740,8 @@ static void PaintViewerWindow(HWND hwnd, HDC screenDc) {
     const int hudH = g_v.S(36);
     RECT rcStage = {0, hdrH, W, H - hudH};
 
-    // 1. Dark-slate artwork stage background
-    HBRUSH brStage = CreateSolidBrush(RGB(18, 22, 30));
+    // 1. Apple macOS Quick Look Dark Graphite stage background (#161618)
+    HBRUSH brStage = CreateSolidBrush(RGB(22, 22, 24));
     FillRect(hdc, &rcClient, brStage);
     DeleteObject(brStage);
 
@@ -775,19 +775,12 @@ static void PaintViewerWindow(HWND hwnd, HDC screenDc) {
 
             HDC srcDc = CreateCompatibleDC(hdc);
             HGDIOBJ oldSrc = SelectObject(srcDc, g_v.current->visual.hBitmap);
-            if (g_v.current->visual.hasTransparency) {
-                BLENDFUNCTION bf = {};
-                bf.BlendOp = AC_SRC_OVER;
-                bf.SourceConstantAlpha = 255;
-                bf.AlphaFormat = AC_SRC_ALPHA;
-                AlphaBlend(hdc, dx, dy, drawW, drawH, srcDc, 0, 0,
-                           g_v.current->visual.renderedWidth, g_v.current->visual.renderedHeight, bf);
-            } else {
-                SetStretchBltMode(hdc, HALFTONE);
-                SetBrushOrgEx(hdc, 0, 0, nullptr);
-                StretchBlt(hdc, dx, dy, drawW, drawH, srcDc, 0, 0,
-                           g_v.current->visual.renderedWidth, g_v.current->visual.renderedHeight, SRCCOPY);
-            }
+            BLENDFUNCTION bf = {};
+            bf.BlendOp = AC_SRC_OVER;
+            bf.SourceConstantAlpha = 255;
+            bf.AlphaFormat = g_v.current->visual.hasTransparency ? AC_SRC_ALPHA : 0;
+            AlphaBlend(hdc, dx, dy, drawW, drawH, srcDc, 0, 0,
+                       g_v.current->visual.renderedWidth, g_v.current->visual.renderedHeight, bf);
             SelectObject(srcDc, oldSrc);
             DeleteDC(srcDc);
             RestoreDC(hdc, saveDc);
@@ -865,13 +858,13 @@ static void PaintViewerWindow(HWND hwnd, HDC screenDc) {
         drawArrow(g_v.rcBtnNextFile, L"›", g_v.hoverBtn == 8);
     }
 
-    // 3. Top Header Bar (42 DIPs)
+    // 3. Top Header Bar (42 DIPs, Apple macOS Graphite #202023)
     RECT rcHdr = {0, 0, W, hdrH};
-    HBRUSH brHdr = CreateSolidBrush(RGB(24, 30, 42));
+    HBRUSH brHdr = CreateSolidBrush(RGB(32, 32, 35));
     FillRect(hdc, &rcHdr, brHdr);
     DeleteObject(brHdr);
     RECT rcHdrLine = {0, hdrH - 1, W, hdrH};
-    HBRUSH brLine = CreateSolidBrush(RGB(40, 49, 66));
+    HBRUSH brLine = CreateSolidBrush(RGB(50, 50, 54));
     FillRect(hdc, &rcHdrLine, brLine);
     DeleteObject(brLine);
 
@@ -894,12 +887,12 @@ static void PaintViewerWindow(HWND hwnd, HDC screenDc) {
         outRc = {rx - bw, g_v.S(8), rx, hdrH - g_v.S(8)};
         rx = outRc.left - g_v.S(6);
         bool hov = (g_v.hoverBtn == id);
-        COLORREF bg = isClose ? (hov ? RGB(210, 50, 50) : RGB(36, 44, 60))
-                              : (hov ? RGB(52, 64, 86) : RGB(34, 42, 58));
-        COLORREF bd = hov ? RGB(86, 104, 134) : RGB(48, 58, 78);
-        DrawPillRect(hdc, outRc, g_v.S(6), bg, bd);
+        COLORREF bg = isClose ? (hov ? RGB(220, 53, 53) : RGB(44, 44, 48))
+                              : (hov ? RGB(62, 62, 68) : RGB(44, 44, 48));
+        COLORREF bd = hov ? RGB(88, 88, 96) : RGB(56, 56, 62);
+        DrawPillRect(hdc, outRc, g_v.S(7), bg, bd);
         SelectObject(hdc, g_v.fSmall);
-        SetTextColor(hdc, RGB(236, 242, 250));
+        SetTextColor(hdc, RGB(242, 242, 247));
         DrawTextW(hdc, txt, -1, &outRc, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
     };
     placeTopBtn(g_v.rcBtnClose, 30, L"✕", 4, true);
@@ -912,23 +905,23 @@ static void PaintViewerWindow(HWND hwnd, HDC screenDc) {
     }
 
     // Filename in header
-    std::wstring titleName = g_v.current ? FileNameOf(g_v.current->filePath) : L"Fly Picture";
+    std::wstring titleName = g_v.current ? FileNameOf(g_v.current->filePath) : L"FlyLook";
     SelectObject(hdc, g_v.fBold);
-    SetTextColor(hdc, RGB(244, 248, 255));
+    SetTextColor(hdc, RGB(245, 245, 247));
     RECT rcTitle = {rcBadge.right + g_v.S(10), 0, rx - g_v.S(8), hdrH};
     DrawTextW(hdc, titleName.c_str(), -1, &rcTitle, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-    // 4. Bottom Sleek HUD Info Bar (36 DIPs)
+    // 4. Bottom Sleek HUD Info Bar (36 DIPs, Apple Graphite #202023)
     RECT rcHud = {0, H - hudH, W, H};
-    HBRUSH brHud = CreateSolidBrush(RGB(22, 27, 38));
+    HBRUSH brHud = CreateSolidBrush(RGB(32, 32, 35));
     FillRect(hdc, &rcHud, brHud);
     DeleteObject(brHud);
     RECT rcHudLine = {0, H - hudH, W, H - hudH + 1};
-    HBRUSH brLine2 = CreateSolidBrush(RGB(40, 49, 66));
+    HBRUSH brLine2 = CreateSolidBrush(RGB(50, 50, 54));
     FillRect(hdc, &rcHudLine, brLine2);
     DeleteObject(brLine2);
 
-    // Compose left HUD metadata (Dimensions + Physical mm + Color mode + File Size)
+    // Compose left HUD metadata (Dimensions + Physical mm/m + Color mode + File Size)
     std::wstring leftInfo;
     if (g_v.current) {
         auto appendSep = [&](const std::wstring &part) {
@@ -940,7 +933,12 @@ static void PaintViewerWindow(HWND hwnd, HDC screenDc) {
             const auto &v = g_v.current->visual;
             wchar_t tmp[128] = {};
             if (v.pageWidthMm > 0.5f && v.pageHeightMm > 0.5f) {
-                _snwprintf(tmp, 127, L"%.1f × %.1f mm", v.pageWidthMm, v.pageHeightMm);
+                if (v.pageWidthMm >= 1000.0f || v.pageHeightMm >= 1000.0f) {
+                    _snwprintf(tmp, 127, L"%.0f × %.0f mm (%.2g × %.2g m)",
+                               v.pageWidthMm, v.pageHeightMm, v.pageWidthMm / 1000.0f, v.pageHeightMm / 1000.0f);
+                } else {
+                    _snwprintf(tmp, 127, L"%.1f × %.1f mm", v.pageWidthMm, v.pageHeightMm);
+                }
                 appendSep(tmp);
             }
             if (v.sourceWidth > 0 && v.sourceHeight > 0) {
@@ -957,34 +955,40 @@ static void PaintViewerWindow(HWND hwnd, HDC screenDc) {
         }
     }
 
-    // Center multi-page switcher (< 第 1 / 5 页 >)
+    // Center multi-page switcher (< 第 1 / 5 页 > + Shift+滚轮 hint)
     g_v.rcBtnPrevPage = {};
     g_v.rcBtnNextPage = {};
     int pageCount = (g_v.current && g_v.current->kind == PreviewContentKind::Visual) ? g_v.current->visual.pageCount : 1;
-    int centerLeftLimit = W - g_v.S(180);
+    int centerLeftLimit = W - g_v.S(165);
     if (pageCount > 1) {
-        int midX = W / 2;
+        int midX = W / 2 + g_v.S(36);
         int btnW = g_v.S(26), btnH = g_v.S(22);
         int topY = H - hudH + (hudH - btnH) / 2;
         wchar_t pgTxt[64] = {};
         _snwprintf(pgTxt, 63, L"第 %d / %d 页", g_v.current->visual.currentPage + 1, pageCount);
-        int txtW = g_v.S(84);
+        int txtW = g_v.S(82);
         g_v.rcBtnPrevPage = {midX - txtW / 2 - btnW - g_v.S(4), topY, midX - txtW / 2 - g_v.S(4), topY + btnH};
         g_v.rcBtnNextPage = {midX + txtW / 2 + g_v.S(4), topY, midX + txtW / 2 + btnW + g_v.S(4), topY + btnH};
         centerLeftLimit = g_v.rcBtnPrevPage.left - g_v.S(10);
 
-        DrawPillRect(hdc, g_v.rcBtnPrevPage, g_v.S(5), g_v.hoverBtn == 5 ? RGB(56, 68, 92) : RGB(34, 42, 58), RGB(54, 66, 88));
-        DrawPillRect(hdc, g_v.rcBtnNextPage, g_v.S(5), g_v.hoverBtn == 6 ? RGB(56, 68, 92) : RGB(34, 42, 58), RGB(54, 66, 88));
+        DrawPillRect(hdc, g_v.rcBtnPrevPage, g_v.S(6), g_v.hoverBtn == 5 ? RGB(68, 68, 74) : RGB(44, 44, 48), RGB(62, 62, 68));
+        DrawPillRect(hdc, g_v.rcBtnNextPage, g_v.S(6), g_v.hoverBtn == 6 ? RGB(68, 68, 74) : RGB(44, 44, 48), RGB(62, 62, 68));
         SelectObject(hdc, g_v.fSmall);
-        SetTextColor(hdc, RGB(230, 238, 250));
+        SetTextColor(hdc, RGB(242, 242, 247));
         DrawTextW(hdc, L"◀", -1, &g_v.rcBtnPrevPage, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
         DrawTextW(hdc, L"▶", -1, &g_v.rcBtnNextPage, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
         RECT rcPg = {g_v.rcBtnPrevPage.right, H - hudH, g_v.rcBtnNextPage.left, H};
         DrawTextW(hdc, pgTxt, -1, &rcPg, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+
+        if (W >= g_v.S(760)) {
+            SetTextColor(hdc, RGB(142, 142, 147));
+            RECT rcHint = {g_v.rcBtnNextPage.right + g_v.S(8), H - hudH, W - g_v.S(150), H};
+            DrawTextW(hdc, L"Shift+滚轮翻页", -1, &rcHint, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        }
     }
 
     SelectObject(hdc, g_v.fSmall);
-    SetTextColor(hdc, RGB(176, 192, 214));
+    SetTextColor(hdc, RGB(174, 174, 178));
     RECT rcLeftHud = {g_v.S(14), H - hudH, std::max<LONG>(g_v.S(160), centerLeftLimit), H};
     DrawTextW(hdc, leftInfo.c_str(), -1, &rcLeftHud, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 
@@ -1001,11 +1005,11 @@ static void PaintViewerWindow(HWND hwnd, HDC screenDc) {
         if (!rightInfo.empty()) rightInfo += L"   ·   ";
         rightInfo += ibuf;
     }
-    RECT rcRightHud = {W - g_v.S(180), H - hudH, W - g_v.S(14), H};
+    RECT rcRightHud = {W - g_v.S(160), H - hudH, W - g_v.S(14), H};
     DrawTextW(hdc, rightInfo.c_str(), -1, &rcRightHud, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
 
-    // Subtle outer 1px border
-    HBRUSH brOuter = CreateSolidBrush(RGB(52, 64, 86));
+    // Subtle Apple outer 1px hairline border (#38383A)
+    HBRUSH brOuter = CreateSolidBrush(RGB(56, 56, 58));
     FrameRect(hdc, &rcClient, brOuter);
     DeleteObject(brOuter);
 
@@ -1216,9 +1220,14 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 g_v.textScrollY = std::max(0, g_v.textScrollY - (delta > 0 ? g_v.S(60) : -g_v.S(60)));
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (g_v.current && g_v.current->kind == PreviewContentKind::Visual) {
-                POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-                ScreenToClient(hwnd, &pt);
-                ZoomAroundPoint(hwnd, (delta > 0) ? 1.18 : (1.0 / 1.18), pt.x, pt.y);
+                bool modPageFlip = ((GetKeyState(VK_SHIFT) & 0x8000) != 0) || ((GetKeyState(VK_MENU) & 0x8000) != 0);
+                if (modPageFlip && g_v.current->visual.pageCount > 1) {
+                    SwitchPage(delta < 0 ? +1 : -1);
+                } else {
+                    POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    ScreenToClient(hwnd, &pt);
+                    ZoomAroundPoint(hwnd, (delta > 0) ? 1.18 : (1.0 / 1.18), pt.x, pt.y);
+                }
             }
             return 0;
         }
@@ -1312,7 +1321,7 @@ static HWND EnsureViewerWindow(HINSTANCE hInst, bool standalone) {
 
     g_v.standaloneMode = standalone;
     DWORD style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
-    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, kViewerWndClass, L"Fly Picture 预览",
+    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, kViewerWndClass, L"FlyLook 预览",
                                 style, 100, 100, 860, 620, nullptr, nullptr, hInst, nullptr);
     return hwnd;
 }
@@ -1431,13 +1440,13 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 POINT pt = {};
                 GetCursorPos(&pt);
                 HMENU hMenu = CreatePopupMenu();
-                AppendMenuW(hMenu, MF_STRING, IDM_TRAY_OPEN_SETTINGS, L"打开 Fly Picture 设置面板");
+                AppendMenuW(hMenu, MF_STRING, IDM_TRAY_OPEN_SETTINGS, L"打开 FlyLook 偏好设置");
                 AppendMenuW(hMenu, MF_STRING, IDM_TRAY_REFRESH_CACHE, L"无感刷新缩略图缓存");
                 AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(hMenu, MF_STRING | (g_trayPaused ? MF_CHECKED : 0),
                             IDM_TRAY_TOGGLE_PAUSE, L"暂停按空格高清预览");
                 AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(hMenu, MF_STRING, IDM_TRAY_EXIT, L"退出空格预览托盘");
+                AppendMenuW(hMenu, MF_STRING, IDM_TRAY_EXIT, L"退出 FlyLook 托盘");
                 SetForegroundWindow(hwnd);
                 TrackPopupMenu(hMenu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, nullptr);
                 DestroyMenu(hMenu);
@@ -1457,8 +1466,8 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 case IDM_TRAY_TOGGLE_PAUSE:
                     g_trayPaused = !g_trayPaused;
                     wcscpy(g_nid.szTip, g_trayPaused
-                                            ? L"Fly Picture（空格预览已暂停）"
-                                            : L"Fly Picture — 按空格高清看图已就绪");
+                                            ? L"FlyLook（空格预览已暂停）"
+                                            : L"FlyLook — 按空格高清看图已就绪");
                     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
                     break;
                 case IDM_TRAY_EXIT:
@@ -1488,12 +1497,15 @@ static bool IsTrayDaemonRunning() {
 }
 
 static void StopTrayDaemon() {
-    HWND h = FindWindowW(kTrayWndClass, nullptr);
-    if (h) {
-        PostMessageW(h, WM_APP_QUIT_TRAY, 0, 0);
-        for (int i = 0; i < 20; ++i) {
-            Sleep(50);
-            if (!FindWindowW(kTrayWndClass, nullptr)) break;
+    const wchar_t *classes[] = {kTrayWndClass, L"FlyPictureTrayHostWindow"};
+    for (const wchar_t *cls : classes) {
+        HWND h = FindWindowW(cls, nullptr);
+        if (h) {
+            PostMessageW(h, WM_APP_QUIT_TRAY, 0, 0);
+            for (int i = 0; i < 20; ++i) {
+                Sleep(40);
+                if (!FindWindowW(cls, nullptr)) break;
+            }
         }
     }
 }
@@ -1542,7 +1554,7 @@ static int RunTrayDaemon(HINSTANCE hInstance) {
     wc.lpszClassName = kTrayWndClass;
     RegisterClassExW(&wc);
 
-    g_trayHwnd = CreateWindowExW(0, kTrayWndClass, L"FlyPictureTray", 0, 0, 0, 0, 0,
+    g_trayHwnd = CreateWindowExW(0, kTrayWndClass, L"FlyLookTray", 0, 0, 0, 0, 0,
                                  nullptr, nullptr, hInstance, nullptr);
     if (!g_trayHwnd) { CloseHandle(hMutex); return 1; }
 
@@ -1552,7 +1564,7 @@ static int RunTrayDaemon(HINSTANCE hInstance) {
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_APP_TRAY_ICON;
     g_nid.hIcon = static_cast<HICON>(LoadImageW(hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
-    wcscpy(g_nid.szTip, L"Fly Picture — 按空格高清看图已就绪");
+    wcscpy(g_nid.szTip, L"FlyLook — 按空格高清看图已就绪");
     Shell_NotifyIconW(NIM_ADD, &g_nid);
 
     g_kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, hInstance, 0);

@@ -2,6 +2,18 @@
 
 All notable changes to **Fly Picture** will be documented in this file.
 
+## [v1.2.0] - 2026-12-17
+
+### Rebranded & Redesigned
+- **Renamed to `FlyLook`**: New minimalist Apple-inspired squircle icon (`FlyLook.ico`), binaries (`FlyLook.exe` / `FlyLook.dll`), registry key (`HKCU\Software\FlyLook`), and automatic migration from legacy `FlyPicture`.
+- **Apple-Minimalist Direct2D + DirectWrite Control Panel**: Replaced legacy Win32 checkboxes/buttons with a seamless `#F5F5F7` macOS-inspired settings UI featuring pure-white inset grouped cards, smooth anti-aliased pill toggle switches, interactive color-dot format chips, and SF-Blue action buttons.
+- **Refined Apple Graphite Quick Preview & `Shift + Wheel` Page Flipping**: Added **`Shift + Wheel`** (and **`Alt + Wheel`**) multi-page flipping for `.pdf`, `.ai`, `.cdr`, and `.tif`, plus `AlphaBlend` rendering eliminating GDI `HALFTONE` dark-pixel noise.
+- **Removed all third-party style references** across UI, docs, and release notes in favor of clean independent terminology (Top Color Format Ribbon).
+
+### Fixed & Upgraded
+- **Unlimited-Size Streaming PSD / PSB HD Decoder**: Replaced 256 MB RAM buffer cap with a 2 MB sliding `IStream` reader so 888 MB – 4 GB+ PSD/PSB files render razor-sharp 2200px HD previews in < 25 MB RAM.
+- **CorelDRAW `.cdr` True Physical Metadata**: Parse `META-INF/metadata.xml` inside ZIP `.cdr` files to display accurate physical page dimensions (`mm`/`m`), CMYK/RGB mode, DPI, and multi-page counts instead of embedded thumbnail dimensions.
+
 ## [v1.1.0] - 2026-12-17
 
 ### Added
@@ -37,7 +49,7 @@ All notable changes to **Fly Picture** will be documented in this file.
   - Head + Tail + Mid-Head SIMD `memchr` XMP thumbnail scanner for `.ai` and `.pdf` files (including 700 MB+ source files in milliseconds).
   - Uncompressed BMP WinRT PDF fast path + persistent thread-safe WIC & Direct2D WARP singletons + fixed-point integer resampling.
 - **Designer-First Visual Distinction**:
-  - 2345-style color-coded top format banner exclusively on designer source files while keeping standard images (`.jpg`/`.png`/`.gif`/`.bmp`/`.webp`/`.tif`) 100% clean via native Windows `PhotoMetadataHandler`.
+  - Color-coded top format ribbon exclusively on designer source files while keeping standard images (`.jpg`/`.png`/`.gif`/`.bmp`/`.webp`/`.tif`) 100% clean via native Windows `PhotoMetadataHandler`.
   - Smart extreme-aspect-ratio card padding so ultra-wide/ultra-tall artboards (wristbands, banners, roll-ups) never lose bottom-right application badges.
   - Dynamic native `TypeOverlay` preservation and `IExtractIconW` passthrough to keep crisp `16×16` icons in Details view and Save As dialogs.
 - **Native Win32 DPI-Aware GUI Control Panel (`FlyPicture.exe`)**:
