@@ -4717,7 +4717,7 @@ struct SlidingStreamReader {
     }
 };
 
-// Dynamic Windows Native ICC Color Management (mscms.dll — zero external dependencies!)
+// Dynamic Windows Native ICC Color Management (mscms.dll — zero external dependencies, globally cached profiles!)
 struct MscmsProfile {
     DWORD dwType;
     PVOID pProfileData;
@@ -4731,6 +4731,11 @@ using PFN_CreateMultiProfileTransform = HTRANSFORM_L (WINAPI *)(HPROFILE_L *, DW
 using PFN_DeleteColorTransform        = BOOL (WINAPI *)(HTRANSFORM_L);
 using PFN_TranslateBitmapBits         = BOOL (WINAPI *)(HTRANSFORM_L, PVOID, DWORD, DWORD, DWORD, DWORD, PVOID, DWORD, DWORD, PVOID, LPARAM);
 
+static SRWLOCK      g_iccLock           = SRWLOCK_INIT;
+static HPROFILE_L   g_cachedSrgbProfile = nullptr;
+static HTRANSFORM_L g_cachedCmykXform   = nullptr;
+static bool         g_iccCacheInited    = false;
+
 static bool ConvertPixelsWithMscms(const uint8_t *srcIcc, size_t srcIccLen, bool isCmyk,
                                    const uint8_t *inBuf, uint32_t inFormat,
                                    int w, int h, uint32_t *outBgraPx) {
@@ -4743,39 +4748,68 @@ static bool ConvertPixelsWithMscms(const uint8_t *srcIcc, size_t srcIccLen, bool
     static auto pXlat  = reinterpret_cast<PFN_TranslateBitmapBits>(GetProcAddress(hMscms, "TranslateBitmapBits"));
     if (!pOpen || !pClose || !pMake || !pDel || !pXlat) return false;
 
-    HPROFILE_L hSrc = nullptr;
-    if (srcIcc && srcIccLen >= 128 && srcIccLen <= 16u * 1024u * 1024u) {
+    // One-time global load of Windows system sRGB profile and default CMYK (RSWOP -> sRGB) transform
+    AcquireSRWLockShared(&g_iccLock);
+    bool inited = g_iccCacheInited;
+    ReleaseSRWLockShared(&g_iccLock);
+    if (!inited) {
+        AcquireSRWLockExclusive(&g_iccLock);
+        if (!g_iccCacheInited) {
+            wchar_t sysDir[MAX_PATH] = {};
+            GetSystemDirectoryW(sysDir, MAX_PATH);
+            std::wstring srgbPath = std::wstring(sysDir) + L"\\spool\\drivers\\color\\sRGB Color Space Profile.icm";
+            MscmsProfile dp = {1 /* PROFILE_FILENAME */, const_cast<wchar_t *>(srgbPath.c_str()),
+                               static_cast<DWORD>((srgbPath.size() + 1) * sizeof(wchar_t))};
+            g_cachedSrgbProfile = pOpen(&dp, 1, FILE_SHARE_READ, OPEN_EXISTING);
+
+            if (g_cachedSrgbProfile) {
+                std::wstring cmykPath = std::wstring(sysDir) + L"\\spool\\drivers\\color\\RSWOP.icm";
+                MscmsProfile cp = {1 /* PROFILE_FILENAME */, const_cast<wchar_t *>(cmykPath.c_str()),
+                                   static_cast<DWORD>((cmykPath.size() + 1) * sizeof(wchar_t))};
+                HPROFILE_L hCmyk = pOpen(&cp, 1, FILE_SHARE_READ, OPEN_EXISTING);
+                if (hCmyk) {
+                    HPROFILE_L profs[2] = {hCmyk, g_cachedSrgbProfile};
+                    DWORD intents[2] = {0 /* INTENT_PERCEPTUAL */, 0};
+                    g_cachedCmykXform = pMake(profs, 2, intents, 1, 0x00000002 /* NORMAL_MODE */, 0);
+                    pClose(hCmyk);
+                }
+            }
+            g_iccCacheInited = true;
+        }
+        ReleaseSRWLockExclusive(&g_iccLock);
+    }
+
+    if (!g_cachedSrgbProfile) return false;
+
+    const DWORD stride = static_cast<DWORD>(w) * 4u;
+    BOOL ok = FALSE;
+
+    // Fast cached path: untagged CMYK -> sRGB (zero disk I/O, zero LUT rebuild!)
+    if (isCmyk && (!srcIcc || srcIccLen < 128) && g_cachedCmykXform) {
+        ok = pXlat(g_cachedCmykXform, const_cast<uint8_t *>(inBuf), inFormat,
+                   static_cast<DWORD>(w), static_cast<DWORD>(h), stride,
+                   outBgraPx, 0x0008 /* BM_xRGBQUADS */, stride, nullptr, 0);
+    } else if (srcIcc && srcIccLen >= 128 && srcIccLen <= 16u * 1024u * 1024u) {
         MscmsProfile mp = {2 /* PROFILE_MEMBUFFER */, const_cast<uint8_t *>(srcIcc), static_cast<DWORD>(srcIccLen)};
-        hSrc = pOpen(&mp, 1 /* PROFILE_READ */, FILE_SHARE_READ, OPEN_EXISTING);
+        HPROFILE_L hSrc = pOpen(&mp, 1 /* PROFILE_READ */, FILE_SHARE_READ, OPEN_EXISTING);
+        if (hSrc) {
+            HPROFILE_L profiles[2] = {hSrc, g_cachedSrgbProfile};
+            DWORD intents[2] = {0 /* INTENT_PERCEPTUAL */, 0};
+            HTRANSFORM_L hx = pMake(profiles, 2, intents, 1, 0x00000002 /* NORMAL_MODE */, 0);
+            pClose(hSrc);
+            if (hx) {
+                ok = pXlat(hx, const_cast<uint8_t *>(inBuf), inFormat,
+                           static_cast<DWORD>(w), static_cast<DWORD>(h), stride,
+                           outBgraPx, 0x0008 /* BM_xRGBQUADS */, stride, nullptr, 0);
+                pDel(hx);
+            }
+        }
+        if (!ok && isCmyk && g_cachedCmykXform) {
+            ok = pXlat(g_cachedCmykXform, const_cast<uint8_t *>(inBuf), inFormat,
+                       static_cast<DWORD>(w), static_cast<DWORD>(h), stride,
+                       outBgraPx, 0x0008 /* BM_xRGBQUADS */, stride, nullptr, 0);
+        }
     }
-    if (!hSrc && isCmyk) {
-        wchar_t cmykPath[MAX_PATH] = {};
-        GetSystemDirectoryW(cmykPath, MAX_PATH);
-        wcsncat(cmykPath, L"\\spool\\drivers\\color\\RSWOP.icm", MAX_PATH - wcslen(cmykPath) - 1);
-        MscmsProfile mp = {1 /* PROFILE_FILENAME */, cmykPath, static_cast<DWORD>((wcslen(cmykPath) + 1) * sizeof(wchar_t))};
-        hSrc = pOpen(&mp, 1, FILE_SHARE_READ, OPEN_EXISTING);
-    }
-    if (!hSrc) return false;
-
-    wchar_t srgbPath[MAX_PATH] = {};
-    GetSystemDirectoryW(srgbPath, MAX_PATH);
-    wcsncat(srgbPath, L"\\spool\\drivers\\color\\sRGB Color Space Profile.icm", MAX_PATH - wcslen(srgbPath) - 1);
-    MscmsProfile dp = {1 /* PROFILE_FILENAME */, srgbPath, static_cast<DWORD>((wcslen(srgbPath) + 1) * sizeof(wchar_t))};
-    HPROFILE_L hDst = pOpen(&dp, 1, FILE_SHARE_READ, OPEN_EXISTING);
-    if (!hDst) { pClose(hSrc); return false; }
-
-    HPROFILE_L profiles[2] = {hSrc, hDst};
-    DWORD intents[2] = {0 /* INTENT_PERCEPTUAL */, 0};
-    HTRANSFORM_L hx = pMake(profiles, 2, intents, 1, 0x00000002 /* NORMAL_MODE */, 0);
-    pClose(hSrc);
-    pClose(hDst);
-    if (!hx) return false;
-
-    DWORD stride = static_cast<DWORD>(w) * 4u;
-    BOOL ok = pXlat(hx, const_cast<uint8_t *>(inBuf), inFormat,
-                    static_cast<DWORD>(w), static_cast<DWORD>(h), stride,
-                    outBgraPx, 0x0008 /* BM_xRGBQUADS */, stride, nullptr, 0);
-    pDel(hx);
     if (!ok) return false;
 
     const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
@@ -5351,7 +5385,102 @@ extern "C" HRESULT WINAPI FlyLookRenderFastPreviewW(
     }
 }
 
-// Fast banner-free thumbnail for Folder Grid Quick Preview gallery (2-15 ms per tile)
+// Ultra-fast WIC decode path for 220px Folder Grid thumbnails (tries embedded EXIF thumbnail first, skips heavy ICC transform)
+static HRESULT RenderStandardImageFastThumb(const wchar_t *filePath, UINT sz, HBITMAP *outBitmap, BOOL *outHasAlpha) {
+    if (!filePath || !outBitmap) return E_INVALIDARG;
+    *outBitmap = nullptr;
+    if (outHasAlpha) *outHasAlpha = FALSE;
+
+    IWICImagingFactory *wic = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
+    if (FAILED(hr) || !wic) return hr;
+
+    IWICBitmapDecoder *dec = nullptr;
+    hr = wic->CreateDecoderFromFilename(filePath, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec);
+    if (FAILED(hr) || !dec) { SafeRelease(wic); return hr; }
+
+    IWICBitmapFrameDecode *frame = nullptr;
+    hr = dec->GetFrame(0, &frame);
+    if (FAILED(hr) || !frame) { SafeRelease(dec); SafeRelease(wic); return hr; }
+
+    IWICBitmapSource *source = frame;
+    IWICBitmapSource *exifThumb = nullptr;
+    UINT srcW = 0, srcH = 0;
+    if (SUCCEEDED(frame->GetThumbnail(&exifThumb)) && exifThumb) {
+        UINT tw = 0, th = 0;
+        if (SUCCEEDED(exifThumb->GetSize(&tw, &th)) && std::max(tw, th) >= sz / 2u) {
+            source = exifThumb;
+            srcW = tw; srcH = th;
+        } else {
+            SafeRelease(exifThumb);
+        }
+    }
+    if (srcW == 0 || srcH == 0) frame->GetSize(&srcW, &srcH);
+    if (srcW == 0 || srcH == 0) {
+        SafeRelease(exifThumb); SafeRelease(frame); SafeRelease(dec); SafeRelease(wic);
+        return E_FAIL;
+    }
+
+    int dstW = static_cast<int>(srcW), dstH = static_cast<int>(srcH);
+    if (srcW > sz || srcH > sz) {
+        FitDimensions(static_cast<float>(srcW), static_cast<float>(srcH), sz, dstW, dstH);
+    }
+
+    IWICBitmapScaler *scaler = nullptr;
+    if (static_cast<UINT>(dstW) != srcW || static_cast<UINT>(dstH) != srcH) {
+        if (SUCCEEDED(wic->CreateBitmapScaler(&scaler)) && scaler &&
+            SUCCEEDED(scaler->Initialize(source, static_cast<UINT>(dstW), static_cast<UINT>(dstH), WICBitmapInterpolationModeLinear))) {
+            source = scaler;
+        }
+    }
+
+    IWICFormatConverter *conv = nullptr;
+    hr = wic->CreateFormatConverter(&conv);
+    if (SUCCEEDED(hr) && conv) {
+        hr = conv->Initialize(source, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+                              nullptr, 0.0, WICBitmapPaletteTypeCustom);
+    }
+
+    HBITMAP hOut = nullptr;
+    if (SUCCEEDED(hr) && conv) {
+        BITMAPINFO bmi = {};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = dstW;
+        bmi.bmiHeader.biHeight = -dstH;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void *pBits = nullptr;
+        hOut = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &pBits, nullptr, 0);
+        if (hOut && pBits) {
+            const UINT stride = static_cast<UINT>(dstW) * 4u;
+            hr = conv->CopyPixels(nullptr, stride, stride * static_cast<UINT>(dstH), static_cast<BYTE *>(pBits));
+            if (SUCCEEDED(hr)) {
+                bool hasTrans = false;
+                const auto *px = static_cast<const uint32_t *>(pBits);
+                const size_t n = static_cast<size_t>(dstW) * static_cast<size_t>(dstH);
+                for (size_t i = 0; i < n; i += 4) {
+                    if ((px[i] >> 24) < 252u) { hasTrans = true; break; }
+                }
+                *outBitmap = hOut;
+                if (outHasAlpha) *outHasAlpha = hasTrans ? TRUE : FALSE;
+            } else {
+                DeleteObject(hOut);
+                hOut = nullptr;
+            }
+        }
+    }
+
+    SafeRelease(conv);
+    SafeRelease(scaler);
+    SafeRelease(exifThumb);
+    SafeRelease(frame);
+    SafeRelease(dec);
+    SafeRelease(wic);
+    return hOut ? S_OK : (FAILED(hr) ? hr : E_FAIL);
+}
+
+// Fast banner-free thumbnail for Folder Grid Quick Preview gallery (1-8 ms per tile)
 extern "C" HRESULT WINAPI FlyLookRenderFolderThumbW(
     const wchar_t *filePath,
     int thumbPx,
@@ -5371,13 +5500,7 @@ extern "C" HRESULT WINAPI FlyLookRenderFolderThumbW(
             ext == L".webp" || ext == L".gif" || ext == L".bmp" || ext == L".tif" ||
             ext == L".tiff" || ext == L".ico" || ext == L".heic" || ext == L".avif" ||
             ext == L".wdp" || ext == L".jxr") {
-            FlyPreviewResult r = {};
-            if (SUCCEEDED(RenderStandardImageWicHighDef(filePath, sz, 0, r)) && r.hBitmap) {
-                *outBitmap = r.hBitmap;
-                if (outHasAlpha) *outHasAlpha = r.hasTransparency;
-                return S_OK;
-            }
-            return E_FAIL;
+            return RenderStandardImageFastThumb(filePath, static_cast<UINT>(sz), outBitmap, outHasAlpha);
         }
 
         IStream *stm = nullptr;

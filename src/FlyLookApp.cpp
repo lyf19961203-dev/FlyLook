@@ -1,6 +1,7 @@
-// FlyLookApp.cpp — FlyLook v1.2.0 Apple-Minimalist Direct2D Control Panel, Installer & Spacebar HD Preview
-// Zero external dependencies (pure Win32 + Direct2D + DirectWrite + DWM, Per-Monitor DPI v2, no UAC required)
-// Modes: GUI (double-click) | --tray | --preview <file> | --install | --uninstall | --refresh | --stop-tray
+// FlyLookApp.cpp — FlyLook v1.4.0 Taste × Apple Multi-Theme Direct2D Control Panel,
+// Zero-Downtime Hot-Updater, Installer & GPU Spacebar HD Preview
+// Zero external dependencies (pure Win32 + Direct2D + DirectWrite + WinHTTP + DWM, Per-Monitor DPI v2, no UAC)
+// Modes: GUI (double-click) | <filepath> | --tray | --preview <file> | --view <file> | --install | --uninstall | --refresh | --post-update <tag>
 
 #ifndef UNICODE
 #define UNICODE
@@ -37,7 +38,7 @@
 #include <vector>
 
 static const wchar_t *kAppName       = L"FlyLook";
-static const wchar_t *kAppVersion    = L"v1.3.0";
+static const wchar_t *kAppVersion    = L"v1.4.0";
 static const wchar_t *kCfgRegKey     = L"Software\\FlyLook";
 static const wchar_t *kThumbIid      = L"{e357fccd-a995-4576-b01f-234630154e96}";
 static const wchar_t *kWinPhotoClsid = L"{C7657C4A-9F68-40fa-A4DF-96BC08EB3551}";
@@ -483,6 +484,7 @@ static void RefreshSystemThumbCache() {
 }
 
 #include "FlyQuickPreview.h"
+#include "FlyUpdater.h"
 
 static void CleanupLegacyFlyPictureInstall() {
     RegDeleteValueSafe(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"FlyPictureTray");
@@ -804,28 +806,32 @@ static bool DoUninstallAll(bool doRefreshCache) {
 }
 
 // ============================================================================
-// Apple macOS Sequoia Minimalist Direct2D + DirectWrite Settings Interface
+// Taste × Apple Multi-Theme Direct2D + DirectWrite Control Panel (v1.4.0)
 // ============================================================================
 
 namespace AppleUi {
 
-static constexpr float kWinDipW = 540.0f;
-static constexpr float kWinDipH = 656.0f;
+static constexpr float kWinDipW          = 580.0f;
+static constexpr float kWinDipHCollapsed = 688.0f;
+static constexpr float kWinDipHExpanded  = 836.0f;
 
 enum HitId {
-    HIT_NONE        = 0,
-    HIT_ROW_BANNER  = 1,
-    HIT_ROW_PADDING = 2,
-    HIT_ROW_OVERLAY = 3,
-    HIT_ROW_SPACE   = 4,
-    HIT_ROW_AUTO    = 5,
-    HIT_LINK_ALL    = 10,
-    HIT_LINK_COMMON = 11,
-    HIT_BTN_APPLY   = 20,
-    HIT_BTN_REFRESH = 21,
-    HIT_BTN_UNINST  = 22,
-    HIT_BTN_DEFAPP  = 23,
-    HIT_FMT_BASE    = 100
+    HIT_NONE          = 0,
+    HIT_ROW_BANNER    = 1,
+    HIT_ROW_PADDING   = 2,
+    HIT_ROW_OVERLAY   = 3,
+    HIT_ROW_SPACE     = 4,
+    HIT_ROW_AUTO      = 5,
+    HIT_LINK_ALL      = 10,
+    HIT_LINK_COMMON   = 11,
+    HIT_DRAWER_TOGGLE = 12,
+    HIT_BTN_APPLY     = 20,
+    HIT_BTN_REFRESH   = 21,
+    HIT_BTN_UNINST    = 22,
+    HIT_BTN_DEFAPP    = 23,
+    HIT_BTN_UPDATE    = 24,
+    HIT_THEME_BASE    = 30, // 30..33: Atelier, Apple, Studio, Auto
+    HIT_FMT_BASE      = 100
 };
 
 struct RowSpec {
@@ -838,9 +844,37 @@ static const RowSpec kRows[5] = {
     {HIT_ROW_BANNER,  L"顶部格式色带",     L"在设计源文件顶部显示柔和色彩标识，普通图片保持纯净"},
     {HIT_ROW_PADDING, L"超宽画板智能补白", L"手环、横幅等极端比例画板完整展示，不丢失右下角角标"},
     {HIT_ROW_OVERLAY, L"原生软件角标",     L"自动识别本机 AI / PS / CDR 等图标，不改动默认打开方式"},
-    {HIT_ROW_SPACE,   L"按空格高清快看",   L"支持单图、多页 PDF（Shift+滚轮）与子文件夹缩略图网格"},
-    {HIT_ROW_AUTO,    L"开机自启托盘",     L"随系统静默启动空格预览服务，常驻内存仅约 2 MB"},
+    {HIT_ROW_SPACE,   L"按空格极速快看",   L"独立钩子微线程 + GPU 硬件加速：单图、多页 PDF 与文件夹画廊"},
+    {HIT_ROW_AUTO,    L"开机自启托盘",     L"随系统静默启动空格预览守护，待机常驻内存约 2 MB"},
 };
+
+struct StdImgChip {
+    const wchar_t *label;
+    uint32_t dotRgb;
+};
+
+// Top-4 highest-frequency raster image formats (shown on home screen)
+static const StdImgChip kCommonImages[4] = {
+    {L".jpg",  0x0EA5E9},
+    {L".png",  0x10B981},
+    {L".webp", 0x14B8A6},
+    {L".gif",  0xF59E0B},
+};
+
+// Additional built-in raster image formats (shown inside collapsible drawer)
+static const StdImgChip kMoreImages[4] = {
+    {L".bmp",         0x64748B},
+    {L".tif",         0x6366F1},
+    {L".ico",         0x8B5CF6},
+    {L".heic / .avif",0xEC4899},
+};
+
+// Indices into kFormats[] for the 4 highest-frequency designer source formats (AI, PSD, PDF, SVG)
+static const int kCommonDesignIdx[4] = {0, 2, 1, 4};
+// Indices into kFormats[] for the remaining 11 specialized designer formats (shown in drawer)
+static const int kMoreDesignIdx[11]  = {6, 5, 3, 7, 8, 9, 10, 11, 12, 13, 14};
+
+static const wchar_t *kThemeLabels[4] = {L"纸艺", L"浅色", L"暗房", L"自动"};
 
 struct State {
     HWND hwnd = nullptr;
@@ -850,11 +884,23 @@ struct State {
     bool trayRunning = false;
     int activeFmtCount = 0;
 
+    int themeMode = FlyTheme::THEME_ATELIER;
+    FlyTheme::Palette pal = FlyTheme::GetPalette(FlyTheme::THEME_ATELIER);
+    bool formatsExpanded = false;
+
+    // Hot-Update live state
+    FlyUpdater::UpdateState updState = FlyUpdater::UpdateState::Idle;
+    std::wstring updLatestTag;
+    std::wstring updDownloadUrl;
+    std::wstring updErr;
+    int updProgress = 0;
+
     int hoverId = HIT_NONE;
     int pressedId = HIT_NONE;
     bool busy = false;
     std::wstring toastText;
     ULONGLONG toastUntil = 0;
+    std::wstring startupToast;
 
     // Direct2D / DirectWrite resources
     ID2D1Factory *d2dFac = nullptr;
@@ -868,16 +914,24 @@ struct State {
     IDWriteTextFormat *tfChip = nullptr;
     IDWriteTextFormat *tfBtn = nullptr;
     IDWriteTextFormat *tfSmall = nullptr;
+    IDWriteTextFormat *tfSmallLeft = nullptr;
 
     // Hit rects in DIPs
+    D2D1_RECT_F rcThemeSeg[4] = {};
+    D2D1_RECT_F rcBtnUpdate = {};
+    D2D1_RECT_F rcBtnDefApp = {};
     D2D1_RECT_F rcRow[5] = {};
     D2D1_RECT_F rcLinkAll = {};
     D2D1_RECT_F rcLinkCommon = {};
+    D2D1_RECT_F rcDrawerToggle = {};
     D2D1_RECT_F rcFmt[kNumFormats] = {};
     D2D1_RECT_F rcBtnApply = {};
     D2D1_RECT_F rcBtnRefresh = {};
     D2D1_RECT_F rcBtnUninst = {};
-    D2D1_RECT_F rcBtnDefApp = {};
+
+    // Dynamic section anchors
+    float card2Bottom = 598.0f;
+    float winDipH = kWinDipHCollapsed;
 };
 
 static State g_st;
@@ -887,50 +941,110 @@ static void SafeRel(T *&p) {
     if (p) { p->Release(); p = nullptr; }
 }
 
-static D2D1_COLOR_F Rgb(uint32_t hex, float a = 1.0f) {
-    return D2D1::ColorF(
-        static_cast<float>((hex >> 16) & 0xFF) / 255.0f,
-        static_cast<float>((hex >> 8)  & 0xFF) / 255.0f,
-        static_cast<float>( hex        & 0xFF) / 255.0f,
-        a);
+static bool PtInDip(const D2D1_RECT_F &r, float x, float y) {
+    return (r.right > r.left && r.bottom > r.top && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
 }
 
-static bool PtInDip(const D2D1_RECT_F &r, float x, float y) {
-    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+static COLORREF ToColorRef(D2D1_COLOR_F c) {
+    return RGB(static_cast<BYTE>(std::min(255.0f, std::max(0.0f, c.r * 255.0f + 0.5f))),
+               static_cast<BYTE>(std::min(255.0f, std::max(0.0f, c.g * 255.0f + 0.5f))),
+               static_cast<BYTE>(std::min(255.0f, std::max(0.0f, c.b * 255.0f + 0.5f))));
+}
+
+static void SyncTitlebarTheme(HWND hwnd) {
+    if (!hwnd) return;
+    BOOL dark = g_st.pal.isDark ? TRUE : FALSE;
+    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+    COLORREF capCol = ToColorRef(g_st.pal.bgCanvas);
+    COLORREF txtCol = ToColorRef(g_st.pal.textPrimary);
+    DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &capCol, sizeof(capCol));
+    DwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */,    &txtCol, sizeof(txtCol));
+}
+
+static void ResizeWindowToContent(HWND hwnd) {
+    if (!hwnd) return;
+    int cw = MulDiv(static_cast<int>(kWinDipW), static_cast<int>(g_st.dpi), 96);
+    int ch = MulDiv(static_cast<int>(g_st.winDipH), static_cast<int>(g_st.dpi), 96);
+    DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+    RECT rc = {0, 0, cw, ch};
+    bool adjOk = false;
+    if (HMODULE hU32 = GetModuleHandleW(L"user32.dll")) {
+        using PFN_AdjDpi = BOOL (WINAPI *)(LPRECT, DWORD, BOOL, DWORD, UINT);
+        auto pfnAdj = reinterpret_cast<PFN_AdjDpi>(GetProcAddress(hU32, "AdjustWindowRectExForDpi"));
+        if (pfnAdj) adjOk = (pfnAdj(&rc, style, FALSE, 0, g_st.dpi) != FALSE);
+    }
+    if (!adjOk) AdjustWindowRectEx(&rc, style, FALSE, 0);
+    int ww = rc.right - rc.left;
+    int wh = rc.bottom - rc.top;
+    SetWindowPos(hwnd, nullptr, 0, 0, ww, wh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 static void ComputeLayoutRects() {
-    // Card 1: 5 Apple Settings rows (y = 112..372, each 52 DIPs)
     const float cardL = 22.0f, cardR = kWinDipW - 22.0f;
+
+    // 0. Top-right 4-segment theme control (width 184, height 28)
+    const float segTotalW = 184.0f;
+    const float segL = cardR - segTotalW;
+    const float segW = (segTotalW - 6.0f) / 4.0f;
+    for (int i = 0; i < 4; ++i) {
+        g_st.rcThemeSeg[i] = D2D1::RectF(segL + 3.0f + i * segW, 19.0f, segL + 3.0f + (i + 1) * segW, 43.0f);
+    }
+
+    // 1. Update & Default Viewer card action buttons (inside y = 84..136)
+    g_st.rcBtnDefApp = D2D1::RectF(cardR - 104.0f, 96.0f, cardR - 14.0f, 124.0f);
+    float updW = (g_st.updState == FlyUpdater::UpdateState::Available) ? 98.0f : 78.0f;
+    g_st.rcBtnUpdate = D2D1::RectF(g_st.rcBtnDefApp.left - 8.0f - updW, 96.0f, g_st.rcBtnDefApp.left - 8.0f, 124.0f);
+
+    // 2. Card 2: 5 Preferences rows (y = 172..392, each 44 DIPs)
     for (int i = 0; i < 5; ++i) {
-        float top = 112.0f + i * 52.0f;
-        g_st.rcRow[i] = D2D1::RectF(cardL, top, cardR, top + 52.0f);
+        float top = 172.0f + i * 44.0f;
+        g_st.rcRow[i] = D2D1::RectF(cardL, top, cardR, top + 44.0f);
     }
 
-    // Section 2 header links
-    g_st.rcLinkAll    = D2D1::RectF(cardR - 86.0f, 384.0f, cardR - 48.0f, 406.0f);
-    g_st.rcLinkCommon = D2D1::RectF(cardR - 44.0f, 384.0f, cardR,         406.0f);
+    // 3. Section 3 header links (y = 406..424)
+    g_st.rcLinkAll    = D2D1::RectF(cardR - 86.0f, 405.0f, cardR - 48.0f, 425.0f);
+    g_st.rcLinkCommon = D2D1::RectF(cardR - 44.0f, 405.0f, cardR,         425.0f);
 
-    // Card 2: 15 Apple Pill Chips (3 rows x 5 cols inside y = 410..548)
+    // Reset all format rects before assigning visible ones
+    for (int i = 0; i < kNumFormats; ++i) g_st.rcFmt[i] = D2D1::RectF(0, 0, 0, 0);
+
+    // Top 4 high-frequency designer source chips (inside y = 516..546)
     const float gridL = cardL + 14.0f;
-    const float chipW = 86.0f;
-    const float chipH = 31.0f;
-    const float gapX  = 9.5f;
-    const float gapY  = 11.0f;
-    for (int i = 0; i < kNumFormats; ++i) {
-        int r = i / 5, c = i % 5;
-        float x = gridL + c * (chipW + gapX);
-        float y = 424.0f + r * (chipH + gapY);
-        g_st.rcFmt[i] = D2D1::RectF(x, y, x + chipW, y + chipH);
+    const float gridW = (cardR - cardL) - 28.0f; // 508 DIPs
+    const float gap4  = 10.0f;
+    const float w4    = (gridW - gap4 * 3.0f) / 4.0f;
+    for (int i = 0; i < 4; ++i) {
+        int fi = kCommonDesignIdx[i];
+        float x = gridL + i * (w4 + gap4);
+        g_st.rcFmt[fi] = D2D1::RectF(x, 516.0f, x + w4, 546.0f);
     }
 
-    // Header quiet pill button: 设为默认看图 (top-right, aligns cleanly with brand row)
-    g_st.rcBtnDefApp  = D2D1::RectF(cardR - 104.0f, 16.0f, cardR, 42.0f);
+    // Collapsible drawer toggle bar (y = 558..592)
+    g_st.rcDrawerToggle = D2D1::RectF(cardL, 558.0f, cardR, 594.0f);
 
-    // Footer action pills (y = 568..606)
-    g_st.rcBtnApply   = D2D1::RectF(cardL,          568.0f, cardL + 226.0f, 606.0f);
-    g_st.rcBtnRefresh = D2D1::RectF(cardL + 238.0f, 568.0f, cardL + 378.0f, 606.0f);
-    g_st.rcBtnUninst  = D2D1::RectF(cardL + 390.0f, 568.0f, cardR,          606.0f);
+    if (g_st.formatsExpanded) {
+        // Row A (6 chips) & Row B (5 chips) for remaining 11 specialized designer formats
+        const float gap6 = 8.0f;
+        const float w6   = (gridW - gap6 * 5.0f) / 6.0f; // ~78 DIPs
+        for (int i = 0; i < 11; ++i) {
+            int fi = kMoreDesignIdx[i];
+            int r = i / 6, c = i % 6;
+            float x = gridL + c * (w6 + gap6);
+            float y = 616.0f + r * 36.0f;
+            g_st.rcFmt[fi] = D2D1::RectF(x, y, x + w6, y + 29.0f);
+        }
+        g_st.card2Bottom = 744.0f;
+        g_st.winDipH = kWinDipHExpanded;
+    } else {
+        g_st.card2Bottom = 596.0f;
+        g_st.winDipH = kWinDipHCollapsed;
+    }
+
+    // 4. Footer action pills
+    float fy = g_st.card2Bottom + 16.0f;
+    g_st.rcBtnApply   = D2D1::RectF(cardL,          fy, cardL + 242.0f, fy + 38.0f);
+    g_st.rcBtnRefresh = D2D1::RectF(cardL + 254.0f, fy, cardL + 408.0f, fy + 38.0f);
+    g_st.rcBtnUninst  = D2D1::RectF(cardL + 420.0f, fy, cardR,          fy + 38.0f);
 }
 
 static void DiscardRenderTarget() {
@@ -981,13 +1095,14 @@ static bool EnsureDeviceResources(HWND hwnd) {
             }
             return tf;
         };
-        g_st.tfBrand    = mkFmt(L"Segoe UI",           DWRITE_FONT_WEIGHT_SEMI_BOLD, 21.0f, DWRITE_TEXT_ALIGNMENT_LEADING,  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        g_st.tfSection  = mkFmt(L"Microsoft YaHei UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.5f, DWRITE_TEXT_ALIGNMENT_LEADING,  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        g_st.tfRowTitle = mkFmt(L"Microsoft YaHei UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0f, DWRITE_TEXT_ALIGNMENT_LEADING,  DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-        g_st.tfRowSub   = mkFmt(L"Microsoft YaHei UI", DWRITE_FONT_WEIGHT_NORMAL,    11.0f, DWRITE_TEXT_ALIGNMENT_LEADING,  DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-        g_st.tfChip     = mkFmt(L"Segoe UI",           DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0f, DWRITE_TEXT_ALIGNMENT_LEADING,  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        g_st.tfBtn      = mkFmt(L"Microsoft YaHei UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0f, DWRITE_TEXT_ALIGNMENT_CENTER,   DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        g_st.tfSmall    = mkFmt(L"Microsoft YaHei UI", DWRITE_FONT_WEIGHT_NORMAL,    11.0f, DWRITE_TEXT_ALIGNMENT_CENTER,   DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        g_st.tfBrand     = mkFmt(L"Segoe UI",           DWRITE_FONT_WEIGHT_SEMI_BOLD, 21.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        g_st.tfSection   = mkFmt(L"Microsoft YaHei UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.5f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        g_st.tfRowTitle  = mkFmt(L"Microsoft YaHei UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.5f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        g_st.tfRowSub    = mkFmt(L"Microsoft YaHei UI", DWRITE_FONT_WEIGHT_NORMAL,    10.5f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        g_st.tfChip      = mkFmt(L"Segoe UI",           DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.5f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        g_st.tfBtn       = mkFmt(L"Microsoft YaHei UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.5f, DWRITE_TEXT_ALIGNMENT_CENTER,  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        g_st.tfSmall     = mkFmt(L"Microsoft YaHei UI", DWRITE_FONT_WEIGHT_NORMAL,    11.0f, DWRITE_TEXT_ALIGNMENT_CENTER,  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        g_st.tfSmallLeft = mkFmt(L"Microsoft YaHei UI", DWRITE_FONT_WEIGHT_NORMAL,    11.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
     if (!g_st.rt) {
         RECT rc = {};
@@ -1007,23 +1122,66 @@ static bool EnsureDeviceResources(HWND hwnd) {
     return true;
 }
 
-static void DrawAppleToggle(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br, float rightX, float centerY,
-                            bool on, bool disabled, bool hovered) {
-    const float w = 40.0f, h = 23.0f, r = h * 0.5f;
-    D2D1_RECT_F tr = D2D1::RectF(rightX - w, centerY - r, rightX, centerY + r);
-    float alpha = disabled ? 0.42f : 1.0f;
+// Crisp Lucide-style 1.5px vector icons (zero emojis!)
+static void DrawLucideChevron(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br, float cx, float cy, bool up, D2D1_COLOR_F col) {
+    br->SetColor(col);
+    float dy = up ? -2.2f : 2.2f;
+    rt->DrawLine(D2D1::Point2F(cx - 4.0f, cy - dy), D2D1::Point2F(cx, cy + dy), br, 1.5f);
+    rt->DrawLine(D2D1::Point2F(cx, cy + dy), D2D1::Point2F(cx + 4.0f, cy - dy), br, 1.5f);
+}
 
-    uint32_t trackHex = on ? (hovered ? 0x2DB84E : 0x34C759) : (hovered ? 0xC7C7CC : 0xD8D8DE);
-    br->SetColor(Rgb(trackHex, alpha));
+static void DrawLucideUpdateIcon(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br, float cx, float cy,
+                                 FlyUpdater::UpdateState st, const FlyTheme::Palette &pal) {
+    if (st == FlyUpdater::UpdateState::UpToDate) {
+        br->SetColor(pal.greenSoftBg);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 11.0f, 11.0f), br);
+        br->SetColor(pal.green);
+        rt->DrawLine(D2D1::Point2F(cx - 4.0f, cy + 0.2f), D2D1::Point2F(cx - 1.0f, cy + 3.2f), br, 1.7f);
+        rt->DrawLine(D2D1::Point2F(cx - 1.0f, cy + 3.2f), D2D1::Point2F(cx + 4.5f, cy - 3.0f), br, 1.7f);
+    } else if (st == FlyUpdater::UpdateState::Available || st == FlyUpdater::UpdateState::Downloading || st == FlyUpdater::UpdateState::Applying) {
+        br->SetColor(pal.accentSoftBg);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 11.0f, 11.0f), br);
+        br->SetColor(pal.accent);
+        // Download arrow
+        rt->DrawLine(D2D1::Point2F(cx, cy - 4.5f), D2D1::Point2F(cx, cy + 3.5f), br, 1.6f);
+        rt->DrawLine(D2D1::Point2F(cx - 3.2f, cy + 0.6f), D2D1::Point2F(cx, cy + 3.8f), br, 1.6f);
+        rt->DrawLine(D2D1::Point2F(cx + 3.2f, cy + 0.6f), D2D1::Point2F(cx, cy + 3.8f), br, 1.6f);
+        rt->DrawLine(D2D1::Point2F(cx - 4.2f, cy + 5.6f), D2D1::Point2F(cx + 4.2f, cy + 5.6f), br, 1.4f);
+    } else {
+        br->SetColor(pal.subtlePillBg);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 11.0f, 11.0f), br);
+        br->SetColor(pal.textSecondary);
+        // Minimal Lucide sparkle/circle icon
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 5.2f, 5.2f), br, 1.4f);
+        rt->DrawLine(D2D1::Point2F(cx, cy - 2.4f), D2D1::Point2F(cx, cy + 0.4f), br, 1.4f);
+        rt->DrawLine(D2D1::Point2F(cx, cy + 0.4f), D2D1::Point2F(cx + 2.2f, cy + 1.8f), br, 1.4f);
+    }
+}
+
+static void DrawThemeToggle(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br, float rightX, float centerY,
+                            bool on, bool disabled, bool hovered, const FlyTheme::Palette &pal) {
+    const float w = 38.0f, h = 21.0f, r = h * 0.5f;
+    D2D1_RECT_F tr = D2D1::RectF(rightX - w, centerY - r, rightX, centerY + r);
+    float alpha = disabled ? 0.40f : 1.0f;
+
+    D2D1_COLOR_F track = on ? pal.green : pal.toggleOffTrack;
+    track.a *= alpha;
+    if (hovered && !disabled) {
+        track.r = std::min(1.0f, track.r * 0.94f);
+        track.g = std::min(1.0f, track.g * 0.94f);
+        track.b = std::min(1.0f, track.b * 0.94f);
+    }
+    br->SetColor(track);
     rt->FillRoundedRectangle(D2D1::RoundedRect(tr, r, r), br);
 
-    // Subtle floating white circular thumb + soft Apple drop shadow
-    float knobR = 9.5f;
+    float knobR = 8.4f;
     float knobCx = on ? (tr.right - r) : (tr.left + r);
-    br->SetColor(Rgb(0x000000, disabled ? 0.06f : 0.14f));
-    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobCx, centerY + 1.0f), knobR, knobR), br);
+    br->SetColor(FlyTheme::Hex(0x000000, disabled ? 0.05f : 0.14f));
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobCx, centerY + 0.9f), knobR, knobR), br);
 
-    br->SetColor(Rgb(0xFFFFFF, disabled ? 0.85f : 1.0f));
+    D2D1_COLOR_F kc = pal.toggleKnob;
+    kc.a *= (disabled ? 0.80f : 1.0f);
+    br->SetColor(kc);
     rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobCx, centerY), knobR, knobR), br);
 }
 
@@ -1038,182 +1196,366 @@ static bool GetRowBool(int idx) {
     return false;
 }
 
-static void PaintAppleWindow(HWND hwnd) {
+static void DrawFormatChip(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br,
+                           const D2D1_RECT_F &cr, const wchar_t *label, uint32_t dotRgb,
+                           bool active, bool hovered, bool interactive, const FlyTheme::Palette &pal) {
+    D2D1_COLOR_F bg = active
+        ? (hovered && interactive ? pal.subtlePillHover : pal.subtlePillBg)
+        : (hovered && interactive ? pal.cardBgHover : pal.bgCanvas);
+    D2D1_COLOR_F bd = (hovered && interactive) ? pal.accent : (active ? pal.subtlePillBorder : pal.cardBorder);
+
+    br->SetColor(bg);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(cr, 7.0f, 7.0f), br);
+    br->SetColor(bd);
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(cr, 7.0f, 7.0f), br, 1.0f);
+
+    float midY = (cr.top + cr.bottom) * 0.5f;
+    br->SetColor(active ? FlyTheme::Hex(dotRgb) : pal.textMuted);
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cr.left + 11.0f, midY), 3.1f, 3.1f), br);
+
+    br->SetColor(active ? pal.textPrimary : pal.textMuted);
+    rt->DrawTextW(label, static_cast<UINT32>(wcslen(label)), g_st.tfChip,
+                  D2D1::RectF(cr.left + 19.0f, cr.top, cr.right - 4.0f, cr.bottom), br);
+}
+
+static void PaintMainWindow(HWND hwnd) {
     if (!EnsureDeviceResources(hwnd)) return;
     ID2D1HwndRenderTarget *rt = g_st.rt;
+    const auto &pal = g_st.pal;
+
+    RECT rcCli = {};
+    GetClientRect(hwnd, &rcCli);
+    UINT pxW = static_cast<UINT>(std::max<LONG>(1, rcCli.right));
+    UINT pxH = static_cast<UINT>(std::max<LONG>(1, rcCli.bottom));
+    D2D1_SIZE_U cur = rt->GetPixelSize();
+    if (cur.width != pxW || cur.height != pxH) rt->Resize(D2D1::SizeU(pxW, pxH));
 
     rt->BeginDraw();
-    // 1. Apple macOS Sequoia light neutral canvas (#F5F5F7)
-    rt->Clear(Rgb(0xF5F5F7));
+    rt->Clear(pal.bgCanvas);
 
     ID2D1SolidColorBrush *br = nullptr;
-    rt->CreateSolidColorBrush(Rgb(0x1D1D1F), &br);
+    rt->CreateSolidColorBrush(pal.textPrimary, &br);
     if (!br) { rt->EndDraw(); return; }
 
-    // 2. Minimalist Brand Header (no heavy box, no rainbow bar — pure macOS clarity)
+    const float cardL = 22.0f, cardR = kWinDipW - 22.0f;
+
+    // ------------------------------------------------------------------------
+    // 1. Editorial Brand Header + 4-Segment Theme Switcher
+    // ------------------------------------------------------------------------
     if (g_st.appIconBmp) {
-        rt->DrawBitmap(g_st.appIconBmp, D2D1::RectF(24.0f, 16.0f, 70.0f, 62.0f), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        rt->DrawBitmap(g_st.appIconBmp, D2D1::RectF(24.0f, 17.0f, 66.0f, 59.0f), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }
 
-    br->SetColor(Rgb(0x1D1D1F));
+    br->SetColor(pal.textPrimary);
     rt->DrawTextW(kAppName, static_cast<UINT32>(wcslen(kAppName)), g_st.tfBrand,
-                  D2D1::RectF(82.0f, 14.0f, 200.0f, 42.0f), br);
+                  D2D1::RectF(78.0f, 15.0f, 190.0f, 41.0f), br);
 
-    // Subtle version pill beside FlyLook
-    D2D1_RECT_F rcVer = D2D1::RectF(164.0f, 19.0f, 214.0f, 38.0f);
-    br->SetColor(Rgb(0xE8E8ED));
-    rt->FillRoundedRectangle(D2D1::RoundedRect(rcVer, 9.0f, 9.0f), br);
-    br->SetColor(Rgb(0x6E6E73));
+    // Subtle version badge
+    D2D1_RECT_F rcVer = D2D1::RectF(158.0f, 19.5f, 206.0f, 37.5f);
+    br->SetColor(pal.subtlePillBg);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(rcVer, 8.5f, 8.5f), br);
+    br->SetColor(pal.subtlePillBorder);
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(rcVer, 8.5f, 8.5f), br, 1.0f);
+    br->SetColor(pal.textSecondary);
     rt->DrawTextW(kAppVersion, static_cast<UINT32>(wcslen(kAppVersion)), g_st.tfSmall, rcVer, br);
 
-    // Quiet Apple SF-Blue pill button: 设为默认看图 (opens Windows Default Apps straight on FlyLook!)
-    {
-        bool hov = (g_st.hoverId == HIT_BTN_DEFAPP);
-        bool prs = (g_st.pressedId == HIT_BTN_DEFAPP);
-        br->SetColor(Rgb(prs ? 0xCBE2FF : (hov ? 0xDCEBFF : 0xEAF3FF)));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(g_st.rcBtnDefApp, 8.0f, 8.0f), br);
-        br->SetColor(Rgb(0x007AFF));
-        rt->DrawTextW(L"设为默认看图", 6, g_st.tfSmall, g_st.rcBtnDefApp, br);
+    // Theme Segmented Control (纸艺 | 浅色 | 暗房 | 自动)
+    D2D1_RECT_F rcSegTrack = D2D1::RectF(cardR - 184.0f, 16.0f, cardR, 46.0f);
+    br->SetColor(pal.segTrackBg);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(rcSegTrack, 9.0f, 9.0f), br);
+    for (int i = 0; i < 4; ++i) {
+        bool active = (g_st.themeMode == i);
+        bool hov    = (g_st.hoverId == HIT_THEME_BASE + i);
+        if (active) {
+            br->SetColor(pal.segActiveBg);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(g_st.rcThemeSeg[i], 6.5f, 6.5f), br);
+            br->SetColor(pal.cardBorder);
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(g_st.rcThemeSeg[i], 6.5f, 6.5f), br, 0.8f);
+        } else if (hov) {
+            br->SetColor(pal.subtlePillHover);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(g_st.rcThemeSeg[i], 6.5f, 6.5f), br);
+        }
+        br->SetColor(active ? pal.textPrimary : pal.textSecondary);
+        rt->DrawTextW(kThemeLabels[i], static_cast<UINT32>(wcslen(kThemeLabels[i])), g_st.tfSmall, g_st.rcThemeSeg[i], br);
     }
 
-    // Calm live status line with Apple green indicator dot
-    float dotY = 52.0f;
-    br->SetColor(Rgb(g_st.isInstalled ? 0x34C759 : 0xAEAEB2));
-    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(86.0f, dotY), 3.8f, 3.8f), br);
-
+    // Calm live status line
+    br->SetColor(g_st.isInstalled ? pal.green : pal.textMuted);
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(82.0f, 52.0f), 3.6f, 3.6f), br);
     wchar_t stLine[128] = {};
     if (g_st.isInstalled) {
-        _snwprintf(stLine, 127, L"已生效  ·  %d 种设计格式  ·  %ls",
-                   g_st.activeFmtCount, g_st.trayRunning ? L"空格高清快看运行中" : L"空格快看未开启");
+        _snwprintf(stLine, 127, L"已就绪  ·  %d 种源文件 + 常用图片  ·  %ls",
+                   g_st.activeFmtCount, g_st.trayRunning ? L"GPU 空格快看运行中" : L"空格快看未开启");
     } else {
         wcscpy(stLine, L"未安装  ·  点击下方「一键安装并生效」即刻启用");
     }
-    br->SetColor(Rgb(0x6E6E73));
+    br->SetColor(pal.textSecondary);
     rt->DrawTextW(stLine, static_cast<UINT32>(wcslen(stLine)), g_st.tfRowSub,
-                  D2D1::RectF(96.0f, 44.5f, kWinDipW - 24.0f, 62.0f), br);
+                  D2D1::RectF(92.0f, 44.5f, cardR, 62.0f), br);
 
-    // 3. Section 1: Preferences Grouped Card (macOS Inset Grouped Style)
-    br->SetColor(Rgb(0x86868B));
-    rt->DrawTextW(L"偏好设置", 4, g_st.tfSection, D2D1::RectF(30.0f, 88.0f, 200.0f, 106.0f), br);
+    // ------------------------------------------------------------------------
+    // 2. Card 1: Hot-Update & System Default Image Viewer Strip (y = 84..136)
+    // ------------------------------------------------------------------------
+    D2D1_RECT_F rcCardUpd = D2D1::RectF(cardL, 84.0f, cardR, 136.0f);
+    br->SetColor(pal.cardBg);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(rcCardUpd, 11.0f, 11.0f), br);
+    br->SetColor(pal.cardBorder);
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(rcCardUpd, 11.0f, 11.0f), br, 1.0f);
 
-    D2D1_RECT_F rcCard1 = D2D1::RectF(22.0f, 112.0f, kWinDipW - 22.0f, 372.0f);
-    br->SetColor(Rgb(0xFFFFFF));
-    rt->FillRoundedRectangle(D2D1::RoundedRect(rcCard1, 12.0f, 12.0f), br);
+    DrawLucideUpdateIcon(rt, br, cardL + 26.0f, 110.0f, g_st.updState, pal);
+
+    std::wstring updTitle, updSub;
+    switch (g_st.updState) {
+        case FlyUpdater::UpdateState::Checking:
+            updTitle = L"正在检查更新…";
+            updSub   = L"正在连接 GitHub Releases 获取最新版本信息";
+            break;
+        case FlyUpdater::UpdateState::UpToDate:
+            updTitle = std::wstring(L"已是最新版本 ") + kAppVersion;
+            updSub   = L"所有渲染引擎与空格快看模块均已同步";
+            break;
+        case FlyUpdater::UpdateState::Available:
+            updTitle = std::wstring(L"发现新版本 ") + g_st.updLatestTag;
+            updSub   = L"点击右侧「立即热更新」零中断在线升级";
+            break;
+        case FlyUpdater::UpdateState::Downloading: {
+            wchar_t t[96] = {};
+            _snwprintf(t, 95, L"正在下载 %ls（%d%%）…", g_st.updLatestTag.c_str(), g_st.updProgress);
+            updTitle = t;
+            updSub   = L"下载完成后将自动热替换核心并重启托盘";
+            break;
+        }
+        case FlyUpdater::UpdateState::Applying:
+            updTitle = std::wstring(L"正在热替换 ") + g_st.updLatestTag + L"…";
+            updSub   = L"正在无缝切换核心文件，请稍候 1 秒";
+            break;
+        case FlyUpdater::UpdateState::Error:
+            updTitle = L"检查或更新未完成";
+            updSub   = g_st.updErr.empty() ? L"请检查网络后重试" : g_st.updErr;
+            break;
+        default:
+            updTitle = std::wstring(L"热升级就绪 · ") + kAppVersion;
+            updSub   = L"支持一键检查并在线热更新，告别离线包";
+            break;
+    }
+
+    float updTxtR = g_st.rcBtnUpdate.left - 10.0f;
+    br->SetColor(g_st.updState == FlyUpdater::UpdateState::Available ? pal.accentText : pal.textPrimary);
+    rt->DrawTextW(updTitle.c_str(), static_cast<UINT32>(updTitle.size()), g_st.tfRowTitle,
+                  D2D1::RectF(cardL + 46.0f, 92.0f, updTxtR, 111.0f), br);
+    br->SetColor(pal.textSecondary);
+    rt->DrawTextW(updSub.c_str(), static_cast<UINT32>(updSub.size()), g_st.tfRowSub,
+                  D2D1::RectF(cardL + 46.0f, 111.5f, updTxtR, 129.0f), br);
+
+    // Live download progress hairline along bottom of Card 1
+    if (g_st.updState == FlyUpdater::UpdateState::Downloading || g_st.updState == FlyUpdater::UpdateState::Applying) {
+        float pct = (g_st.updState == FlyUpdater::UpdateState::Applying) ? 1.0f : (static_cast<float>(g_st.updProgress) / 100.0f);
+        float pw = (cardR - cardL - 22.0f) * std::max(0.06f, std::min(1.0f, pct));
+        br->SetColor(pal.accent);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cardL + 11.0f, 133.0f, cardL + 11.0f + pw, 135.5f), 1.2f, 1.2f), br);
+    }
+
+    // Button: 检查更新 / 立即热更新
+    {
+        bool isAvail = (g_st.updState == FlyUpdater::UpdateState::Available);
+        bool isBusyUpd = (g_st.updState == FlyUpdater::UpdateState::Checking ||
+                          g_st.updState == FlyUpdater::UpdateState::Downloading ||
+                          g_st.updState == FlyUpdater::UpdateState::Applying);
+        bool hov = (!isBusyUpd && g_st.hoverId == HIT_BTN_UPDATE);
+        D2D1_COLOR_F bg = isAvail ? (hov ? pal.primaryBtnHover : pal.primaryBtnBg)
+                                  : (hov ? pal.subtlePillHover : pal.subtlePillBg);
+        br->SetColor(bg);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(g_st.rcBtnUpdate, 7.5f, 7.5f), br);
+        if (!isAvail) {
+            br->SetColor(pal.subtlePillBorder);
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(g_st.rcBtnUpdate, 7.5f, 7.5f), br, 1.0f);
+        }
+        const wchar_t *uTxt = isAvail ? L"立即热更新" : (isBusyUpd ? L"处理中…" : L"检查更新");
+        br->SetColor(isAvail ? pal.primaryBtnText : (isBusyUpd ? pal.textMuted : pal.textPrimary));
+        rt->DrawTextW(uTxt, static_cast<UINT32>(wcslen(uTxt)), g_st.tfSmall, g_st.rcBtnUpdate, br);
+    }
+
+    // Button: 设为默认看图
+    {
+        bool hov = (g_st.hoverId == HIT_BTN_DEFAPP);
+        br->SetColor(hov ? pal.subtlePillHover : pal.accentSoftBg);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(g_st.rcBtnDefApp, 7.5f, 7.5f), br);
+        br->SetColor(pal.accentText);
+        rt->DrawTextW(L"设为默认看图", 6, g_st.tfSmall, g_st.rcBtnDefApp, br);
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Section 2: Preferences Grouped Card (y = 150..392)
+    // ------------------------------------------------------------------------
+    br->SetColor(pal.textMuted);
+    rt->DrawTextW(L"核心偏好", 4, g_st.tfSection, D2D1::RectF(28.0f, 150.0f, 200.0f, 168.0f), br);
+
+    D2D1_RECT_F rcCardPref = D2D1::RectF(cardL, 172.0f, cardR, 392.0f);
+    br->SetColor(pal.cardBg);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(rcCardPref, 11.0f, 11.0f), br);
 
     for (int i = 0; i < 5; ++i) {
         const D2D1_RECT_F &rr = g_st.rcRow[i];
         bool disabled = (i == 4 && !g_st.opt.enableSpacePreview);
-        bool hovered = (!disabled && g_st.hoverId == kRows[i].id);
+        bool hovered  = (!disabled && g_st.hoverId == kRows[i].id);
 
         if (hovered) {
-            br->SetColor(Rgb(0xF8F8FA));
-            float rTop = (i == 0) ? 12.0f : 0.0f;
-            float rBot = (i == 4) ? 12.0f : 0.0f;
-            if (rTop > 0.0f || rBot > 0.0f) {
-                rt->FillRoundedRectangle(D2D1::RoundedRect(rr, 10.0f, 10.0f), br);
-            } else {
-                rt->FillRectangle(rr, br);
-            }
+            br->SetColor(pal.cardBgHover);
+            if (i == 0 || i == 4) rt->FillRoundedRectangle(D2D1::RoundedRect(rr, 10.0f, 10.0f), br);
+            else rt->FillRectangle(rr, br);
         }
         if (i > 0) {
-            br->SetColor(Rgb(0xEFEFF4));
+            br->SetColor(pal.divider);
             rt->DrawLine(D2D1::Point2F(rr.left + 16.0f, rr.top), D2D1::Point2F(rr.right - 16.0f, rr.top), br, 1.0f);
         }
 
-        float textAlpha = disabled ? 0.42f : 1.0f;
-        br->SetColor(Rgb(0x1D1D1F, textAlpha));
+        float textAlpha = disabled ? 0.40f : 1.0f;
+        D2D1_COLOR_F tc = pal.textPrimary; tc.a *= textAlpha;
+        br->SetColor(tc);
         rt->DrawTextW(kRows[i].title, static_cast<UINT32>(wcslen(kRows[i].title)), g_st.tfRowTitle,
-                      D2D1::RectF(rr.left + 16.0f, rr.top + 9.0f, rr.right - 72.0f, rr.top + 28.0f), br);
+                      D2D1::RectF(rr.left + 16.0f, rr.top + 6.5f, rr.right - 70.0f, rr.top + 24.0f), br);
 
-        br->SetColor(Rgb(0x86868B, textAlpha));
+        D2D1_COLOR_F sc = pal.textSecondary; sc.a *= textAlpha;
+        br->SetColor(sc);
         rt->DrawTextW(kRows[i].subtitle, static_cast<UINT32>(wcslen(kRows[i].subtitle)), g_st.tfRowSub,
-                      D2D1::RectF(rr.left + 16.0f, rr.top + 28.0f, rr.right - 72.0f, rr.bottom - 4.0f), br);
+                      D2D1::RectF(rr.left + 16.0f, rr.top + 24.5f, rr.right - 70.0f, rr.bottom - 3.0f), br);
 
-        DrawAppleToggle(rt, br, rr.right - 16.0f, (rr.top + rr.bottom) * 0.5f,
-                        GetRowBool(i), disabled, hovered);
+        DrawThemeToggle(rt, br, rr.right - 16.0f, (rr.top + rr.bottom) * 0.5f,
+                        GetRowBool(i), disabled, hovered, pal);
     }
 
-    br->SetColor(Rgb(0xE5E5EA));
-    rt->DrawRoundedRectangle(D2D1::RoundedRect(rcCard1, 12.0f, 12.0f), br, 1.0f);
+    br->SetColor(pal.cardBorder);
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(rcCardPref, 11.0f, 11.0f), br, 1.0f);
 
-    // 4. Section 2: Supported Designer Formats (15 Interactive Apple Pill Chips)
-    br->SetColor(Rgb(0x86868B));
-    const wchar_t *sec2Title = L"支持的设计师格式（15 种）";
-    rt->DrawTextW(sec2Title, static_cast<UINT32>(wcslen(sec2Title)), g_st.tfSection, D2D1::RectF(30.0f, 386.0f, 280.0f, 404.0f), br);
+    // ------------------------------------------------------------------------
+    // 4. Section 3: High-Frequency 8 Formats + Collapsible Drawer (+15)
+    // ------------------------------------------------------------------------
+    br->SetColor(pal.textMuted);
+    const wchar_t *secFmtTitle = L"支持的文件格式（高频直出 · 共 23 种）";
+    rt->DrawTextW(secFmtTitle, static_cast<UINT32>(wcslen(secFmtTitle)), g_st.tfSection,
+                  D2D1::RectF(28.0f, 406.0f, 340.0f, 424.0f), br);
 
-    // Quiet SF-Blue text actions: 全选 / 仅常用
-    br->SetColor(Rgb(g_st.hoverId == HIT_LINK_ALL ? 0x0051B5 : 0x007AFF));
+    br->SetColor(g_st.hoverId == HIT_LINK_ALL ? pal.textPrimary : pal.accentText);
     rt->DrawTextW(L"全选", 2, g_st.tfSmall, g_st.rcLinkAll, br);
-    br->SetColor(Rgb(g_st.hoverId == HIT_LINK_COMMON ? 0x0051B5 : 0x007AFF));
+    br->SetColor(g_st.hoverId == HIT_LINK_COMMON ? pal.textPrimary : pal.accentText);
     rt->DrawTextW(L"仅常用", 3, g_st.tfSmall, g_st.rcLinkCommon, br);
 
-    D2D1_RECT_F rcCard2 = D2D1::RectF(22.0f, 410.0f, kWinDipW - 22.0f, 549.0f);
-    br->SetColor(Rgb(0xFFFFFF));
-    rt->FillRoundedRectangle(D2D1::RoundedRect(rcCard2, 12.0f, 12.0f), br);
-    br->SetColor(Rgb(0xE5E5EA));
-    rt->DrawRoundedRectangle(D2D1::RoundedRect(rcCard2, 12.0f, 12.0f), br, 1.0f);
+    D2D1_RECT_F rcCardFmt = D2D1::RectF(cardL, 430.0f, cardR, g_st.card2Bottom);
+    br->SetColor(pal.cardBg);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(rcCardFmt, 11.0f, 11.0f), br);
 
-    for (int i = 0; i < kNumFormats; ++i) {
-        const D2D1_RECT_F &cr = g_st.rcFmt[i];
-        bool on = g_st.opt.formatEnabled[i];
-        bool hov = (g_st.hoverId == HIT_FMT_BASE + i);
+    const float gridL = cardL + 14.0f;
+    const float gridW = (cardR - cardL) - 28.0f;
+    const float gap4  = 10.0f;
+    const float w4    = (gridW - gap4 * 3.0f) / 4.0f;
 
-        uint32_t fillHex = on ? (hov ? 0xE6F2FF : 0xF2F8FF) : (hov ? 0xECECF1 : 0xF5F5F7);
-        uint32_t bdHex   = on ? (hov ? 0x80BFFF : 0xC2DFFF) : (hov ? 0xD1D1D6 : 0xE8E8ED);
-        br->SetColor(Rgb(fillHex));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(cr, 8.0f, 8.0f), br);
-        br->SetColor(Rgb(bdHex));
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(cr, 8.0f, 8.0f), br, 1.0f);
-
-        // Micro signature accent dot
-        float midY = (cr.top + cr.bottom) * 0.5f;
-        br->SetColor(Rgb(on ? kFormats[i].dotRgb : 0xC7C7CC));
-        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cr.left + 12.0f, midY), 3.4f, 3.4f), br);
-
-        br->SetColor(Rgb(on ? 0x1D1D1F : 0x8E8E93));
-        rt->DrawTextW(kFormats[i].ext, static_cast<UINT32>(wcslen(kFormats[i].ext)), g_st.tfChip,
-                      D2D1::RectF(cr.left + 21.0f, cr.top, cr.right - 4.0f, cr.bottom), br);
+    // Row 1: Top-4 Common Raster Images (JPG / PNG / WebP / GIF)
+    br->SetColor(pal.textMuted);
+    const wchar_t *subImg1 = L"常用图片（支持原图查看、空格快看与缩略图防顶出）";
+    rt->DrawTextW(subImg1, static_cast<UINT32>(wcslen(subImg1)), g_st.tfRowSub,
+                  D2D1::RectF(gridL, 438.0f, cardR - 14.0f, 454.0f), br);
+    for (int i = 0; i < 4; ++i) {
+        float x = gridL + i * (w4 + gap4);
+        D2D1_RECT_F cr = D2D1::RectF(x, 458.0f, x + w4, 488.0f);
+        DrawFormatChip(rt, br, cr, kCommonImages[i].label, kCommonImages[i].dotRgb, true, false, false, pal);
     }
 
-    // 5. Bottom Apple Action Pills
+    // Row 2: Top-4 Common Designer Source Files (AI / PSD / PDF / SVG — clickable toggles!)
+    br->SetColor(pal.textMuted);
+    const wchar_t *subDes1 = L"常用设计源文件（点击可单独开关缩略图接管）";
+    rt->DrawTextW(subDes1, static_cast<UINT32>(wcslen(subDes1)), g_st.tfRowSub,
+                  D2D1::RectF(gridL, 496.0f, cardR - 14.0f, 512.0f), br);
+    for (int i = 0; i < 4; ++i) {
+        int fi = kCommonDesignIdx[i];
+        DrawFormatChip(rt, br, g_st.rcFmt[fi], kFormats[fi].ext, kFormats[fi].dotRgb,
+                       g_st.opt.formatEnabled[fi], g_st.hoverId == HIT_FMT_BASE + fi, true, pal);
+    }
+
+    // Collapsible Drawer Trigger Bar (y = 558..594)
+    br->SetColor(pal.divider);
+    rt->DrawLine(D2D1::Point2F(cardL + 14.0f, 558.0f), D2D1::Point2F(cardR - 14.0f, 558.0f), br, 1.0f);
+    if (g_st.hoverId == HIT_DRAWER_TOGGLE) {
+        br->SetColor(pal.cardBgHover);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(cardL + 1.0f, 559.0f, cardR - 1.0f, g_st.formatsExpanded ? 593.0f : g_st.card2Bottom - 1.0f),
+            g_st.formatsExpanded ? 0.0f : 10.0f, g_st.formatsExpanded ? 0.0f : 10.0f), br);
+    }
+    const wchar_t *drawerTxt = g_st.formatsExpanded
+        ? L"收起更多专业与扩展格式"
+        : L"展开更多格式（+15 种：CDR · EPS · PSB · Sketch · Figma · TIF · HEIC…）";
+    br->SetColor(g_st.hoverId == HIT_DRAWER_TOGGLE ? pal.textPrimary : pal.textSecondary);
+    rt->DrawTextW(drawerTxt, static_cast<UINT32>(wcslen(drawerTxt)), g_st.tfSmallLeft,
+                  D2D1::RectF(gridL, 560.0f, cardR - 36.0f, 592.0f), br);
+    DrawLucideChevron(rt, br, cardR - 22.0f, 576.0f, g_st.formatsExpanded, pal.textSecondary);
+
+    // Expanded Drawer Content (11 Specialized Designer Source Files + 4 Extended Image Formats)
+    if (g_st.formatsExpanded) {
+        br->SetColor(pal.textMuted);
+        const wchar_t *subDes2 = L"专业设计源文件（11 种 · 点击可单独开关）";
+        rt->DrawTextW(subDes2, static_cast<UINT32>(wcslen(subDes2)), g_st.tfRowSub,
+                      D2D1::RectF(gridL, 596.0f, cardR - 14.0f, 612.0f), br);
+        for (int i = 0; i < 11; ++i) {
+            int fi = kMoreDesignIdx[i];
+            DrawFormatChip(rt, br, g_st.rcFmt[fi], kFormats[fi].ext, kFormats[fi].dotRgb,
+                           g_st.opt.formatEnabled[fi], g_st.hoverId == HIT_FMT_BASE + fi, true, pal);
+        }
+
+        br->SetColor(pal.textMuted);
+        const wchar_t *subImg2 = L"其他图片格式（内置看图与缩略图支持）";
+        rt->DrawTextW(subImg2, static_cast<UINT32>(wcslen(subImg2)), g_st.tfRowSub,
+                      D2D1::RectF(gridL, 688.0f, cardR - 14.0f, 704.0f), br);
+        for (int i = 0; i < 4; ++i) {
+            float x = gridL + i * (w4 + gap4);
+            D2D1_RECT_F cr = D2D1::RectF(x, 707.0f, x + w4, 735.0f);
+            DrawFormatChip(rt, br, cr, kMoreImages[i].label, kMoreImages[i].dotRgb, true, false, false, pal);
+        }
+    }
+
+    br->SetColor(pal.cardBorder);
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(rcCardFmt, 11.0f, 11.0f), br, 1.0f);
+
+    // ------------------------------------------------------------------------
+    // 5. Footer Action Pills + Quiet Status / Toast Line
+    // ------------------------------------------------------------------------
     {
         bool hov = (g_st.hoverId == HIT_BTN_APPLY);
-        bool prs = (g_st.pressedId == HIT_BTN_APPLY);
-        uint32_t bg = g_st.busy ? 0x8EC2FF : (prs ? 0x0058BD : (hov ? 0x006AE0 : 0x007AFF));
-        br->SetColor(Rgb(bg));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(g_st.rcBtnApply, 10.0f, 10.0f), br);
-        br->SetColor(Rgb(0xFFFFFF));
+        D2D1_COLOR_F bg = g_st.busy ? pal.textMuted : (hov ? pal.primaryBtnHover : pal.primaryBtnBg);
+        br->SetColor(bg);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(g_st.rcBtnApply, 9.5f, 9.5f), br);
+        br->SetColor(pal.primaryBtnText);
         const wchar_t *cta = g_st.busy ? L"正在应用…" : (g_st.isInstalled ? L"保存并应用设置" : L"一键安装并生效");
         rt->DrawTextW(cta, static_cast<UINT32>(wcslen(cta)), g_st.tfBtn, g_st.rcBtnApply, br);
     }
     {
         bool hov = (g_st.hoverId == HIT_BTN_REFRESH);
-        bool prs = (g_st.pressedId == HIT_BTN_REFRESH);
-        br->SetColor(Rgb(prs ? 0xE5E5EA : (hov ? 0xF0F0F5 : 0xFFFFFF)));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(g_st.rcBtnRefresh, 10.0f, 10.0f), br);
-        br->SetColor(Rgb(0xD8D8DF));
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(g_st.rcBtnRefresh, 10.0f, 10.0f), br, 1.0f);
-        br->SetColor(Rgb(0x1D1D1F));
+        br->SetColor(hov ? pal.subtlePillHover : pal.cardBg);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(g_st.rcBtnRefresh, 9.5f, 9.5f), br);
+        br->SetColor(pal.cardBorder);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(g_st.rcBtnRefresh, 9.5f, 9.5f), br, 1.0f);
+        br->SetColor(pal.textPrimary);
         rt->DrawTextW(L"刷新缩略图缓存", 7, g_st.tfBtn, g_st.rcBtnRefresh, br);
     }
     {
         bool enabled = g_st.isInstalled && !g_st.busy;
         bool hov = enabled && (g_st.hoverId == HIT_BTN_UNINST);
-        bool prs = enabled && (g_st.pressedId == HIT_BTN_UNINST);
-        br->SetColor(Rgb(prs ? 0xFFE2E0 : (hov ? 0xFFF2F2 : 0xFFFFFF), enabled ? 1.0f : 0.6f));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(g_st.rcBtnUninst, 10.0f, 10.0f), br);
-        br->SetColor(Rgb(hov ? 0xFFCCC9 : 0xE2E2E8));
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(g_st.rcBtnUninst, 10.0f, 10.0f), br, 1.0f);
-        br->SetColor(Rgb(hov ? 0xFF3B30 : 0x6E6E73, enabled ? 1.0f : 0.45f));
+        D2D1_COLOR_F bg = hov ? pal.redSoftBg : pal.cardBg;
+        bg.a *= (enabled ? 1.0f : 0.55f);
+        br->SetColor(bg);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(g_st.rcBtnUninst, 9.5f, 9.5f), br);
+        br->SetColor(hov ? pal.red : pal.cardBorder);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(g_st.rcBtnUninst, 9.5f, 9.5f), br, 1.0f);
+        D2D1_COLOR_F tc = hov ? pal.red : pal.textSecondary;
+        tc.a *= (enabled ? 1.0f : 0.45f);
+        br->SetColor(tc);
         rt->DrawTextW(L"彻底卸载", 4, g_st.tfBtn, g_st.rcBtnUninst, br);
     }
 
-    // 6. Quiet Footer or Live Toast Feedback
     bool showToast = (!g_st.toastText.empty() && GetTickCount64() < g_st.toastUntil);
-    br->SetColor(Rgb(showToast ? 0x007AFF : 0x98989D));
-    const wchar_t *foot = showToast ? g_st.toastText.c_str() : L"MIT 开源  ·  免管理员权限 (HKCU)  ·  零第三方依赖";
+    br->SetColor(showToast ? pal.accentText : pal.textMuted);
+    const wchar_t *foot = showToast ? g_st.toastText.c_str() : L"MIT 开源  ·  GPU 硬件加速  ·  免管理员权限 (HKCU)  ·  零外置依赖";
+    float footY = g_st.rcBtnApply.bottom + 10.0f;
     rt->DrawTextW(foot, static_cast<UINT32>(wcslen(foot)), g_st.tfSmall,
-                  D2D1::RectF(22.0f, 618.0f, kWinDipW - 22.0f, 640.0f), br);
+                  D2D1::RectF(cardL, footY, cardR, footY + 20.0f), br);
 
     br->Release();
     HRESULT hr = rt->EndDraw();
@@ -1221,18 +1563,23 @@ static void PaintAppleWindow(HWND hwnd) {
 }
 
 static int HitTestDip(float x, float y) {
+    for (int i = 0; i < 4; ++i) {
+        if (PtInDip(g_st.rcThemeSeg[i], x, y)) return HIT_THEME_BASE + i;
+    }
+    if (PtInDip(g_st.rcBtnUpdate, x, y)) return HIT_BTN_UPDATE;
+    if (PtInDip(g_st.rcBtnDefApp, x, y)) return HIT_BTN_DEFAPP;
     for (int i = 0; i < 5; ++i) {
         if (PtInDip(g_st.rcRow[i], x, y)) {
             if (i == 4 && !g_st.opt.enableSpacePreview) return HIT_NONE;
             return kRows[i].id;
         }
     }
-    if (PtInDip(g_st.rcLinkAll, x, y))    return HIT_LINK_ALL;
-    if (PtInDip(g_st.rcLinkCommon, x, y)) return HIT_LINK_COMMON;
+    if (PtInDip(g_st.rcLinkAll, x, y))       return HIT_LINK_ALL;
+    if (PtInDip(g_st.rcLinkCommon, x, y))    return HIT_LINK_COMMON;
+    if (PtInDip(g_st.rcDrawerToggle, x, y))  return HIT_DRAWER_TOGGLE;
     for (int i = 0; i < kNumFormats; ++i) {
         if (PtInDip(g_st.rcFmt[i], x, y)) return HIT_FMT_BASE + i;
     }
-    if (PtInDip(g_st.rcBtnDefApp, x, y))  return HIT_BTN_DEFAPP;
     if (PtInDip(g_st.rcBtnApply, x, y))   return HIT_BTN_APPLY;
     if (PtInDip(g_st.rcBtnRefresh, x, y)) return HIT_BTN_REFRESH;
     if (g_st.isInstalled && PtInDip(g_st.rcBtnUninst, x, y)) return HIT_BTN_UNINST;
@@ -1246,13 +1593,26 @@ static void RefreshStatusState() {
 
 static void ShowToast(HWND hwnd, const wchar_t *msg) {
     g_st.toastText = msg;
-    g_st.toastUntil = GetTickCount64() + 4500;
-    SetTimer(hwnd, 1, 4600, nullptr);
+    g_st.toastUntil = GetTickCount64() + 5000;
+    SetTimer(hwnd, 1, 5100, nullptr);
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 static void HandleClick(HWND hwnd, int hit) {
     if (g_st.busy) return;
+    if (hit >= HIT_THEME_BASE && hit < HIT_THEME_BASE + 4) {
+        int newMode = hit - HIT_THEME_BASE;
+        if (newMode != g_st.themeMode) {
+            g_st.themeMode = newMode;
+            g_st.pal = FlyTheme::GetPalette(newMode);
+            FlyTheme::SaveThemeMode(newMode);
+            SyncTitlebarTheme(hwnd);
+            FlyPreview::NotifyTrayThemeChanged();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return;
+    }
+
     switch (hit) {
         case HIT_ROW_BANNER:  g_st.opt.enableTopBanner      = !g_st.opt.enableTopBanner;      break;
         case HIT_ROW_PADDING: g_st.opt.enableExtremePadding = !g_st.opt.enableExtremePadding; break;
@@ -1265,12 +1625,36 @@ static void HandleClick(HWND hwnd, int hit) {
         case HIT_LINK_COMMON:
             for (int i = 0; i < kNumFormats; ++i) g_st.opt.formatEnabled[i] = kFormats[i].commonPreset;
             break;
+        case HIT_DRAWER_TOGGLE:
+            g_st.formatsExpanded = !g_st.formatsExpanded;
+            ComputeLayoutRects();
+            ResizeWindowToContent(hwnd);
+            break;
+        case HIT_BTN_UPDATE: {
+            if (g_st.updState == FlyUpdater::UpdateState::Checking ||
+                g_st.updState == FlyUpdater::UpdateState::Downloading ||
+                g_st.updState == FlyUpdater::UpdateState::Applying) {
+                return;
+            }
+            if (g_st.updState == FlyUpdater::UpdateState::Available && !g_st.updDownloadUrl.empty()) {
+                g_st.updState = FlyUpdater::UpdateState::Downloading;
+                g_st.updProgress = 0;
+                std::wstring instDir = GetInstallDir();
+                if (instDir.empty()) instDir = GetExeDir();
+                FlyUpdater::StartApplyHotUpdateAsync(hwnd, instDir, g_st.updLatestTag, g_st.updDownloadUrl);
+            } else {
+                g_st.updState = FlyUpdater::UpdateState::Checking;
+                g_st.updErr.clear();
+                FlyUpdater::StartCheckUpdateAsync(hwnd, kAppVersion);
+            }
+            ComputeLayoutRects();
+            break;
+        }
         case HIT_BTN_DEFAPP: {
             std::wstring dstExe = GetInstallDir() + L"\\FlyLook.exe";
             if (!FileExists(dstExe)) dstExe = GetExePath();
             RegisterAsDefaultImageViewer(dstExe);
             SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-            // Open Windows 11/10 official Default Apps page focused directly on FlyLook (1 click to claim JPG/PNG/WebP/GIF!)
             HINSTANCE hi = ShellExecuteW(hwnd, L"open", L"ms-settings:defaultapps?registeredAppUser=FlyLook", nullptr, nullptr, SW_SHOWNORMAL);
             if (reinterpret_cast<INT_PTR>(hi) <= 32) {
                 ShellExecuteW(hwnd, L"open", L"ms-settings:defaultapps", nullptr, nullptr, SW_SHOWNORMAL);
@@ -1346,11 +1730,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             g_st.dpi = pfnDpi ? pfnDpi(hwnd) : 96;
             if (g_st.dpi < 96) g_st.dpi = 96;
 
-            // Seamless macOS-style titlebar matching #F5F5F7 canvas on Windows 11!
-            COLORREF capCol = RGB(245, 245, 247);
-            COLORREF txtCol = RGB(29, 29, 31);
-            DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &capCol, sizeof(capCol));
-            DwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */,    &txtCol, sizeof(txtCol));
+            g_st.pal = FlyTheme::GetPalette(g_st.themeMode);
+            SyncTitlebarTheme(hwnd);
             DWORD corner = 2 /* DWMWCP_ROUND */;
             DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corner, sizeof(corner));
 
@@ -1363,6 +1744,68 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             g_st.opt = LoadCurrentOptions();
             RefreshStatusState();
             ComputeLayoutRects();
+            if (!g_st.startupToast.empty()) {
+                ShowToast(hwnd, g_st.startupToast.c_str());
+                g_st.startupToast.clear();
+            }
+            return 0;
+        }
+        case FlyUpdater::WM_APP_UPDATE_CHECK_DONE: {
+            auto *res = reinterpret_cast<FlyUpdater::UpdateCheckResult *>(lParam);
+            if (res) {
+                if (res->ok) {
+                    g_st.updLatestTag = res->latestTag;
+                    g_st.updDownloadUrl = res->downloadUrl;
+                    if (res->hasUpdate) {
+                        g_st.updState = FlyUpdater::UpdateState::Available;
+                        ShowToast(hwnd, (L"发现新版本 " + res->latestTag + L"，点击「立即热更新」即可在线升级").c_str());
+                    } else {
+                        g_st.updState = FlyUpdater::UpdateState::UpToDate;
+                        ShowToast(hwnd, (std::wstring(L"当前已是最新版本 ") + kAppVersion).c_str());
+                    }
+                } else {
+                    g_st.updState = FlyUpdater::UpdateState::Error;
+                    g_st.updErr = res->errMsg;
+                }
+                delete res;
+                ComputeLayoutRects();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case FlyUpdater::WM_APP_UPDATE_PROGRESS: {
+            g_st.updProgress = static_cast<int>(wParam);
+            if (lParam == 1) g_st.updState = FlyUpdater::UpdateState::Applying;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case FlyUpdater::WM_APP_UPDATE_APPLY_DONE: {
+            auto *res = reinterpret_cast<FlyUpdater::UpdateApplyResult *>(lParam);
+            if (res) {
+                if (res->ok && !res->newExePath.empty()) {
+                    // Launch newly swapped FlyLook.exe --post-update <tag> and cleanly exit this old process!
+                    std::wstring cmd = L"\"" + res->newExePath + L"\" --post-update " + res->newTag;
+                    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+                    cmdBuf.push_back(L'\0');
+                    STARTUPINFOW si = {}; si.cb = sizeof(si);
+                    PROCESS_INFORMATION pi = {};
+                    if (CreateProcessW(res->newExePath.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
+                                       DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &si, &pi)) {
+                        CloseHandle(pi.hThread);
+                        CloseHandle(pi.hProcess);
+                    }
+                    delete res;
+                    DestroyWindow(hwnd);
+                    return 0;
+                } else {
+                    g_st.updState = FlyUpdater::UpdateState::Error;
+                    g_st.updErr = res->errMsg.empty() ? L"热更新失败" : res->errMsg;
+                    ShowToast(hwnd, g_st.updErr.c_str());
+                    delete res;
+                    ComputeLayoutRects();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
             return 0;
         }
         case WM_ERASEBKGND:
@@ -1370,7 +1813,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         case WM_PAINT: {
             PAINTSTRUCT ps = {};
             BeginPaint(hwnd, &ps);
-            PaintAppleWindow(hwnd);
+            PaintMainWindow(hwnd);
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -1437,6 +1880,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             SafeRel(g_st.tfChip);
             SafeRel(g_st.tfBtn);
             SafeRel(g_st.tfSmall);
+            SafeRel(g_st.tfSmallLeft);
             SafeRel(g_st.dwFac);
             SafeRel(g_st.d2dFac);
             PostQuitMessage(0);
@@ -1455,6 +1899,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
         auto pfn = reinterpret_cast<PFN_SetDpiCtx>(GetProcAddress(hU32, "SetProcessDpiAwarenessContext"));
         if (pfn) pfn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+
+    // Load saved theme first (can be overridden by --theme for preview/QA)
+    AppleUi::g_st.themeMode = FlyTheme::LoadSavedThemeMode();
 
     if (lpCmdLine && lpCmdLine[0]) {
         int argc = 0;
@@ -1493,8 +1940,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
             CoUninitialize();
             return rc;
         }
-        // Double-clicking an image associated with FlyLook (or Right-Click -> Open with FlyLook):
-        // Windows passes the file path directly as argv[1]! Launch Official Full-Precision Viewer Mode!
+        // Double-clicking an image associated with FlyLook (Windows passes file path as argv[1])
         if (argv && argc >= 2 && argv[1][0] != L'-') {
             std::wstring targetPath = argv[1];
             DWORD attr = GetFileAttributesW(targetPath.c_str());
@@ -1506,6 +1952,33 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
             }
             CoUninitialize();
             return 1;
+        }
+
+        // Handle post-hot-update seamless activation (silent apply + start new tray + open GUI with toast)
+        if (cmd.find(L"--post-update") != std::wstring::npos) {
+            std::wstring newTag = kAppVersion;
+            if (argv) {
+                for (int i = 1; i + 1 < argc; ++i) {
+                    if (_wcsicmp(argv[i], L"--post-update") == 0) { newTag = argv[i + 1]; break; }
+                }
+            }
+            AppOptions opt = LoadCurrentOptions();
+            std::wstring err;
+            DoInstallOrApply(opt, false, err);
+            AppleUi::g_st.startupToast = L"已成功热升级至 " + newTag + L"（核心与空格预览托盘已自动切换为最新版）";
+        }
+        if (cmd.find(L"--theme") != std::wstring::npos && argv) {
+            for (int i = 1; i + 1 < argc; ++i) {
+                if (_wcsicmp(argv[i], L"--theme") == 0) {
+                    if (_wcsicmp(argv[i + 1], L"atelier") == 0)     AppleUi::g_st.themeMode = FlyTheme::THEME_ATELIER;
+                    else if (_wcsicmp(argv[i + 1], L"apple") == 0)  AppleUi::g_st.themeMode = FlyTheme::THEME_APPLE;
+                    else if (_wcsicmp(argv[i + 1], L"studio") == 0) AppleUi::g_st.themeMode = FlyTheme::THEME_STUDIO;
+                    else if (_wcsicmp(argv[i + 1], L"auto") == 0)   AppleUi::g_st.themeMode = FlyTheme::THEME_AUTO;
+                }
+            }
+        }
+        if (cmd.find(L"--expand") != std::wstring::npos) {
+            AppleUi::g_st.formatsExpanded = true;
         }
         if (argv) LocalFree(argv);
 
@@ -1545,8 +2018,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
         initDpi = static_cast<UINT>(GetDeviceCaps(hdc, LOGPIXELSX));
         ReleaseDC(nullptr, hdc);
     }
+    AppleUi::ComputeLayoutRects();
     int cw = MulDiv(static_cast<int>(AppleUi::kWinDipW), static_cast<int>(initDpi), 96);
-    int ch = MulDiv(static_cast<int>(AppleUi::kWinDipH), static_cast<int>(initDpi), 96);
+    int ch = MulDiv(static_cast<int>(AppleUi::g_st.winDipH), static_cast<int>(initDpi), 96);
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     RECT rc = {0, 0, cw, ch};
     bool adjOk = false;

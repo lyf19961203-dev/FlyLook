@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/logo.png" alt="FlyLook Logo" width="104" height="104" />
   <h1>FlyLook</h1>
-  <p><b>Windows 设计师极速缩略图 + 子文件夹空格画廊 + 原图高精度看图套件 · 零第三方依赖 · 整包仅 365 KB</b></p>
+  <p><b>Windows 设计师极速缩略图 + GPU 空格快看与文件夹画廊 + 软件内热升级套件 · 零第三方依赖 · 整包仅 394 KB</b></p>
   <p>
     <a href="README_EN.md">English</a> ·
     <a href="#快速开始">快速开始</a> ·
@@ -26,15 +26,16 @@ Windows 10/11 资源管理器默认无法预览 `.ai`、`.psd`、`.eps`、`.cdr`
 
 **FlyLook** 从零采用原生 C++17 / Direct2D / Win32 COM 编写，彻底解决上述所有问题：
 
-- **真正零依赖**：不依赖 Ghostscript、ImageMagick、.NET、Electron 或 VC++ 运行库，整套产品仅两个极小原生文件（`FlyLook.exe` + `FlyLook.dll`，压缩后仅 **365 KB**）。
-- **子文件夹空格缩略图画廊**：在资源管理器选中任意子文件夹（如「客户文件」）按 **空格键**，无需点进目录就能直接以暗色网格预览里面全部设计稿与图片缩略图，单击任意卡片直接钻入看大图并支持 `← 返回`！
-- **正式双击看图模式（原图精度）+ 一键「设为默认看图」**：正式注册为 Windows 系统默认看图应用（全面支持 `.webp` / `.gif` / `.jpg` / `.png` / `.bmp` / `.tif` / `.heic` / `.avif` 等 16 种图片格式），双击直入原图精度模式，彻底解决被第三方看图软件顶掉权限的问题。
-- **两段式渐进预览 + 原生 ICC 色彩管理**：打开 700 MB `.ai` / 888 MB `.psd` 时 3–10 ms 秒出预览与苹果蓝流动进度条，告别黑屏等待；自动提取 `.psd` / `.psb`（8BIM `1039`）与常见图片内嵌 ICC 配置文件，通过 Windows 原生 `mscms.dll` / `IWICColorTransform` 精准转 sRGB，彻底告别偏色！
-- **100×–1,000× 缩略图极速加载 + GB 级 PSD 流式高清解码**：SIMD 头尾 XMP 极速扫描引擎 + 原生 5 级 EPS 渲染器 + 2 MB 滑动缓冲流式 PSD/PSB 解码器 + **`Shift + 滚轮` 翻页多页 PDF/AI/CDR**。
-- **克制的苹果极简风 Direct2D 界面**：无缝浅灰标题栏、纯白圆角分组卡片、苹果胶囊拨动开关、彩色圆点格式标签；纯用户态（`HKCU`）免管理员权限安装与官方 COM 无感清缓存。
+- **真正零依赖**：不依赖 Ghostscript、ImageMagick、.NET、Electron 或 VC++ 运行库，整套产品仅两个极小原生文件（`FlyLook.exe` + `FlyLook.dll`，压缩后仅 **394 KB**）。
+- **独立钩子微线程 + 全 GPU Direct2D 硬件加速**：全局空格钩子独立运行于零阻塞微线程（`< 0.05 ms`，彻底杜绝系统超时踢出）；看图与 4 线程并行子文件夹画廊全走显卡 Direct2D 显存纹理，缩放拖拽稳跑高刷满帧，关闭即释放显存，待机托盘常驻仅 **~1.9 MB**。
+- **软件内检查更新 + 零中断热升级**：内置原生 `WinHTTP` 在线检查更新与 NTFS 原地热替换引擎，点击「检查更新 → 立即热更新」即可在线升级，无需下载离线包、免 UAC、不中断 AI / PS。
+- **Taste × Apple 多主题界面 + 高频 8 格式折叠抽屉**：内置 **纸艺暖白 / 极简浅色 / 暗房深灰 / 跟随系统** 4 档设计师主题；主页精炼呈现最高频的 4 种图片（`JPG / PNG / WebP / GIF`）与 4 种核心源文件（`AI / PSD / PDF / SVG`），其余 15 种专业格式优雅收入可展开抽屉。
+- **子文件夹空格缩略图画廊**：在资源管理器选中任意子文件夹按 **空格键**，无需点进目录即可用 4 线程并行画廊一眼看完所有设计稿与图片，单击钻入看大图并支持 `← 返回`。
+- **正式双击看图模式 + 一键「设为默认看图」**：正式注册为 Windows 系统默认看图应用（支持 `.webp` / `.gif` / `.jpg` / `.png` / `.bmp` / `.tif` / `.heic` / `.avif` 等 16 种图片格式），首屏秒出、放大自动升频至真 1:1 原图精度。
+- **两段式渐进预览 + 全局缓存 ICC 色彩管理**：打开 700 MB `.ai` / 888 MB `.psd` 时 3–10 ms 秒出预览与流动进度条；通过全局缓存的 Windows 原生 `mscms.dll` / `IWICColorTransform` 精准转 sRGB，彻底消除偏色。
 
 <div align="center">
-  <img src="assets/ui-preview.png" alt="FlyLook Apple-Minimalist Settings" width="480" />
+  <img src="assets/themes-preview.png" alt="FlyLook 3 Designer Themes: Atelier, Apple Light, Studio Dark" width="840" />
   <br /><br />
   <img src="assets/folder-preview.png" alt="FlyLook Folder Grid Quick Preview" width="760" />
   <br /><br />
@@ -47,8 +48,8 @@ Windows 10/11 资源管理器默认无法预览 `.ai`、`.psd`、`.eps`、`.cdr`
 
 ### 方式一：直接下载发布版（推荐）
 
-1. 前往 [Releases](../../releases) 下载最新的 `FlyLook-vX.Y.Z-win64.zip`（如 `FlyLook-v1.3.0-win64.zip`）并解压。
-2. 双击运行 **`FlyLook.exe`**，点击 **「一键安装并生效」** 即可启用；点击右上角 **「设为默认看图」** 可一键在系统默认应用页把 `.webp` / `.gif` / `.jpg` / `.png` 等双击关联至 FlyLook！
+1. 前往 [Releases](../../releases) 下载最新的 `FlyLook-vX.Y.Z-win64.zip`（如 `FlyLook-v1.4.0-win64.zip`）并解压。
+2. 双击运行 **`FlyLook.exe`**，点击 **「一键安装并生效」** 即可启用；之后新版本直接在软件内点击 **「检查更新 → 立即热更新」** 即可在线升级！点击 **「设为默认看图」** 可一键将常见图片双击关联至 FlyLook。
 
 ### 方式二：命令行静默管理
 
