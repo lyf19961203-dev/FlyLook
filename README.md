@@ -1,13 +1,13 @@
 <div align="center">
   <img src="assets/logo.png" alt="FlyLook Logo" width="104" height="104" />
   <h1>FlyLook</h1>
-  <p><b>Windows 设计师极速缩略图 + GPU 空格快看与文件夹画廊 + 软件内热升级套件 · 零第三方依赖 · 整包仅 394 KB</b></p>
+  <p><b>Windows 设计师极速缩略图 + 矢量无损看图 + PDF 拖拽排序删除 + CAD 原生预览 · 零第三方依赖 · 整包仅 439 KB</b></p>
   <p>
+    <a href="https://lyf19961203-dev.github.io/FlyLook/">官方下载页</a> ·
     <a href="README_EN.md">English</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#支持格式一览">支持格式</a> ·
     <a href="#实测性能对比">性能实测</a> ·
-    <a href="#从源码编译">源码编译</a> ·
     <a href="CHANGELOG.md">更新日志</a>
   </p>
   <p>
@@ -26,20 +26,20 @@ Windows 10/11 资源管理器默认无法预览 `.ai`、`.psd`、`.eps`、`.cdr`
 
 **FlyLook** 从零采用原生 C++17 / Direct2D / Win32 COM 编写，彻底解决上述所有问题：
 
-- **真正零依赖**：不依赖 Ghostscript、ImageMagick、.NET、Electron 或 VC++ 运行库，整套产品仅两个极小原生文件（`FlyLook.exe` + `FlyLook.dll`，压缩后仅 **394 KB**）。
-- **独立钩子微线程 + 全 GPU Direct2D 硬件加速**：全局空格钩子独立运行于零阻塞微线程（`< 0.05 ms`，彻底杜绝系统超时踢出）；看图与 4 线程并行子文件夹画廊全走显卡 Direct2D 显存纹理，缩放拖拽稳跑高刷满帧，关闭即释放显存，待机托盘常驻仅 **~1.9 MB**。
-- **软件内检查更新 + 零中断热升级**：内置原生 `WinHTTP` 在线检查更新与 NTFS 原地热替换引擎，点击「检查更新 → 立即热更新」即可在线升级，无需下载离线包、免 UAC、不中断 AI / PS。
-- **Taste × Apple 多主题界面 + 高频 8 格式折叠抽屉**：内置 **纸艺暖白 / 极简浅色 / 暗房深灰 / 跟随系统** 4 档设计师主题；主页精炼呈现最高频的 4 种图片（`JPG / PNG / WebP / GIF`）与 4 种核心源文件（`AI / PSD / PDF / SVG`），其余 15 种专业格式优雅收入可展开抽屉。
-- **子文件夹空格缩略图画廊**：在资源管理器选中任意子文件夹按 **空格键**，无需点进目录即可用 4 线程并行画廊一眼看完所有设计稿与图片，单击钻入看大图并支持 `← 返回`。
-- **正式双击看图模式 + 一键「设为默认看图」**：正式注册为 Windows 系统默认看图应用（支持 `.webp` / `.gif` / `.jpg` / `.png` / `.bmp` / `.tif` / `.heic` / `.avif` 等 16 种图片格式），首屏秒出、放大自动升频至真 1:1 原图精度。
-- **两段式渐进预览 + 全局缓存 ICC 色彩管理**：打开 700 MB `.ai` / 888 MB `.psd` 时 3–10 ms 秒出预览与流动进度条；通过全局缓存的 Windows 原生 `mscms.dll` / `IWICColorTransform` 精准转 sRGB，彻底消除偏色。
+- **真正零依赖**：不依赖 Ghostscript、ImageMagick、.NET、Electron 或 VC++ 运行库，整套产品仅两个极小原生文件（`FlyLook.exe` + `FlyLook.dll`，压缩后仅 **439 KB**）。
+- **纯矢量无限无损放大 & 1600% 防黑屏**：`.ai` / `.pdf` / `.svg` / `.dxf` 放大任意倍数自动按可见视口矢量重渲染，文字线条永无马赛克；GPU 视口裁剪支持稳定放大至 `1600%`，告别高倍黑屏。
+- **多页 PDF 拖拽排序与删除页面**：点击顶部「整理页面」即可拖拽重排页序、删除多余页、`Ctrl+Z` 撤销，并以 ISO 32000-1 无损增量更新保存（零画质/字体损失）。
+- **新增 CAD 原生预览（`.dwg` / `.dxf` / `.dwf`）**：零依赖原生支持 AutoCAD `.dwg` 内嵌预览、纯 C++ Direct2D `.dxf` 矢量渲染（同样支持无损放大）与 `.dwf`，总覆盖 **26 种**设计/CAD/图片格式。
+- **独立钩子微线程 + 全 GPU Direct2D 硬件加速**：全局空格钩子独立运行于零阻塞微线程（`< 0.05 ms`）；看图与 4 线程并行子文件夹画廊全走显卡显存纹理，待机托盘仅 **~2 MB**。
+- **软件内检查更新 + 零中断热升级**：内置原生 `WinHTTP` 在线检测与 NTFS 原地热替换引擎，点击「检查更新 → 立即热更新」即可在线升级，免重下离线包。
+- **可拖拽响应式多主题主界面**：内置 **纸艺暖白 / 极简浅色 / 暗房深灰 / 自动** 4 档主题，主窗支持自由缩放与自适应排布；主页精炼呈现 8 种最高频格式，其余 18 种专业/CAD 格式收入折叠抽屉；看图顶栏内置直达「设置」入口。
 
 <div align="center">
   <img src="assets/themes-preview.png" alt="FlyLook 3 Designer Themes: Atelier, Apple Light, Studio Dark" width="840" />
   <br /><br />
-  <img src="assets/folder-preview.png" alt="FlyLook Folder Grid Quick Preview" width="760" />
+  <img src="assets/pdf-organizer-preview.png" alt="FlyLook Multi-Page PDF Drag-to-Reorder & Delete Organizer" width="760" />
   <br /><br />
-  <img src="assets/viewer-preview.png" alt="FlyLook Spacebar HD Quick Preview" width="760" />
+  <img src="assets/folder-preview.png" alt="FlyLook Folder Grid Quick Preview" width="760" />
 </div>
 
 ---
@@ -48,7 +48,7 @@ Windows 10/11 资源管理器默认无法预览 `.ai`、`.psd`、`.eps`、`.cdr`
 
 ### 方式一：直接下载发布版（推荐）
 
-1. 前往 [Releases](../../releases) 下载最新的 `FlyLook-vX.Y.Z-win64.zip`（如 `FlyLook-v1.4.0-win64.zip`）并解压。
+1. 打开 **[官方下载主页](https://lyf19961203-dev.github.io/FlyLook/)**（提供国内加速 + GitHub 直连双通道）或前往 [GitHub Releases](../../releases/latest) 下载最新 `FlyLook-v1.5.0-win64.zip` 并解压。
 2. 双击运行 **`FlyLook.exe`**，点击 **「一键安装并生效」** 即可启用；之后新版本直接在软件内点击 **「检查更新 → 立即热更新」** 即可在线升级！点击 **「设为默认看图」** 可一键将常见图片双击关联至 FlyLook。
 
 ### 方式二：命令行静默管理
@@ -85,6 +85,7 @@ Windows 10/11 资源管理器默认无法预览 `.ai`、`.psd`、`.eps`、`.cdr`
 | **UI / 插画** | `.sketch` / `.fig` | 🟡 / 🟣 | ZIP 容器 `previews/preview.png` / `thumbnail.png` 秒级提取 |
 | **Affinity 套件** | `.afdesign` / `.afphoto` / `.afpub` | 🔵 / 🟣 / 🟠 | 原生扫描内嵌 `PNG` 预览流提取 |
 | **3D / 游戏贴图** | `.tga` / `.hdr` / `.dds` | ⚫ / 🟣 / 🟢 | 原生 RLE/Raw TGA 解码、RGBE Radiance HDR 色调映射、WIC + 未压缩 RGBA/BGRA DDS |
+| **工程制图 / CAD** | `.dwg` / `.dxf` / `.dwf` | 🩵 `DWG` / `DXF` / `DWF` | AutoCAD DWG 内嵌预览解析 + **纯 C++ Direct2D DXF 矢量渲染（支持无限无损缩放）** + DWF 预览提取 |
 | **普通图片（纯净保护）** | `.jpg` `.png` `.webp` `.gif` `.bmp` `.tif` `.heic` `.avif` | *(无条)* | 缩略图走 Windows 原生引擎保持纯净；空格快看支持 EXIF 自动旋转与透明棋盘格 |
 
 ---

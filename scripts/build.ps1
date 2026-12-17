@@ -6,7 +6,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "v1.4.0",
+    [string]$Version = "v1.5.0",
     [string]$ZigPath = ""
 )
 
@@ -73,7 +73,7 @@ Write-Host "[3/4] Building FlyLook.exe (x64, Direct2D + DirectWrite GUI & Spaceb
     (Join-Path $SrcDir "FlyLookApp.cpp") `
     $AppRes `
     -o $OutExe `
-    -lole32 -loleaut32 -lcomctl32 -lshell32 -lshlwapi -lgdi32 -lmsimg32 -ldwmapi -ld2d1 -ldwrite -lwindowscodecs -lwinhttp -luser32 -ladvapi32 -luuid
+    -lole32 -loleaut32 -lcomctl32 -lcomdlg32 -lshell32 -lshlwapi -lgdi32 -lmsimg32 -ldwmapi -ld2d1 -ldwrite -lwindowscodecs -lwinhttp -luser32 -ladvapi32 -luuid
 if ($LASTEXITCODE -ne 0) { throw "Failed to build FlyLook.exe" }
 
 # Verify FlyLook.exe is true GUI subsystem (2 = IMAGE_SUBSYSTEM_WINDOWS_GUI, zero console popup)

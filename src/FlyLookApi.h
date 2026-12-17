@@ -41,3 +41,16 @@ using PFN_FlyLookRenderFolderThumbW = HRESULT (WINAPI *)(
     HBITMAP *outBitmap,
     BOOL *outHasAlpha
 );
+
+// Lossless viewport-tiled vector re-rasterization (.ai / .pdf / .svg / .dxf at ANY zoom level, zero mosaic!)
+using PFN_FlyLookRenderVectorRegionW = HRESULT (WINAPI *)(
+    const wchar_t *filePath,
+    int pageIndex,
+    float normX,
+    float normY,
+    float normW,
+    float normH,
+    int outPxW,
+    int outPxH,
+    HBITMAP *outBitmap
+);

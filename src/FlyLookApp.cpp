@@ -38,7 +38,7 @@
 #include <vector>
 
 static const wchar_t *kAppName       = L"FlyLook";
-static const wchar_t *kAppVersion    = L"v1.4.0";
+static const wchar_t *kAppVersion    = L"v1.5.0";
 static const wchar_t *kCfgRegKey     = L"Software\\FlyLook";
 static const wchar_t *kThumbIid      = L"{e357fccd-a995-4576-b01f-234630154e96}";
 static const wchar_t *kWinPhotoClsid = L"{C7657C4A-9F68-40fa-A4DF-96BC08EB3551}";
@@ -70,6 +70,9 @@ static const FormatDef kFormats[] = {
     {L".tga",      L"{8A4F2E10-7C3B-4D9A-B5E2-91F0C4A8D30B}", L"FlyLook (TGA)",      false, false, 0x64748B},
     {L".hdr",      L"{8A4F2E10-7C3B-4D9A-B5E2-91F0C4A8D30C}", L"FlyLook (HDR)",      false, false, 0x7C3AED},
     {L".dds",      L"{8A4F2E10-7C3B-4D9A-B5E2-91F0C4A8D30D}", L"FlyLook (DDS)",      false, false, 0x059669},
+    {L".dwg",      L"{8A4F2E10-7C3B-4D9A-B5E2-91F0C4A8D30F}", L"FlyLook (DWG)",      true,  true,  0x0D9488},
+    {L".dxf",      L"{8A4F2E10-7C3B-4D9A-B5E2-91F0C4A8D310}", L"FlyLook (DXF)",      true,  true,  0x0891B2},
+    {L".dwf",      L"{8A4F2E10-7C3B-4D9A-B5E2-91F0C4A8D311}", L"FlyLook (DWF)",      false, false, 0x0284C7},
 };
 static constexpr int kNumFormats = static_cast<int>(sizeof(kFormats) / sizeof(kFormats[0]));
 
@@ -79,7 +82,7 @@ static const wchar_t *kStdImageExts[] = {
 
 static const wchar_t *kViewerAssocExts[] = {
     L".jpg", L".jpeg", L".jfif", L".png", L".webp", L".gif", L".bmp", L".tif", L".tiff",
-    L".ico", L".heic", L".avif", L".tga", L".hdr", L".dds", L".svg"
+    L".ico", L".heic", L".avif", L".tga", L".hdr", L".dds", L".svg", L".pdf", L".dwg", L".dxf"
 };
 
 static bool IsOurClsid(const std::wstring &val) {
@@ -811,9 +814,11 @@ static bool DoUninstallAll(bool doRefreshCache) {
 
 namespace AppleUi {
 
-static constexpr float kWinDipW          = 580.0f;
+static constexpr float kWinDipW          = 588.0f;
 static constexpr float kWinDipHCollapsed = 688.0f;
-static constexpr float kWinDipHExpanded  = 836.0f;
+static constexpr float kWinDipHExpanded  = 872.0f;
+static constexpr float kMinDipW          = 520.0f;
+static constexpr float kMinDipH          = 540.0f;
 
 enum HitId {
     HIT_NONE          = 0,
@@ -871,8 +876,8 @@ static const StdImgChip kMoreImages[4] = {
 
 // Indices into kFormats[] for the 4 highest-frequency designer source formats (AI, PSD, PDF, SVG)
 static const int kCommonDesignIdx[4] = {0, 2, 1, 4};
-// Indices into kFormats[] for the remaining 11 specialized designer formats (shown in drawer)
-static const int kMoreDesignIdx[11]  = {6, 5, 3, 7, 8, 9, 10, 11, 12, 13, 14};
+// Indices into kFormats[] for the remaining 14 specialized designer & CAD formats (shown in drawer)
+static const int kMoreDesignIdx[14]  = {15, 16, 17, 6, 5, 3, 7, 8, 9, 10, 11, 12, 13, 14};
 
 static const wchar_t *kThemeLabels[4] = {L"纸艺", L"浅色", L"暗房", L"自动"};
 
@@ -929,8 +934,15 @@ struct State {
     D2D1_RECT_F rcBtnRefresh = {};
     D2D1_RECT_F rcBtnUninst = {};
 
-    // Dynamic section anchors
+    // Dynamic responsive viewport & scroll metrics (DIPs)
+    float curDipW = kWinDipW;
+    float curDipH = kWinDipHCollapsed;
+    float cardL = 22.0f;
+    float cardR = kWinDipW - 22.0f;
     float card2Bottom = 598.0f;
+    float contentDipH = kWinDipHCollapsed;
+    float scrollY = 0.0f;
+    float maxScrollY = 0.0f;
     float winDipH = kWinDipHCollapsed;
 };
 
@@ -980,7 +992,13 @@ static void ResizeWindowToContent(HWND hwnd) {
 }
 
 static void ComputeLayoutRects() {
-    const float cardL = 22.0f, cardR = kWinDipW - 22.0f;
+    // Fluid responsive centered container (adapts cleanly from 520px compact up to 860px wide/maximized!)
+    float maxContentW = 860.0f;
+    float innerW = std::min(maxContentW, std::max(476.0f, g_st.curDipW - 44.0f));
+    const float cardL = floorf((g_st.curDipW - innerW) * 0.5f);
+    const float cardR = cardL + innerW;
+    g_st.cardL = cardL;
+    g_st.cardR = cardR;
 
     // 0. Top-right 4-segment theme control (width 184, height 28)
     const float segTotalW = 184.0f;
@@ -1001,16 +1019,14 @@ static void ComputeLayoutRects() {
         g_st.rcRow[i] = D2D1::RectF(cardL, top, cardR, top + 44.0f);
     }
 
-    // 3. Section 3 header links (y = 406..424)
+    // 3. Section 3 header links (y = 405..425)
     g_st.rcLinkAll    = D2D1::RectF(cardR - 86.0f, 405.0f, cardR - 48.0f, 425.0f);
     g_st.rcLinkCommon = D2D1::RectF(cardR - 44.0f, 405.0f, cardR,         425.0f);
 
-    // Reset all format rects before assigning visible ones
     for (int i = 0; i < kNumFormats; ++i) g_st.rcFmt[i] = D2D1::RectF(0, 0, 0, 0);
 
-    // Top 4 high-frequency designer source chips (inside y = 516..546)
     const float gridL = cardL + 14.0f;
-    const float gridW = (cardR - cardL) - 28.0f; // 508 DIPs
+    const float gridW = (cardR - cardL) - 28.0f;
     const float gap4  = 10.0f;
     const float w4    = (gridW - gap4 * 3.0f) / 4.0f;
     for (int i = 0; i < 4; ++i) {
@@ -1019,32 +1035,42 @@ static void ComputeLayoutRects() {
         g_st.rcFmt[fi] = D2D1::RectF(x, 516.0f, x + w4, 546.0f);
     }
 
-    // Collapsible drawer toggle bar (y = 558..592)
     g_st.rcDrawerToggle = D2D1::RectF(cardL, 558.0f, cardR, 594.0f);
 
     if (g_st.formatsExpanded) {
-        // Row A (6 chips) & Row B (5 chips) for remaining 11 specialized designer formats
-        const float gap6 = 8.0f;
-        const float w6   = (gridW - gap6 * 5.0f) / 6.0f; // ~78 DIPs
-        for (int i = 0; i < 11; ++i) {
+        int moreCols = (innerW >= 680.0f) ? 7 : 5;
+        int moreRows = (14 + moreCols - 1) / moreCols;
+        const float gapM = 8.0f;
+        const float wM   = (gridW - gapM * (moreCols - 1)) / static_cast<float>(moreCols);
+        for (int i = 0; i < 14; ++i) {
             int fi = kMoreDesignIdx[i];
-            int r = i / 6, c = i % 6;
-            float x = gridL + c * (w6 + gap6);
-            float y = 616.0f + r * 36.0f;
-            g_st.rcFmt[fi] = D2D1::RectF(x, y, x + w6, y + 29.0f);
+            int r = i / moreCols, c = i % moreCols;
+            float x = gridL + c * (wM + gapM);
+            float y = 616.0f + r * 35.0f;
+            g_st.rcFmt[fi] = D2D1::RectF(x, y, x + wM, y + 28.0f);
         }
-        g_st.card2Bottom = 744.0f;
-        g_st.winDipH = kWinDipHExpanded;
+        float imgSubY = 616.0f + moreRows * 35.0f + 4.0f;
+        g_st.card2Bottom = imgSubY + 56.0f;
+        g_st.contentDipH = g_st.card2Bottom + 92.0f;
+        g_st.winDipH = g_st.contentDipH;
     } else {
         g_st.card2Bottom = 596.0f;
+        g_st.contentDipH = kWinDipHCollapsed;
         g_st.winDipH = kWinDipHCollapsed;
     }
 
-    // 4. Footer action pills
+    // 4. Fluid proportional footer action pills
     float fy = g_st.card2Bottom + 16.0f;
-    g_st.rcBtnApply   = D2D1::RectF(cardL,          fy, cardL + 242.0f, fy + 38.0f);
-    g_st.rcBtnRefresh = D2D1::RectF(cardL + 254.0f, fy, cardL + 408.0f, fy + 38.0f);
-    g_st.rcBtnUninst  = D2D1::RectF(cardL + 420.0f, fy, cardR,          fy + 38.0f);
+    float gapBtn = 12.0f;
+    float uninstW = 114.0f;
+    float refW = std::min(180.0f, std::max(138.0f, innerW * 0.28f));
+    float applyW = std::max(180.0f, innerW - uninstW - refW - gapBtn * 2.0f);
+    g_st.rcBtnApply   = D2D1::RectF(cardL,                          fy, cardL + applyW,                  fy + 38.0f);
+    g_st.rcBtnRefresh = D2D1::RectF(g_st.rcBtnApply.right + gapBtn, fy, g_st.rcBtnApply.right + gapBtn + refW, fy + 38.0f);
+    g_st.rcBtnUninst  = D2D1::RectF(g_st.rcBtnRefresh.right + gapBtn, fy, cardR,                         fy + 38.0f);
+
+    g_st.maxScrollY = std::max(0.0f, g_st.contentDipH - g_st.curDipH);
+    g_st.scrollY = std::max(0.0f, std::min(g_st.scrollY, g_st.maxScrollY));
 }
 
 static void DiscardRenderTarget() {
@@ -1232,26 +1258,27 @@ static void PaintMainWindow(HWND hwnd) {
 
     rt->BeginDraw();
     rt->Clear(pal.bgCanvas);
+    rt->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, -g_st.scrollY));
 
     ID2D1SolidColorBrush *br = nullptr;
     rt->CreateSolidColorBrush(pal.textPrimary, &br);
     if (!br) { rt->EndDraw(); return; }
 
-    const float cardL = 22.0f, cardR = kWinDipW - 22.0f;
+    const float cardL = g_st.cardL, cardR = g_st.cardR;
 
     // ------------------------------------------------------------------------
     // 1. Editorial Brand Header + 4-Segment Theme Switcher
     // ------------------------------------------------------------------------
     if (g_st.appIconBmp) {
-        rt->DrawBitmap(g_st.appIconBmp, D2D1::RectF(24.0f, 17.0f, 66.0f, 59.0f), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        rt->DrawBitmap(g_st.appIconBmp, D2D1::RectF(cardL + 2.0f, 17.0f, cardL + 44.0f, 59.0f), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }
 
     br->SetColor(pal.textPrimary);
     rt->DrawTextW(kAppName, static_cast<UINT32>(wcslen(kAppName)), g_st.tfBrand,
-                  D2D1::RectF(78.0f, 15.0f, 190.0f, 41.0f), br);
+                  D2D1::RectF(cardL + 56.0f, 15.0f, cardL + 168.0f, 41.0f), br);
 
     // Subtle version badge
-    D2D1_RECT_F rcVer = D2D1::RectF(158.0f, 19.5f, 206.0f, 37.5f);
+    D2D1_RECT_F rcVer = D2D1::RectF(cardL + 136.0f, 19.5f, cardL + 184.0f, 37.5f);
     br->SetColor(pal.subtlePillBg);
     rt->FillRoundedRectangle(D2D1::RoundedRect(rcVer, 8.5f, 8.5f), br);
     br->SetColor(pal.subtlePillBorder);
@@ -1281,17 +1308,17 @@ static void PaintMainWindow(HWND hwnd) {
 
     // Calm live status line
     br->SetColor(g_st.isInstalled ? pal.green : pal.textMuted);
-    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(82.0f, 52.0f), 3.6f, 3.6f), br);
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cardL + 60.0f, 52.0f), 3.6f, 3.6f), br);
     wchar_t stLine[128] = {};
     if (g_st.isInstalled) {
-        _snwprintf(stLine, 127, L"已就绪  ·  %d 种源文件 + 常用图片  ·  %ls",
+        _snwprintf(stLine, 127, L"已就绪  ·  %d 种设计/CAD + 常用图片  ·  %ls",
                    g_st.activeFmtCount, g_st.trayRunning ? L"GPU 空格快看运行中" : L"空格快看未开启");
     } else {
         wcscpy(stLine, L"未安装  ·  点击下方「一键安装并生效」即刻启用");
     }
     br->SetColor(pal.textSecondary);
     rt->DrawTextW(stLine, static_cast<UINT32>(wcslen(stLine)), g_st.tfRowSub,
-                  D2D1::RectF(92.0f, 44.5f, cardR, 62.0f), br);
+                  D2D1::RectF(cardL + 70.0f, 44.5f, cardR, 62.0f), br);
 
     // ------------------------------------------------------------------------
     // 2. Card 1: Hot-Update & System Default Image Viewer Strip (y = 84..136)
@@ -1388,7 +1415,7 @@ static void PaintMainWindow(HWND hwnd) {
     // 3. Section 2: Preferences Grouped Card (y = 150..392)
     // ------------------------------------------------------------------------
     br->SetColor(pal.textMuted);
-    rt->DrawTextW(L"核心偏好", 4, g_st.tfSection, D2D1::RectF(28.0f, 150.0f, 200.0f, 168.0f), br);
+    rt->DrawTextW(L"核心偏好", 4, g_st.tfSection, D2D1::RectF(cardL + 6.0f, 150.0f, cardL + 200.0f, 168.0f), br);
 
     D2D1_RECT_F rcCardPref = D2D1::RectF(cardL, 172.0f, cardR, 392.0f);
     br->SetColor(pal.cardBg);
@@ -1431,9 +1458,9 @@ static void PaintMainWindow(HWND hwnd) {
     // 4. Section 3: High-Frequency 8 Formats + Collapsible Drawer (+15)
     // ------------------------------------------------------------------------
     br->SetColor(pal.textMuted);
-    const wchar_t *secFmtTitle = L"支持的文件格式（高频直出 · 共 23 种）";
+    const wchar_t *secFmtTitle = L"支持的文件格式（高频直出 · 共 26 种 · 含 CAD）";
     rt->DrawTextW(secFmtTitle, static_cast<UINT32>(wcslen(secFmtTitle)), g_st.tfSection,
-                  D2D1::RectF(28.0f, 406.0f, 340.0f, 424.0f), br);
+                  D2D1::RectF(cardL + 6.0f, 406.0f, cardR - 94.0f, 424.0f), br);
 
     br->SetColor(g_st.hoverId == HIT_LINK_ALL ? pal.textPrimary : pal.accentText);
     rt->DrawTextW(L"全选", 2, g_st.tfSmall, g_st.rcLinkAll, br);
@@ -1481,32 +1508,35 @@ static void PaintMainWindow(HWND hwnd) {
             g_st.formatsExpanded ? 0.0f : 10.0f, g_st.formatsExpanded ? 0.0f : 10.0f), br);
     }
     const wchar_t *drawerTxt = g_st.formatsExpanded
-        ? L"收起更多专业与扩展格式"
-        : L"展开更多格式（+15 种：CDR · EPS · PSB · Sketch · Figma · TIF · HEIC…）";
+        ? L"收起更多专业、CAD 与扩展格式"
+        : L"展开更多格式（+18 种：DWG · DXF · DWF · CDR · EPS · PSB · Sketch · HEIC…）";
     br->SetColor(g_st.hoverId == HIT_DRAWER_TOGGLE ? pal.textPrimary : pal.textSecondary);
     rt->DrawTextW(drawerTxt, static_cast<UINT32>(wcslen(drawerTxt)), g_st.tfSmallLeft,
                   D2D1::RectF(gridL, 560.0f, cardR - 36.0f, 592.0f), br);
     DrawLucideChevron(rt, br, cardR - 22.0f, 576.0f, g_st.formatsExpanded, pal.textSecondary);
 
-    // Expanded Drawer Content (11 Specialized Designer Source Files + 4 Extended Image Formats)
+    // Expanded Drawer Content (14 Specialized Designer & CAD Source Files + 4 Extended Image Formats)
     if (g_st.formatsExpanded) {
         br->SetColor(pal.textMuted);
-        const wchar_t *subDes2 = L"专业设计源文件（11 种 · 点击可单独开关）";
+        const wchar_t *subDes2 = L"CAD 与专业设计源文件（14 种 · 点击可单独开关）";
         rt->DrawTextW(subDes2, static_cast<UINT32>(wcslen(subDes2)), g_st.tfRowSub,
                       D2D1::RectF(gridL, 596.0f, cardR - 14.0f, 612.0f), br);
-        for (int i = 0; i < 11; ++i) {
+        for (int i = 0; i < 14; ++i) {
             int fi = kMoreDesignIdx[i];
             DrawFormatChip(rt, br, g_st.rcFmt[fi], kFormats[fi].ext, kFormats[fi].dotRgb,
                            g_st.opt.formatEnabled[fi], g_st.hoverId == HIT_FMT_BASE + fi, true, pal);
         }
 
+        int moreCols = ((cardR - cardL) >= 680.0f) ? 7 : 5;
+        int moreRows = (14 + moreCols - 1) / moreCols;
+        float imgSubY = 616.0f + moreRows * 35.0f + 4.0f;
         br->SetColor(pal.textMuted);
         const wchar_t *subImg2 = L"其他图片格式（内置看图与缩略图支持）";
         rt->DrawTextW(subImg2, static_cast<UINT32>(wcslen(subImg2)), g_st.tfRowSub,
-                      D2D1::RectF(gridL, 688.0f, cardR - 14.0f, 704.0f), br);
+                      D2D1::RectF(gridL, imgSubY, cardR - 14.0f, imgSubY + 16.0f), br);
         for (int i = 0; i < 4; ++i) {
             float x = gridL + i * (w4 + gap4);
-            D2D1_RECT_F cr = D2D1::RectF(x, 707.0f, x + w4, 735.0f);
+            D2D1_RECT_F cr = D2D1::RectF(x, imgSubY + 19.0f, x + w4, imgSubY + 47.0f);
             DrawFormatChip(rt, br, cr, kMoreImages[i].label, kMoreImages[i].dotRgb, true, false, false, pal);
         }
     }
@@ -1552,10 +1582,19 @@ static void PaintMainWindow(HWND hwnd) {
 
     bool showToast = (!g_st.toastText.empty() && GetTickCount64() < g_st.toastUntil);
     br->SetColor(showToast ? pal.accentText : pal.textMuted);
-    const wchar_t *foot = showToast ? g_st.toastText.c_str() : L"MIT 开源  ·  GPU 硬件加速  ·  免管理员权限 (HKCU)  ·  零外置依赖";
+    const wchar_t *foot = showToast ? g_st.toastText.c_str() : L"MIT 开源  ·  GPU 矢量无损  ·  PDF 页面整理  ·  零外置依赖";
     float footY = g_st.rcBtnApply.bottom + 10.0f;
     rt->DrawTextW(foot, static_cast<UINT32>(wcslen(foot)), g_st.tfSmall,
                   D2D1::RectF(cardL, footY, cardR, footY + 20.0f), br);
+
+    // Overlay scrollbar in screen coordinates if window was resized shorter than content!
+    rt->SetTransform(D2D1::Matrix3x2F::Identity());
+    if (g_st.maxScrollY > 1.0f) {
+        float barH = std::max(30.0f, g_st.curDipH * g_st.curDipH / g_st.contentDipH);
+        float barY = 6.0f + (g_st.scrollY / g_st.maxScrollY) * (g_st.curDipH - 12.0f - barH);
+        br->SetColor(pal.textMuted);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(g_st.curDipW - 7.0f, barY, g_st.curDipW - 3.0f, barY + barH), 2.0f, 2.0f), br);
+    }
 
     br->Release();
     HRESULT hr = rt->EndDraw();
@@ -1628,7 +1667,11 @@ static void HandleClick(HWND hwnd, int hit) {
         case HIT_DRAWER_TOGGLE:
             g_st.formatsExpanded = !g_st.formatsExpanded;
             ComputeLayoutRects();
-            ResizeWindowToContent(hwnd);
+            if (!IsZoomed(hwnd) && g_st.curDipH < g_st.contentDipH) {
+                ResizeWindowToContent(hwnd);
+            } else if (!IsZoomed(hwnd) && !g_st.formatsExpanded && g_st.curDipH > kWinDipHCollapsed + 20.0f) {
+                ResizeWindowToContent(hwnd);
+            }
             break;
         case HIT_BTN_UPDATE: {
             if (g_st.updState == FlyUpdater::UpdateState::Checking ||
@@ -1817,9 +1860,26 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             EndPaint(hwnd, &ps);
             return 0;
         }
+        case WM_GETMINMAXINFO: {
+            auto *mmi = reinterpret_cast<MINMAXINFO *>(lParam);
+            if (mmi) {
+                UINT d = (g_st.dpi >= 96) ? g_st.dpi : 96;
+                mmi->ptMinTrackSize.x = MulDiv(static_cast<int>(kMinDipW) + 16, static_cast<int>(d), 96);
+                mmi->ptMinTrackSize.y = MulDiv(static_cast<int>(kMinDipH) + 39, static_cast<int>(d), 96);
+            }
+            return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            if (g_st.maxScrollY > 0.0f) {
+                int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                g_st.scrollY = std::max(0.0f, std::min(g_st.maxScrollY, g_st.scrollY - (delta > 0 ? 54.0f : -54.0f)));
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
         case WM_MOUSEMOVE: {
             float x = static_cast<float>(GET_X_LPARAM(lParam)) * 96.0f / static_cast<float>(g_st.dpi);
-            float y = static_cast<float>(GET_Y_LPARAM(lParam)) * 96.0f / static_cast<float>(g_st.dpi);
+            float y = static_cast<float>(GET_Y_LPARAM(lParam)) * 96.0f / static_cast<float>(g_st.dpi) + g_st.scrollY;
             int hit = HitTestDip(x, y);
             if (hit != g_st.hoverId) {
                 g_st.hoverId = hit;
@@ -1839,7 +1899,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         case WM_LBUTTONDOWN: {
             float x = static_cast<float>(GET_X_LPARAM(lParam)) * 96.0f / static_cast<float>(g_st.dpi);
-            float y = static_cast<float>(GET_Y_LPARAM(lParam)) * 96.0f / static_cast<float>(g_st.dpi);
+            float y = static_cast<float>(GET_Y_LPARAM(lParam)) * 96.0f / static_cast<float>(g_st.dpi) + g_st.scrollY;
             g_st.pressedId = HitTestDip(x, y);
             SetCapture(hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -1848,7 +1908,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         case WM_LBUTTONUP: {
             ReleaseCapture();
             float x = static_cast<float>(GET_X_LPARAM(lParam)) * 96.0f / static_cast<float>(g_st.dpi);
-            float y = static_cast<float>(GET_Y_LPARAM(lParam)) * 96.0f / static_cast<float>(g_st.dpi);
+            float y = static_cast<float>(GET_Y_LPARAM(lParam)) * 96.0f / static_cast<float>(g_st.dpi) + g_st.scrollY;
             int upHit = HitTestDip(x, y);
             int wasPressed = g_st.pressedId;
             g_st.pressedId = HIT_NONE;
@@ -1866,11 +1926,17 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
-        case WM_SIZE:
-            if (g_st.rt) {
-                g_st.rt->Resize(D2D1::SizeU(LOWORD(lParam), HIWORD(lParam)));
+        case WM_SIZE: {
+            UINT w = LOWORD(lParam), h = HIWORD(lParam);
+            if (w > 0 && h > 0) {
+                g_st.curDipW = static_cast<float>(w) * 96.0f / static_cast<float>(g_st.dpi);
+                g_st.curDipH = static_cast<float>(h) * 96.0f / static_cast<float>(g_st.dpi);
+                ComputeLayoutRects();
+                if (g_st.rt) g_st.rt->Resize(D2D1::SizeU(w, h));
+                InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
+        }
         case WM_DESTROY:
             DiscardRenderTarget();
             SafeRel(g_st.tfBrand);
@@ -1940,7 +2006,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
             CoUninitialize();
             return rc;
         }
-        // Double-clicking an image associated with FlyLook (Windows passes file path as argv[1])
+        if (cmd.find(L"--pdf-org") != std::wstring::npos && argv && argc >= 3) {
+            std::wstring targetPath;
+            for (int i = 1; i + 1 < argc; ++i) {
+                if (_wcsicmp(argv[i], L"--pdf-org") == 0) { targetPath = argv[i + 1]; break; }
+            }
+            LocalFree(argv);
+            int rc = targetPath.empty() ? 1 : FlyPreview::RunStandaloneViewer(hInstance, targetPath, true, true);
+            CoUninitialize();
+            return rc;
+        }
+        // Double-clicking an image/PDF/CAD associated with FlyLook (Windows passes file path as argv[1])
         if (argv && argc >= 2 && argv[1][0] != L'-') {
             std::wstring targetPath = argv[1];
             DWORD attr = GetFileAttributesW(targetPath.c_str());
@@ -2021,7 +2097,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     AppleUi::ComputeLayoutRects();
     int cw = MulDiv(static_cast<int>(AppleUi::kWinDipW), static_cast<int>(initDpi), 96);
     int ch = MulDiv(static_cast<int>(AppleUi::g_st.winDipH), static_cast<int>(initDpi), 96);
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    DWORD style = WS_OVERLAPPEDWINDOW;
     RECT rc = {0, 0, cw, ch};
     bool adjOk = false;
     if (HMODULE hU32 = GetModuleHandleW(L"user32.dll")) {

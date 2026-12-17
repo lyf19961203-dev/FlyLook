@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FlyLook — Windows 设计师极速缩略图 · 矢量无损看图 · PDF 页面整理</title>
+  <meta name="description" content="零第三方依赖、仅 400 KB 的 Windows 设计师极速缩略图与 GPU 空格快看工具。支持 AI / PSD / PDF / SVG / EPS / CDR / CAD (DWG/DXF) 与 WebP/GIF，内置 PDF 拖拽排序删除与软件内热升级。" />
+  <style>
+    :root {
+      --bg: #f4f1ea;
+      --surface: #fcfbf8;
+      --pill: #efece4;
+      --border: #e3ddd2;
+      --ink: #1c1a17;
+      --muted: #69645c;
+      --subtle: #938c82;
+      --accent: #b45309;
+      --green: #2f7d4e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap { max-width: 1020px; margin: 0 auto; padding: 36px 24px 72px; }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding-bottom: 28px; border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; text-decoration: none; color: var(--ink); }
+    .brand img { width: 38px; height: 38px; border-radius: 10px; }
+    .brand span { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+    .ver-pill {
+      font-size: 12px; font-weight: 600; color: var(--muted);
+      background: var(--pill); border: 1px solid var(--border);
+      padding: 3px 10px; border-radius: 999px;
+    }
+    nav { display: flex; gap: 20px; font-size: 14px; }
+    nav a { color: var(--muted); text-decoration: none; font-weight: 500; }
+    nav a:hover { color: var(--ink); }
+
+    .hero { text-align: center; padding: 64px 0 48px; }
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: 8px;
+      font-size: 13px; font-weight: 600; color: var(--green);
+      background: rgba(47, 125, 78, 0.1); padding: 5px 14px; border-radius: 999px;
+      margin-bottom: 22px;
+    }
+    .eyebrow i { width: 7px; height: 7px; border-radius: 50%; background: var(--green); display: inline-block; }
+    h1 {
+      font-size: clamp(32px, 5vw, 48px); font-weight: 700; letter-spacing: -0.03em;
+      line-height: 1.18; max-width: 780px; margin: 0 auto 18px;
+    }
+    .subtitle {
+      font-size: 16px; color: var(--muted); max-width: 640px; margin: 0 auto 34px;
+    }
+    .cta-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-bottom: 16px; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 13px 26px; border-radius: 11px; font-size: 15px; font-weight: 600;
+      text-decoration: none; transition: transform .15s ease, background .15s ease;
+      cursor: pointer;
+    }
+    .btn:hover { transform: translateY(-1px); }
+    .btn-primary { background: var(--ink); color: #faf8f4; }
+    .btn-primary:hover { background: #34312c; }
+    .btn-secondary { background: var(--surface); color: var(--ink); border: 1px solid var(--border); }
+    .btn-secondary:hover { background: var(--pill); }
+    .meta-note { font-size: 13px; color: var(--subtle); }
+
+    .showcase {
+      margin: 36px 0 56px; background: var(--surface); border: 1px solid var(--border);
+      border-radius: 16px; padding: 16px;
+    }
+    .showcase img { width: 100%; border-radius: 10px; display: block; }
+    .showcase-cap { text-align: center; font-size: 13px; color: var(--muted); margin-top: 12px; }
+
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-bottom: 52px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      padding: 22px 24px;
+    }
+    .card h3 { font-size: 16px; font-weight: 700; margin-bottom: 8px; }
+    .card p { font-size: 14px; color: var(--muted); }
+
+    .formats-box {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      padding: 24px; margin-bottom: 48px;
+    }
+    .formats-box h2 { font-size: 18px; margin-bottom: 14px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+    .chip {
+      font-size: 13px; font-weight: 600; padding: 5px 12px; border-radius: 8px;
+      background: var(--pill); border: 1px solid var(--border); color: var(--ink);
+    }
+
+    footer {
+      text-align: center; font-size: 13px; color: var(--subtle);
+      padding-top: 28px; border-top: 1px solid var(--border);
+    }
+    footer a { color: var(--muted); text-decoration: none; }
+    footer a:hover { color: var(--ink); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <a class="brand" href="https://github.com/lyf19961203-dev/FlyLook">
+        <img src="https://raw.githubusercontent.com/lyf19961203-dev/FlyLook/main/assets/logo.png" alt="FlyLook" />
+        <span>FlyLook</span>
+        <span class="ver-pill" id="verBadge">v1.5.0</span>
+      </a>
+      <nav>
+        <a href="#features">核心特性</a>
+        <a href="#formats">支持格式</a>
+        <a href="https://github.com/lyf19961203-dev/FlyLook/releases" target="_blank">历史版本</a>
+        <a href="https://github.com/lyf19961203-dev/FlyLook" target="_blank">GitHub 开源</a>
+      </nav>
+    </header>
+
+    <section class="hero">
+      <div class="eyebrow"><i></i>Windows 10 / 11 (64-bit) · 零第三方依赖 · 开源免费</div>
+      <h1>为设计师打造的极速缩略图、矢量无损看图与 PDF 页面整理工具</h1>
+      <p class="subtitle">
+        无需安装 Ghostscript 或庞大运行库，整包仅约 420 KB。支持 AI、PSD、PDF、SVG、EPS、CDR、CAD (DWG/DXF) 与常见图片，按空格秒看高清与子文件夹画廊，内置软件内一键热升级。
+      </p>
+      <div class="cta-row">
+        <a id="dlMirror" class="btn btn-primary" href="https://ghfast.top/https://github.com/lyf19961203-dev/FlyLook/releases/download/v1.5.0/FlyLook-v1.5.0-win64.zip">
+          立即免费下载（国内加速）
+        </a>
+        <a id="dlGithub" class="btn btn-secondary" href="https://github.com/lyf19961203-dev/FlyLook/releases/download/v1.5.0/FlyLook-v1.5.0-win64.zip">
+          GitHub 官方直链下载
+        </a>
+      </div>
+      <div class="meta-note" id="metaNote">
+        最新版 <strong id="verText">v1.5.0</strong> · 绿色便携 ZIP（解压双击 FlyLook.exe 一键生效，免管理员权限）
+      </div>
+    </section>
+
+    <div class="showcase">
+      <img src="https://raw.githubusercontent.com/lyf19961203-dev/FlyLook/main/assets/themes-preview.png" alt="FlyLook 三套主题界面预览" />
+      <div class="showcase-cap">内置 纸艺暖白 / Apple 极简浅色 / 暗房深灰 / 跟随系统 四档设计师主题，支持自由拖拽缩放窗口</div>
+    </div>
+
+    <section class="grid" id="features">
+      <div class="card">
+        <h3>矢量无损放大 &amp; GPU 满帧</h3>
+        <p>AI、PDF、SVG、DXF 放大至 400%–1600% 自动按视口矢量重渲染，文字线条永无马赛克；全 GPU Direct2D 渲染，待机仅 2–3 MB 内存。</p>
+      </div>
+      <div class="card">
+        <h3>多页 PDF 拖拽排序与删除</h3>
+        <p>打开多页 PDF 点「整理页面」，直接拖拽缩略图调整页序、点击删除多余页面，支持 Ctrl+Z 撤销与 ISO 无损增量保存。</p>
+      </div>
+      <div class="card">
+        <h3>子文件夹空格缩略图画廊</h3>
+        <p>在资源管理器选中任意子文件夹按空格键，4 线程并行直接展示目录内全部设计稿与图片缩略图，不用点进文件夹就能一眼看完。</p>
+      </div>
+      <div class="card">
+        <h3>CAD &amp; 26 种设计/图片全覆盖</h3>
+        <p>原生支持 AutoCAD DWG / DXF / DWF、Adobe AI / PSD / PSB / PDF / EPS、CorelDRAW CDR、Sketch、Figma、Affinity 与 WebP / GIF 等。</p>
+      </div>
+      <div class="card">
+        <h3>原厂级 ICC 色彩管理</h3>
+        <p>自动解析 PSD/PSB 与常见图片内嵌 ICC 配置文件，调用 Windows 原生色彩引擎精准转 sRGB，告别 CMYK 与广色域偏色。</p>
+      </div>
+      <div class="card">
+        <h3>软件内一键热升级</h3>
+        <p>内置 WinHTTP 版本检测与 NTFS 原地热替换引擎，后续新版本在软件内点一下即可零中断升级，免重下离线包。</p>
+      </div>
+    </section>
+
+    <section class="formats-box" id="formats">
+      <h2>支持的文件格式（26 种）</h2>
+      <div class="chips">
+        <span class="chip">.ai</span><span class="chip">.psd</span><span class="chip">.psb</span>
+        <span class="chip">.pdf</span><span class="chip">.svg</span><span class="chip">.eps</span>
+        <span class="chip">.cdr</span><span class="chip">.dwg</span><span class="chip">.dxf</span>
+        <span class="chip">.dwf</span><span class="chip">.sketch</span><span class="chip">.fig</span>
+        <span class="chip">.afdesign</span><span class="chip">.afphoto</span><span class="chip">.afpub</span>
+        <span class="chip">.tga</span><span class="chip">.hdr</span><span class="chip">.dds</span>
+        <span class="chip">.jpg</span><span class="chip">.png</span><span class="chip">.webp</span>
+        <span class="chip">.gif</span><span class="chip">.bmp</span><span class="chip">.tif</span>
+        <span class="chip">.ico</span><span class="chip">.heic / .avif</span>
+      </div>
+    </section>
+
+    <footer>
+      MIT Open Source · <a href="https://github.com/lyf19961203-dev/FlyLook" target="_blank">github.com/lyf19961203-dev/FlyLook</a>
+    </footer>
+  </div>
+
+  <script>
+    fetch('https://api.github.com/repos/lyf19961203-dev/FlyLook/releases/latest')
+      .then(r => r.ok ? r.json() : null)
+      .then(d => {
+        if (!d || !d.tag_name) return;
+        const tag = d.tag_name;
+        const asset = (d.assets || []).find(a => a.name.endsWith('-win64.zip'));
+        const url = asset ? asset.browser_download_url : `https://github.com/lyf19961203-dev/FlyLook/releases/download/${tag}/FlyLook-${tag}-win64.zip`;
+        document.getElementById('verBadge').textContent = tag;
+        document.getElementById('verText').textContent = tag;
+        document.getElementById('dlGithub').href = url;
+        document.getElementById('dlMirror').href = 'https://ghfast.top/' + url;
+        if (asset && asset.size) {
+          const kb = (asset.size / 1024).toFixed(1);
+          document.getElementById('metaNote').innerHTML = `最新版 <strong>${tag}</strong>（${kb} KB）· 绿色便携 ZIP（解压双击 FlyLook.exe 一键生效，免管理员权限）`;
+        }
+      }).catch(() => {});
+  </script>
+</body>
+</html>

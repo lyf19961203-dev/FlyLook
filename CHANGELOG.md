@@ -2,6 +2,19 @@
 
 All notable changes to **FlyLook** will be documented in this file.
 
+## [v1.5.0] - 2026-12-17
+
+### Added
+- **Lossless Infinite Vector Zoom (`FlyLookRenderVectorRegionW`)**: Zooming `.ai`, `.pdf`, `.svg`, and `.dxf` past `108%` triggers a debounced viewport-cropped native vector re-render (WinRT `IPdfPageRenderOptions::put_SourceRect`, Direct2D SVG cropped `viewBox`, and native Direct2D DXF engine), keeping typography and vector curves razor-sharp up to `1600%` with zero pixelation.
+- **Multi-Page PDF Drag-to-Reorder & Delete Organizer (`FlyPdfEditor.h`)**: Interactive GPU page-card grid with drag-and-drop reordering, hover-to-delete, `Ctrl+Z` undo history, and 100% lossless ISO 32000-1 incremental update saving (supporting classic `xref`, PDF 1.5+ `/XRef` streams with PNG predictors, `/ObjStm` object streams, and nested `/Pages` trees) via **Save As** or **Overwrite**.
+- **Native CAD Preview Support (`.dwg` / `.dxf` / `.dwf`)**: Zero-dependency Explorer thumbnails and GPU HD viewer for AutoCAD `.dwg` (R13–2026 embedded PNG/DIB previews), pure C++ Direct2D ASCII `.dxf` vector drafting renderer (with ACI color palette and lossless zoom), and `.dwf`/`.dwfx`.
+- **Resizable Fluid Responsive Control Panel**: Main Settings window (`WS_OVERLAPPEDWINDOW`) now supports free drag-resizing, maximization, adaptive 5/7-column format drawer layout, and smooth vertical scrolling.
+- **Refined Viewer Top Bar & One-Click Settings**: Replaced ambiguous `"外部"` with context-aware **`编辑`** / **`定位`** / **`打开目录`** + **`整理页面`** (multi-page PDF) + a permanent **`设置`** button opening/focusing the Settings window directly.
+- **Official Download Landing Page (`docs/index.html`)**: Clean Atelier-styled download page with automatic latest-release detection and dual download channels (CN mirror acceleration + GitHub direct).
+
+### Fixed
+- **850%–1000%+ High-Zoom Black Screen**: Replaced full-quad drawing with exact GPU viewport source-rect cropping (`rcVisDst` / `rcVisSrc`) and pan clamping, enabling smooth zoom up to `1600%` with nearest-neighbor pixel inspection above `400%`.
+
 ## [v1.4.0] - 2026-12-17
 
 ### Performance & Architecture Rewrite

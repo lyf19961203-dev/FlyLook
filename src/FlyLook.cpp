@@ -80,6 +80,9 @@ static const CLSID CLSID_FP_Tga      = {0x8A4F2E10, 0x7C3B, 0x4D9A, {0xB5, 0xE2,
 static const CLSID CLSID_FP_Hdr      = {0x8A4F2E10, 0x7C3B, 0x4D9A, {0xB5, 0xE2, 0x91, 0xF0, 0xC4, 0xA8, 0xD3, 0x0C}};
 static const CLSID CLSID_FP_Dds      = {0x8A4F2E10, 0x7C3B, 0x4D9A, {0xB5, 0xE2, 0x91, 0xF0, 0xC4, 0xA8, 0xD3, 0x0D}};
 static const CLSID CLSID_FP_IconFallback = {0x8A4F2E10, 0x7C3B, 0x4D9A, {0xB5, 0xE2, 0x91, 0xF0, 0xC4, 0xA8, 0xD3, 0x0E}};
+static const CLSID CLSID_FP_Dwg      = {0x8A4F2E10, 0x7C3B, 0x4D9A, {0xB5, 0xE2, 0x91, 0xF0, 0xC4, 0xA8, 0xD3, 0x0F}};
+static const CLSID CLSID_FP_Dxf      = {0x8A4F2E10, 0x7C3B, 0x4D9A, {0xB5, 0xE2, 0x91, 0xF0, 0xC4, 0xA8, 0xD3, 0x10}};
+static const CLSID CLSID_FP_Dwf      = {0x8A4F2E10, 0x7C3B, 0x4D9A, {0xB5, 0xE2, 0x91, 0xF0, 0xC4, 0xA8, 0xD3, 0x11}};
 
 struct FormatBannerStyle {
     const wchar_t *label;
@@ -99,6 +102,9 @@ static const FormatBannerStyle kStyleAffinity = {L"AF",     0x1B72E8};
 static const FormatBannerStyle kStyleTga      = {L"TGA",    0x00897B};
 static const FormatBannerStyle kStyleHdr      = {L"HDR",    0x0097A7};
 static const FormatBannerStyle kStyleDds      = {L"DDS",    0x5E35B1};
+static const FormatBannerStyle kStyleDwg      = {L"DWG",    0x0D9488};
+static const FormatBannerStyle kStyleDxf      = {L"DXF",    0x0891B2};
+static const FormatBannerStyle kStyleDwf      = {L"DWF",    0x0284C7};
 
 // ============================================================================
 // Minimal Exact COM / WinRT / Ghostscript ABI Declarations
@@ -1611,6 +1617,9 @@ struct PdfRenderJob {
     std::wstring tempFileToDelete;
     UINT cx = 256;
     UINT32 pageIndex = 0;
+    bool useSourceRect = false;
+    float normX = 0.0f, normY = 0.0f, normW = 1.0f, normH = 1.0f;
+    int reqOutW = 0, reqOutH = 0;
     bool decorate = true;
     FormatBannerStyle style = kStyleAi;
     HBITMAP hbmp = nullptr;
@@ -1797,7 +1806,12 @@ static DWORD WINAPI PdfRenderMtaThreadProc(LPVOID param) {
         job->outPageHeightMm = pageSize.Height * (25.4f / 96.0f);
 
         int artW = 0, artH = 0;
-        FitDimensions(pageSize.Width, pageSize.Height, job->cx, artW, artH);
+        if (job->useSourceRect && job->reqOutW > 0 && job->reqOutH > 0) {
+            artW = std::max(16, std::min(job->reqOutW, 3840));
+            artH = std::max(16, std::min(job->reqOutH, 3840));
+        } else {
+            FitDimensions(pageSize.Width, pageSize.Height, job->cx, artW, artH);
+        }
 
         const wchar_t kOptsName[] = L"Windows.Data.Pdf.PdfPageRenderOptions";
         HSTRING_HEADER_Local optsHdr = {};
@@ -1814,6 +1828,14 @@ static DWORD WINAPI PdfRenderMtaThreadProc(LPVOID param) {
         }
         if (FAILED(hr) || !pOpts) { SafeRelease(pPage); job->hr = FAILED(hr) ? hr : E_FAIL; job->Release(); return 0; }
 
+        if (job->useSourceRect) {
+            float nx = std::max(0.0f, std::min(0.999f, job->normX));
+            float ny = std::max(0.0f, std::min(0.999f, job->normY));
+            float nw = std::max(0.001f, std::min(1.0f - nx, job->normW));
+            float nh = std::max(0.001f, std::min(1.0f - ny, job->normH));
+            WinRtRect sr = {pageSize.Width * nx, pageSize.Height * ny, pageSize.Width * nw, pageSize.Height * nh};
+            pOpts->put_SourceRect(sr);
+        }
         pOpts->put_DestinationWidth(static_cast<UINT32>(artW));
         pOpts->put_DestinationHeight(static_cast<UINT32>(artH));
         WinRtColor white = {255, 255, 255, 255};
@@ -3474,7 +3496,7 @@ private:
 //   - Also supports legacy CorelDRAW RIFF DISP BMP previews
 // ============================================================================
 
-enum class ZipFormatType { Cdr, Sketch, Fig };
+enum class ZipFormatType { Cdr, Sketch, Fig, Dwf };
 
 static bool TryExtractRiffDispBmp(IStream *stm, std::vector<uint8_t> &outBmp) {
     outBmp.clear();
@@ -3552,6 +3574,9 @@ public:
             } else if (m_type == ZipFormatType::Sketch) {
                 entries = {"previews/preview.png", "preview.png"};
                 style = kStyleSketch;
+            } else if (m_type == ZipFormatType::Dwf) {
+                entries = {"thumbnail.png", "preview.png", "com.autodesk.dwf.ePlotGlobal/thumbnail.png", "dwf/documents/thumbnail.png"};
+                style = kStyleDwf;
             } else {
                 entries = {"thumbnail.png", "preview.png"};
                 style = kStyleFig;
@@ -4294,10 +4319,533 @@ private:
 };
 
 // ============================================================================
+// Provider 11: NativeDwgThumbnailProvider (.dwg — AutoCAD R13..2026 Zero-Dep!)
+//   - Parses DWG header offset 0x0D IMAGE_DATA sentinel (PNG type 6, BMP/DIB type 2, WMF type 3)
+//   - Falls back to scanning embedded PNG preview stream if sentinel offset differs
+// ============================================================================
+
+static bool BuildBmpFromRawDib(const uint8_t *dib, size_t dibLen, std::vector<uint8_t> &outBmp) {
+    if (!dib || dibLen < 40) return false;
+    uint32_t hdrSz = ReadLE32(dib);
+    if (hdrSz < 40 || hdrSz > dibLen) return false;
+    uint16_t bpp = ReadLE16(dib + 14);
+    uint32_t clrUsed = ReadLE32(dib + 32);
+    uint32_t palEntries = (bpp <= 8) ? (clrUsed ? clrUsed : (1u << bpp)) : clrUsed;
+    uint32_t pixelOff = 14u + hdrSz + palEntries * 4u;
+    if (pixelOff > 14u + dibLen) pixelOff = 14u + hdrSz;
+    uint32_t fileSz = static_cast<uint32_t>(14u + dibLen);
+
+    outBmp.resize(fileSz);
+    outBmp[0] = 'B'; outBmp[1] = 'M';
+    outBmp[2] = static_cast<uint8_t>(fileSz & 0xFF);
+    outBmp[3] = static_cast<uint8_t>((fileSz >> 8) & 0xFF);
+    outBmp[4] = static_cast<uint8_t>((fileSz >> 16) & 0xFF);
+    outBmp[5] = static_cast<uint8_t>((fileSz >> 24) & 0xFF);
+    outBmp[6] = outBmp[7] = outBmp[8] = outBmp[9] = 0;
+    outBmp[10] = static_cast<uint8_t>(pixelOff & 0xFF);
+    outBmp[11] = static_cast<uint8_t>((pixelOff >> 8) & 0xFF);
+    outBmp[12] = static_cast<uint8_t>((pixelOff >> 16) & 0xFF);
+    outBmp[13] = static_cast<uint8_t>((pixelOff >> 24) & 0xFF);
+    memcpy(outBmp.data() + 14, dib, dibLen);
+    return true;
+}
+
+static bool ExtractDwgEmbeddedPreview(IStream *stm, std::vector<uint8_t> &outImgBytes, std::wstring *outVerStr = nullptr) {
+    outImgBytes.clear();
+    if (!stm || !StreamSeekAbs(stm, 0)) return false;
+    uint64_t fsz = StreamGetSize(stm);
+    if (fsz < 32) return false;
+
+    uint8_t hdr[32] = {};
+    if (!StreamReadExact(stm, hdr, sizeof(hdr))) return false;
+    if (memcmp(hdr, "AC10", 4) != 0) return false;
+
+    if (outVerStr) {
+        char vtag[7] = {};
+        memcpy(vtag, hdr, 6);
+        if (strcmp(vtag, "AC1032") == 0) *outVerStr = L"AutoCAD 2018+ (DWG)";
+        else if (strcmp(vtag, "AC1027") == 0) *outVerStr = L"AutoCAD 2013–2017 (DWG)";
+        else if (strcmp(vtag, "AC1024") == 0) *outVerStr = L"AutoCAD 2010–2012 (DWG)";
+        else if (strcmp(vtag, "AC1021") == 0) *outVerStr = L"AutoCAD 2007–2009 (DWG)";
+        else if (strcmp(vtag, "AC1018") == 0) *outVerStr = L"AutoCAD 2004–2006 (DWG)";
+        else if (strcmp(vtag, "AC1015") == 0) *outVerStr = L"AutoCAD 2000 (DWG)";
+        else *outVerStr = L"AutoCAD DWG";
+    }
+
+    static const uint8_t kImgSentinel[16] = {
+        0x1F, 0x25, 0x6D, 0x07, 0xD4, 0x36, 0x28, 0x28,
+        0x9D, 0x57, 0xCA, 0x3F, 0x9D, 0x44, 0x10, 0x2B
+    };
+
+    uint32_t imgOff = ReadLE32(hdr + 0x0D);
+    if (imgOff >= 32 && imgOff + 24 < fsz) {
+        if (StreamSeekAbs(stm, imgOff)) {
+            uint8_t secHdr[21] = {};
+            if (StreamReadExact(stm, secHdr, sizeof(secHdr)) && memcmp(secHdr, kImgSentinel, 16) == 0) {
+                uint8_t numImages = secHdr[20];
+                struct ImgRec { uint8_t code; uint32_t start; uint32_t sz; };
+                std::vector<ImgRec> recs;
+                for (uint8_t i = 0; i < numImages && i < 16; ++i) {
+                    uint8_t rb[9] = {};
+                    if (!StreamReadExact(stm, rb, sizeof(rb))) break;
+                    recs.push_back({rb[0], ReadLE32(rb + 1), ReadLE32(rb + 5)});
+                }
+                for (const auto &r : recs) {
+                    if (r.code == 6 && r.sz >= 64 && r.sz <= 16u * 1024u * 1024u && static_cast<uint64_t>(r.start) + r.sz <= fsz) {
+                        std::vector<uint8_t> tmp(r.sz);
+                        if (StreamSeekAbs(stm, r.start) && StreamReadExact(stm, tmp.data(), r.sz)) {
+                            outImgBytes = std::move(tmp);
+                            return true;
+                        }
+                    }
+                }
+                for (const auto &r : recs) {
+                    if (r.code == 2 && r.sz >= 40 && r.sz <= 16u * 1024u * 1024u && static_cast<uint64_t>(r.start) + r.sz <= fsz) {
+                        std::vector<uint8_t> dib(r.sz);
+                        if (StreamSeekAbs(stm, r.start) && StreamReadExact(stm, dib.data(), r.sz)) {
+                            if (BuildBmpFromRawDib(dib.data(), dib.size(), outImgBytes)) return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    size_t scanLen = static_cast<size_t>(std::min<uint64_t>(fsz, 512u * 1024u));
+    std::vector<uint8_t> scan(scanLen);
+    if (StreamSeekAbs(stm, 0) && StreamReadExact(stm, scan.data(), scanLen)) {
+        static const uint8_t kPngSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+        static const uint8_t kIend[8]   = {'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
+        for (size_t i = 32; i + 64 < scanLen; ++i) {
+            if (scan[i] == 0x89 && memcmp(scan.data() + i, kPngSig, 8) == 0) {
+                for (size_t j = i + 32; j + 8 <= scanLen; ++j) {
+                    if (scan[j] == 'I' && memcmp(scan.data() + j, kIend, 8) == 0) {
+                        outImgBytes.assign(scan.data() + i, scan.data() + j + 8);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+class NativeDwgThumbnailProvider final : public IThumbnailProvider, public IInitializeWithStream {
+public:
+    NativeDwgThumbnailProvider() : m_cRef(1), m_pStream(nullptr) { AddModuleRef(); }
+
+    IFACEMETHODIMP QueryInterface(REFIID riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IThumbnailProvider_Local)) *ppv = static_cast<IThumbnailProvider *>(this);
+        else if (IsEqualIID(riid, IID_IInitializeWithStream)) *ppv = static_cast<IInitializeWithStream *>(this);
+        else return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&m_cRef)); }
+    IFACEMETHODIMP_(ULONG) Release() override {
+        ULONG c = static_cast<ULONG>(InterlockedDecrement(&m_cRef));
+        if (c == 0) delete this;
+        return c;
+    }
+    IFACEMETHODIMP Initialize(IStream *pstream, DWORD) override {
+        if (!pstream) return E_INVALIDARG;
+        SafeRelease(m_pStream);
+        m_pStream = pstream;
+        m_pStream->AddRef();
+        return S_OK;
+    }
+
+    IFACEMETHODIMP GetThumbnail(UINT cx, HBITMAP *phbmp, WTS_ALPHATYPE *pdwAlpha) override {
+        try {
+            if (!phbmp || !pdwAlpha) return E_POINTER;
+            *phbmp = nullptr; *pdwAlpha = WTSAT_UNKNOWN;
+            if (!m_pStream) return E_UNEXPECTED;
+
+            std::vector<uint8_t> imgBytes;
+            if (!ExtractDwgEmbeddedPreview(m_pStream, imgBytes)) return E_FAIL;
+
+            HBITMAP hbmp = DecodeImageBytesWithWic(imgBytes.data(), imgBytes.size(), cx, false);
+            if (!hbmp) return E_FAIL;
+
+            WTS_ALPHATYPE alpha = WTSAT_RGB;
+            DecorateThumbnail(&hbmp, &alpha, cx, kStyleDwg);
+            *phbmp = hbmp;
+            *pdwAlpha = alpha;
+            return S_OK;
+        } catch (...) {
+            return E_FAIL;
+        }
+    }
+private:
+    ~NativeDwgThumbnailProvider() { SafeRelease(m_pStream); ReleaseModuleRef(); }
+    volatile LONG m_cRef;
+    IStream *m_pStream;
+};
+
+// ============================================================================
+// Provider 12: NativeDxfThumbnailProvider (.dxf — Pure C++ Direct2D CAD Vector!)
+//   - Parses ASCII DXF ENTITIES (LINE, LWPOLYLINE, POLYLINE/VERTEX, CIRCLE, ARC, ELLIPSE, SPLINE, SOLID)
+//   - Supports BOTH Explorer thumbnails AND infinite lossless viewport-region vector zoom!
+// ============================================================================
+
+struct DxfSeg {
+    double x1, y1, x2, y2;
+    uint32_t rgb;
+};
+
+static uint32_t AciToRgb(int aci) {
+    switch (aci) {
+        case 1:  return 0xFF4D4D;
+        case 2:  return 0xFFD84D;
+        case 3:  return 0x4ADE80;
+        case 4:  return 0x22D3EE;
+        case 5:  return 0x60A5FA;
+        case 6:  return 0xE879F9;
+        case 8:  return 0x94A3B8;
+        case 9:  return 0xCBD5E1;
+        case 30: return 0xFB923C;
+        default: return 0xE8EDF5;
+    }
+}
+
+static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfSeg> &segs,
+                                  double &minX, double &minY, double &maxX, double &maxY) {
+    segs.clear();
+    minX = minY = 1e30;
+    maxX = maxY = -1e30;
+
+    auto expandPt = [&](double x, double y) {
+        if (!isfinite(x) || !isfinite(y) || fabs(x) > 1e12 || fabs(y) > 1e12) return;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+    };
+    auto pushSeg = [&](double x1, double y1, double x2, double y2, uint32_t rgb) {
+        if (!isfinite(x1) || !isfinite(y1) || !isfinite(x2) || !isfinite(y2)) return;
+        if (fabs(x1) > 1e12 || fabs(y1) > 1e12 || fabs(x2) > 1e12 || fabs(y2) > 1e12) return;
+        if (segs.size() >= 180000) return;
+        expandPt(x1, y1);
+        expandPt(x2, y2);
+        segs.push_back({x1, y1, x2, y2, rgb});
+    };
+
+    size_t pos = 0;
+    auto readLine = [&](std::string &out) -> bool {
+        if (pos >= len) return false;
+        size_t s = pos;
+        while (pos < len && data[pos] != '\n' && data[pos] != '\r') ++pos;
+        size_t e = pos;
+        if (pos < len && data[pos] == '\r') ++pos;
+        if (pos < len && data[pos] == '\n') ++pos;
+        while (s < e && (data[s] == ' ' || data[s] == '\t')) ++s;
+        while (e > s && (data[e - 1] == ' ' || data[e - 1] == '\t')) --e;
+        out.assign(data + s, e - s);
+        return true;
+    };
+
+    bool inEntities = false;
+    std::string curType;
+    double x1 = 0, y1 = 0, x2 = 0, y2 = 0, x3 = 0, y3 = 0, x4 = 0, y4 = 0;
+    double radius = 0, startDeg = 0, endDeg = 360, ratio = 1.0;
+    int colorAci = 7, flags = 0;
+    bool hasX1 = false, hasY1 = false, hasX2 = false, hasY2 = false;
+    std::vector<std::pair<double, double>> polyPts;
+    double pendingX = 0; bool hasPendingX = false;
+    bool inPolyline = false;
+    int polyFlags = 0;
+    uint32_t polyColor = AciToRgb(7);
+    std::vector<std::pair<double, double>> oldPolyPts;
+
+    auto flushEntity = [&]() {
+        uint32_t col = AciToRgb(colorAci);
+        if (curType == "LINE") {
+            if (hasX1 && hasY1 && hasX2 && hasY2) pushSeg(x1, y1, x2, y2, col);
+        } else if (curType == "LWPOLYLINE" || curType == "SPLINE") {
+            if (polyPts.size() >= 2) {
+                for (size_t i = 0; i + 1 < polyPts.size(); ++i) {
+                    pushSeg(polyPts[i].first, polyPts[i].second, polyPts[i + 1].first, polyPts[i + 1].second, col);
+                }
+                if ((flags & 1) && polyPts.size() >= 3) {
+                    pushSeg(polyPts.back().first, polyPts.back().second, polyPts.front().first, polyPts.front().second, col);
+                }
+            }
+        } else if (curType == "CIRCLE") {
+            if (hasX1 && hasY1 && radius > 0.0) {
+                constexpr int N = 48;
+                double prevX = x1 + radius, prevY = y1;
+                for (int i = 1; i <= N; ++i) {
+                    double a = (2.0 * 3.14159265358979323846 * i) / N;
+                    double nx = x1 + radius * cos(a), ny = y1 + radius * sin(a);
+                    pushSeg(prevX, prevY, nx, ny, col);
+                    prevX = nx; prevY = ny;
+                }
+            }
+        } else if (curType == "ARC") {
+            if (hasX1 && hasY1 && radius > 0.0) {
+                double a0 = startDeg * 3.14159265358979323846 / 180.0;
+                double a1 = endDeg   * 3.14159265358979323846 / 180.0;
+                while (a1 <= a0) a1 += 2.0 * 3.14159265358979323846;
+                int steps = std::max(8, std::min(48, static_cast<int>((a1 - a0) * 10.0)));
+                double prevX = x1 + radius * cos(a0), prevY = y1 + radius * sin(a0);
+                for (int i = 1; i <= steps; ++i) {
+                    double a = a0 + (a1 - a0) * i / steps;
+                    double nx = x1 + radius * cos(a), ny = y1 + radius * sin(a);
+                    pushSeg(prevX, prevY, nx, ny, col);
+                    prevX = nx; prevY = ny;
+                }
+            }
+        } else if (curType == "ELLIPSE") {
+            if (hasX1 && hasY1 && (fabs(x2) > 0 || fabs(y2) > 0)) {
+                double majLen = sqrt(x2 * x2 + y2 * y2);
+                double rot = atan2(y2, x2);
+                double minLen = majLen * std::max(0.01, ratio);
+                constexpr int N = 40;
+                double px = 0, py = 0;
+                for (int i = 0; i <= N; ++i) {
+                    double a = (2.0 * 3.14159265358979323846 * i) / N;
+                    double lx = majLen * cos(a), ly = minLen * sin(a);
+                    double nx = x1 + lx * cos(rot) - ly * sin(rot);
+                    double ny = y1 + lx * sin(rot) + ly * cos(rot);
+                    if (i > 0) pushSeg(px, py, nx, ny, col);
+                    px = nx; py = ny;
+                }
+            }
+        } else if (curType == "SOLID" || curType == "3DFACE") {
+            if (hasX1 && hasY1 && hasX2 && hasY2) {
+                pushSeg(x1, y1, x2, y2, col);
+                pushSeg(x2, y2, x3, y3, col);
+                pushSeg(x3, y3, x4, y4, col);
+                pushSeg(x4, y4, x1, y1, col);
+            }
+        } else if (curType == "VERTEX" && inPolyline) {
+            if (hasX1 && hasY1) oldPolyPts.emplace_back(x1, y1);
+        } else if (curType == "SEQEND" && inPolyline) {
+            if (oldPolyPts.size() >= 2) {
+                for (size_t i = 0; i + 1 < oldPolyPts.size(); ++i) {
+                    pushSeg(oldPolyPts[i].first, oldPolyPts[i].second, oldPolyPts[i + 1].first, oldPolyPts[i + 1].second, polyColor);
+                }
+                if ((polyFlags & 1) && oldPolyPts.size() >= 3) {
+                    pushSeg(oldPolyPts.back().first, oldPolyPts.back().second, oldPolyPts.front().first, oldPolyPts.front().second, polyColor);
+                }
+            }
+            oldPolyPts.clear();
+            inPolyline = false;
+        }
+    };
+
+    std::string codeStr, valStr;
+    while (readLine(codeStr) && readLine(valStr)) {
+        int code = atoi(codeStr.c_str());
+        if (code == 2 && !inEntities) {
+            if (valStr == "ENTITIES") inEntities = true;
+            continue;
+        }
+        if (!inEntities) continue;
+        if (code == 0) {
+            flushEntity();
+            if (valStr == "ENDSEC" || valStr == "EOF") break;
+            curType = valStr;
+            x1 = y1 = x2 = y2 = x3 = y3 = x4 = y4 = 0.0;
+            radius = 0.0; startDeg = 0.0; endDeg = 360.0; ratio = 1.0;
+            colorAci = 7; flags = 0;
+            hasX1 = hasY1 = hasX2 = hasY2 = false;
+            polyPts.clear();
+            hasPendingX = false;
+            if (curType == "POLYLINE") {
+                inPolyline = true;
+                polyFlags = 0;
+                polyColor = AciToRgb(7);
+                oldPolyPts.clear();
+            }
+            continue;
+        }
+        if (curType == "LWPOLYLINE" || curType == "SPLINE") {
+            if (code == 10 || code == 11) { pendingX = atof(valStr.c_str()); hasPendingX = true; }
+            else if ((code == 20 || code == 21) && hasPendingX) { polyPts.emplace_back(pendingX, atof(valStr.c_str())); hasPendingX = false; }
+            else if (code == 70) flags = atoi(valStr.c_str());
+            else if (code == 62) colorAci = atoi(valStr.c_str());
+        } else {
+            if (code == 10) { x1 = atof(valStr.c_str()); hasX1 = true; }
+            else if (code == 20) { y1 = atof(valStr.c_str()); hasY1 = true; }
+            else if (code == 11) { x2 = atof(valStr.c_str()); hasX2 = true; }
+            else if (code == 21) { y2 = atof(valStr.c_str()); hasY2 = true; }
+            else if (code == 12) x3 = atof(valStr.c_str());
+            else if (code == 22) y3 = atof(valStr.c_str());
+            else if (code == 13) x4 = atof(valStr.c_str());
+            else if (code == 23) y4 = atof(valStr.c_str());
+            else if (code == 40) { if (curType == "ELLIPSE") ratio = atof(valStr.c_str()); else radius = atof(valStr.c_str()); }
+            else if (code == 50) startDeg = atof(valStr.c_str());
+            else if (code == 51) endDeg = atof(valStr.c_str());
+            else if (code == 62) { colorAci = atoi(valStr.c_str()); if (curType == "POLYLINE") polyColor = AciToRgb(colorAci); }
+            else if (code == 70) { flags = atoi(valStr.c_str()); if (curType == "POLYLINE") polyFlags = flags; }
+        }
+    }
+    return !segs.empty() && maxX >= minX && maxY >= minY;
+}
+
+static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
+                                        float normX, float normY, float normW, float normH,
+                                        bool fitFromCap, UINT capEdge, HBITMAP *outBitmap) {
+    if (!stm || !outBitmap) return E_INVALIDARG;
+    *outBitmap = nullptr;
+
+    std::vector<uint8_t> raw;
+    if (!ReadStreamToVector(stm, 32u * 1024u * 1024u, raw) || raw.size() < 32) return E_FAIL;
+
+    std::vector<DxfSeg> segs;
+    double minX = 0, minY = 0, maxX = 0, maxY = 0;
+    if (!ParseAsciiDxfSegments(reinterpret_cast<const char *>(raw.data()), raw.size(), segs, minX, minY, maxX, maxY)) {
+        return E_FAIL;
+    }
+
+    double spanX = std::max(1e-6, maxX - minX);
+    double spanY = std::max(1e-6, maxY - minY);
+    double padX = spanX * 0.05;
+    double padY = spanY * 0.05;
+    double worldL = minX - padX, worldR = maxX + padX;
+    double worldB = minY - padY, worldT = maxY + padY;
+    double fullW = worldR - worldL;
+    double fullH = worldT - worldB;
+
+    int artW = outW, artH = outH;
+    if (fitFromCap) {
+        FitDimensions(static_cast<float>(fullW), static_cast<float>(fullH), capEdge, artW, artH);
+    }
+    artW = std::max(16, std::min(artW, 3840));
+    artH = std::max(16, std::min(artH, 3840));
+
+    double vx0 = worldL + fullW * std::max(0.0f, std::min(0.999f, normX));
+    double vw  = fullW  * std::max(0.001f, std::min(1.0f - normX, normW));
+    double vyTop = worldT - fullH * std::max(0.0f, std::min(0.999f, normY));
+    double vh  = fullH  * std::max(0.001f, std::min(1.0f - normY, normH));
+
+    struct D2DLockGuard {
+        D2DLockGuard() { AcquireSRWLockExclusive(&g_d2dRenderLock); }
+        ~D2DLockGuard() { ReleaseSRWLockExclusive(&g_d2dRenderLock); }
+    } d2dGuard;
+
+    D2DWarpContext &d2d = GetSharedD2DContext();
+    HRESULT hr = d2d.EnsureInit();
+    if (FAILED(hr)) return hr;
+
+    D2D1_BITMAP_PROPERTIES1 targetProps = {};
+    targetProps.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    targetProps.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    targetProps.dpiX = 96.0f; targetProps.dpiY = 96.0f;
+    targetProps.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
+
+    ID2D1Bitmap1 *targetBmp = nullptr;
+    hr = d2d.d2dCtx->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(artW), static_cast<UINT32>(artH)),
+                                  nullptr, 0, &targetProps, &targetBmp);
+    if (FAILED(hr) || !targetBmp) return FAILED(hr) ? hr : E_FAIL;
+
+    ID2D1SolidColorBrush *br = nullptr;
+    hr = d2d.d2dCtx->CreateSolidColorBrush(D2D1::ColorF(0xE8EDF5), &br);
+    if (FAILED(hr) || !br) { SafeRelease(targetBmp); return FAILED(hr) ? hr : E_FAIL; }
+
+    d2d.d2dCtx->SetTarget(targetBmp);
+    d2d.d2dCtx->SetTransform(D2D1::Matrix3x2F::Identity());
+    d2d.d2dCtx->BeginDraw();
+    d2d.d2dCtx->Clear(D2D1::ColorF(27.0f / 255.0f, 30.0f / 255.0f, 36.0f / 255.0f, 1.0f));
+
+    float strokeW = (artW <= 320) ? 1.25f : 1.15f;
+    uint32_t lastRgb = 0xFFFFFFFFu;
+    double sx = static_cast<double>(artW) / vw;
+    double sy = static_cast<double>(artH) / vh;
+
+    for (const auto &s : segs) {
+        float px1 = static_cast<float>((s.x1 - vx0) * sx);
+        float py1 = static_cast<float>((vyTop - s.y1) * sy);
+        float px2 = static_cast<float>((s.x2 - vx0) * sx);
+        float py2 = static_cast<float>((vyTop - s.y2) * sy);
+        if ((px1 < -4 && px2 < -4) || (px1 > artW + 4 && px2 > artW + 4) ||
+            (py1 < -4 && py2 < -4) || (py1 > artH + 4 && py2 > artH + 4)) {
+            continue;
+        }
+        if (s.rgb != lastRgb) {
+            lastRgb = s.rgb;
+            br->SetColor(D2D1::ColorF(
+                static_cast<float>((s.rgb >> 16) & 0xFF) / 255.0f,
+                static_cast<float>((s.rgb >> 8)  & 0xFF) / 255.0f,
+                static_cast<float>( s.rgb        & 0xFF) / 255.0f, 1.0f));
+        }
+        d2d.d2dCtx->DrawLine(D2D1::Point2F(px1, py1), D2D1::Point2F(px2, py2), br, strokeW);
+    }
+
+    hr = d2d.d2dCtx->EndDraw();
+    d2d.d2dCtx->SetTarget(nullptr);
+    SafeRelease(br);
+    if (FAILED(hr)) {
+        if (hr == D2DERR_RECREATE_TARGET) d2d.Reset();
+        SafeRelease(targetBmp);
+        return hr;
+    }
+
+    hr = d2d.ReadBackToHBitmap(targetBmp, artW, artH, true, outBitmap);
+    SafeRelease(targetBmp);
+    return hr;
+}
+
+class NativeDxfThumbnailProvider final : public IThumbnailProvider, public IInitializeWithStream {
+public:
+    NativeDxfThumbnailProvider() : m_cRef(1), m_pStream(nullptr) { AddModuleRef(); }
+
+    IFACEMETHODIMP QueryInterface(REFIID riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IThumbnailProvider_Local)) *ppv = static_cast<IThumbnailProvider *>(this);
+        else if (IsEqualIID(riid, IID_IInitializeWithStream)) *ppv = static_cast<IInitializeWithStream *>(this);
+        else return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&m_cRef)); }
+    IFACEMETHODIMP_(ULONG) Release() override {
+        ULONG c = static_cast<ULONG>(InterlockedDecrement(&m_cRef));
+        if (c == 0) delete this;
+        return c;
+    }
+    IFACEMETHODIMP Initialize(IStream *pstream, DWORD) override {
+        if (!pstream) return E_INVALIDARG;
+        SafeRelease(m_pStream);
+        m_pStream = pstream;
+        m_pStream->AddRef();
+        return S_OK;
+    }
+
+    IFACEMETHODIMP GetThumbnail(UINT cx, HBITMAP *phbmp, WTS_ALPHATYPE *pdwAlpha) override {
+        try {
+            if (!phbmp || !pdwAlpha) return E_POINTER;
+            *phbmp = nullptr; *pdwAlpha = WTSAT_UNKNOWN;
+            if (!m_pStream) return E_UNEXPECTED;
+
+            HBITMAP hbmp = nullptr;
+            HRESULT hr = RenderDxfVectorRegionD2D(m_pStream, 0, 0, 0.0f, 0.0f, 1.0f, 1.0f, true, cx, &hbmp);
+            if (FAILED(hr) || !hbmp) return FAILED(hr) ? hr : E_FAIL;
+
+            WTS_ALPHATYPE alpha = WTSAT_RGB;
+            DecorateThumbnail(&hbmp, &alpha, cx, kStyleDxf);
+            *phbmp = hbmp;
+            *pdwAlpha = alpha;
+            return S_OK;
+        } catch (...) {
+            return E_FAIL;
+        }
+    }
+private:
+    ~NativeDxfThumbnailProvider() { SafeRelease(m_pStream); ReleaseModuleRef(); }
+    volatile LONG m_cRef;
+    IStream *m_pStream;
+};
+
+// ============================================================================
 // Class Factory & DLL Entry Points
 // ============================================================================
 
-enum class ProviderKind { Ai, Pdf, Psd, Psb, Svg, Eps, Cdr, Sketch, Fig, Affinity, Tga, Hdr, Dds, IconFallback };
+enum class ProviderKind { Ai, Pdf, Psd, Psb, Svg, Eps, Cdr, Sketch, Fig, Affinity, Tga, Hdr, Dds, Dwg, Dxf, Dwf, IconFallback };
 
 class ProviderClassFactory final : public IClassFactory {
 public:
@@ -4341,6 +4889,9 @@ public:
                 case ProviderKind::Tga:      obj = static_cast<IThumbnailProvider *>(new (std::nothrow) NativeTgaThumbnailProvider()); break;
                 case ProviderKind::Hdr:          obj = static_cast<IThumbnailProvider *>(new (std::nothrow) NativeHdrThumbnailProvider()); break;
                 case ProviderKind::Dds:          obj = static_cast<IThumbnailProvider *>(new (std::nothrow) NativeDdsThumbnailProvider()); break;
+                case ProviderKind::Dwg:          obj = static_cast<IThumbnailProvider *>(new (std::nothrow) NativeDwgThumbnailProvider()); break;
+                case ProviderKind::Dxf:          obj = static_cast<IThumbnailProvider *>(new (std::nothrow) NativeDxfThumbnailProvider()); break;
+                case ProviderKind::Dwf:          obj = static_cast<IThumbnailProvider *>(new (std::nothrow) NativeZipPreviewProvider(ZipFormatType::Dwf)); break;
                 case ProviderKind::IconFallback: obj = static_cast<IExtractIconW_Local *>(new (std::nothrow) NativeDefaultIconProvider()); break;
             }
             if (!obj) return E_OUTOFMEMORY;
@@ -4387,6 +4938,9 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID *ppv) {
     else if (IsEqualCLSID(rclsid, CLSID_FP_Tga))      kind = ProviderKind::Tga;
     else if (IsEqualCLSID(rclsid, CLSID_FP_Hdr))      kind = ProviderKind::Hdr;
     else if (IsEqualCLSID(rclsid, CLSID_FP_Dds))      kind = ProviderKind::Dds;
+    else if (IsEqualCLSID(rclsid, CLSID_FP_Dwg))      kind = ProviderKind::Dwg;
+    else if (IsEqualCLSID(rclsid, CLSID_FP_Dxf))      kind = ProviderKind::Dxf;
+    else if (IsEqualCLSID(rclsid, CLSID_FP_Dwf))      kind = ProviderKind::Dwf;
     else if (IsEqualCLSID(rclsid, CLSID_FP_IconFallback)) kind = ProviderKind::IconFallback;
     else return CLASS_E_CLASSNOTAVAILABLE;
 
@@ -5246,12 +5800,22 @@ extern "C" HRESULT WINAPI FlyLookRenderPreviewW(
         else if (ext == L".tga")      { kind = ProviderKind::Tga;      fmtLbl = L"TGA";      colInfo = L"Truevision TGA"; }
         else if (ext == L".hdr")      { kind = ProviderKind::Hdr;      fmtLbl = L"HDR";      colInfo = L"32-bit Radiance HDR"; }
         else if (ext == L".dds")      { kind = ProviderKind::Dds;      fmtLbl = L"DDS";      colInfo = L"DirectDraw Surface"; }
+        else if (ext == L".dwg")      { kind = ProviderKind::Dwg;      fmtLbl = L"DWG";      colInfo = L"AutoCAD DWG"; }
+        else if (ext == L".dxf")      { kind = ProviderKind::Dxf;      fmtLbl = L"DXF";      colInfo = L"AutoCAD DXF Vector (D2D)"; }
+        else if (ext == L".dwf" || ext == L".dwfx") { kind = ProviderKind::Dwf; fmtLbl = L"DWF"; colInfo = L"Autodesk DWF"; }
         else return E_NOTIMPL;
 
         wcscpy(outResult->formatLabel, fmtLbl);
         wcscpy(outResult->colorInfo, colInfo);
         if (ext == L".eps") {
             ParseEpsBoundingBoxMm(stm, outResult->pageWidthMm, outResult->pageHeightMm);
+            StreamSeekAbs(stm, 0);
+        } else if (ext == L".dwg") {
+            std::vector<uint8_t> tmpImg;
+            std::wstring verStr;
+            if (ExtractDwgEmbeddedPreview(stm, tmpImg, &verStr) && !verStr.empty()) {
+                wcsncpy(outResult->colorInfo, verStr.c_str(), 95);
+            }
             StreamSeekAbs(stm, 0);
         }
 
@@ -5266,6 +5830,9 @@ extern "C" HRESULT WINAPI FlyLookRenderPreviewW(
             case ProviderKind::Tga:      tp = new (std::nothrow) NativeTgaThumbnailProvider(); break;
             case ProviderKind::Hdr:      tp = new (std::nothrow) NativeHdrThumbnailProvider(); break;
             case ProviderKind::Dds:      tp = new (std::nothrow) NativeDdsThumbnailProvider(); break;
+            case ProviderKind::Dwg:      tp = new (std::nothrow) NativeDwgThumbnailProvider(); break;
+            case ProviderKind::Dxf:      tp = new (std::nothrow) NativeDxfThumbnailProvider(); break;
+            case ProviderKind::Dwf:      tp = new (std::nothrow) NativeZipPreviewProvider(ZipFormatType::Dwf); break;
             default: return E_NOTIMPL;
         }
         if (!tp) return E_OUTOFMEMORY;
@@ -5528,6 +6095,9 @@ extern "C" HRESULT WINAPI FlyLookRenderFolderThumbW(
         else if (ext == L".tga")      tp = new (std::nothrow) NativeTgaThumbnailProvider();
         else if (ext == L".hdr")      tp = new (std::nothrow) NativeHdrThumbnailProvider();
         else if (ext == L".dds")      tp = new (std::nothrow) NativeDdsThumbnailProvider();
+        else if (ext == L".dwg")      tp = new (std::nothrow) NativeDwgThumbnailProvider();
+        else if (ext == L".dxf")      tp = new (std::nothrow) NativeDxfThumbnailProvider();
+        else if (ext == L".dwf" || ext == L".dwfx") tp = new (std::nothrow) NativeZipPreviewProvider(ZipFormatType::Dwf);
         else return E_NOTIMPL;
         if (!tp) return E_OUTOFMEMORY;
 
@@ -5546,6 +6116,183 @@ extern "C" HRESULT WINAPI FlyLookRenderFolderThumbW(
         *outBitmap = hbmp;
         if (outHasAlpha) *outHasAlpha = (alpha == WTSAT_ARGB) ? TRUE : FALSE;
         return S_OK;
+    } catch (...) {
+        return E_FAIL;
+    }
+}
+
+// Lossless SVG viewport region renderer (Direct2D SVG DOM with cropped viewBox -> infinite sharpness!)
+static HRESULT RenderSvgVectorRegionD2D(IStream *stm, float normX, float normY, float normW, float normH,
+                                        int outPxW, int outPxH, HBITMAP *outBitmap) {
+    if (!stm || !outBitmap || outPxW < 16 || outPxH < 16) return E_INVALIDARG;
+    *outBitmap = nullptr;
+    StreamSeekAbs(stm, 0);
+
+    struct D2DLockGuard {
+        D2DLockGuard() { AcquireSRWLockExclusive(&g_d2dRenderLock); }
+        ~D2DLockGuard() { ReleaseSRWLockExclusive(&g_d2dRenderLock); }
+    } d2dGuard;
+
+    D2DWarpContext &d2d = GetSharedD2DContext();
+    HRESULT hr = d2d.EnsureInit();
+    if (FAILED(hr)) return hr;
+
+    float nx = std::max(0.0f, std::min(0.999f, normX));
+    float ny = std::max(0.0f, std::min(0.999f, normY));
+    float nw = std::max(0.001f, std::min(1.0f - nx, normW));
+    float nh = std::max(0.001f, std::min(1.0f - ny, normH));
+
+    int dstW = std::max(16, std::min(outPxW, 3840));
+    int dstH = std::max(16, std::min(outPxH, 3840));
+
+    ID2D1SvgDocument *svgDoc = nullptr;
+    hr = d2d.d2dCtx->CreateSvgDocument(stm, D2D1::SizeF(1000.0f, 1000.0f), &svgDoc);
+    if (FAILED(hr) || !svgDoc) return FAILED(hr) ? hr : E_FAIL;
+
+    ID2D1SvgElement *root = nullptr;
+    svgDoc->GetRoot(&root);
+    float srcW = 1000.0f, srcH = 1000.0f;
+    bool hasViewBox = false;
+    D2D1_SVG_VIEWBOX vb = {};
+    if (root) {
+        if (root->IsAttributeSpecified(L"viewBox") &&
+            SUCCEEDED(root->GetAttributeValue(L"viewBox", D2D1_SVG_ATTRIBUTE_POD_TYPE_VIEWBOX, &vb, sizeof(vb))) &&
+            vb.width > 0.0f && vb.height > 0.0f) {
+            hasViewBox = true;
+            srcW = vb.width; srcH = vb.height;
+        } else {
+            D2D1_SVG_LENGTH wLen = {}, hLen = {};
+            bool hasW = root->IsAttributeSpecified(L"width") &&
+                        SUCCEEDED(root->GetAttributeValue(L"width", D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH, &wLen, sizeof(wLen))) &&
+                        wLen.units != D2D1_SVG_LENGTH_UNITS_PERCENTAGE && wLen.value > 0.0f;
+            bool hasH = root->IsAttributeSpecified(L"height") &&
+                        SUCCEEDED(root->GetAttributeValue(L"height", D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH, &hLen, sizeof(hLen))) &&
+                        hLen.units != D2D1_SVG_LENGTH_UNITS_PERCENTAGE && hLen.value > 0.0f;
+            if (hasW && hasH) {
+                srcW = wLen.value; srcH = hLen.value;
+                vb = {0.0f, 0.0f, srcW, srcH};
+                root->SetAttributeValue(L"viewBox", D2D1_SVG_ATTRIBUTE_POD_TYPE_VIEWBOX, &vb, sizeof(vb));
+                hasViewBox = true;
+            }
+        }
+        if (hasViewBox) {
+            D2D1_SVG_VIEWBOX cropVb = {
+                vb.x + vb.width * nx,
+                vb.y + vb.height * ny,
+                vb.width * nw,
+                vb.height * nh
+            };
+            root->SetAttributeValue(L"viewBox", D2D1_SVG_ATTRIBUTE_POD_TYPE_VIEWBOX, &cropVb, sizeof(cropVb));
+            root->RemoveAttribute(L"width");
+            root->RemoveAttribute(L"height");
+            root->RemoveAttribute(L"x");
+            root->RemoveAttribute(L"y");
+        }
+    }
+    svgDoc->SetViewportSize(D2D1::SizeF(static_cast<float>(dstW), static_cast<float>(dstH)));
+
+    D2D1_BITMAP_PROPERTIES1 targetProps = {};
+    targetProps.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    targetProps.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    targetProps.dpiX = 96.0f; targetProps.dpiY = 96.0f;
+    targetProps.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
+
+    ID2D1Bitmap1 *targetBmp = nullptr;
+    hr = d2d.d2dCtx->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(dstW), static_cast<UINT32>(dstH)),
+                                  nullptr, 0, &targetProps, &targetBmp);
+    if (FAILED(hr) || !targetBmp) { SafeRelease(root); SafeRelease(svgDoc); return FAILED(hr) ? hr : E_FAIL; }
+
+    d2d.d2dCtx->SetTarget(targetBmp);
+    d2d.d2dCtx->SetTransform(D2D1::Matrix3x2F::Identity());
+    d2d.d2dCtx->BeginDraw();
+    d2d.d2dCtx->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+    d2d.d2dCtx->DrawSvgDocument(svgDoc);
+    hr = d2d.d2dCtx->EndDraw();
+    d2d.d2dCtx->SetTarget(nullptr);
+
+    SafeRelease(root);
+    SafeRelease(svgDoc);
+    if (FAILED(hr)) {
+        if (hr == D2DERR_RECREATE_TARGET) d2d.Reset();
+        SafeRelease(targetBmp);
+        return hr;
+    }
+
+    hr = d2d.ReadBackToHBitmap(targetBmp, dstW, dstH, true, outBitmap);
+    SafeRelease(targetBmp);
+    return hr;
+}
+
+// Lossless viewport-tiled vector re-rasterization (.ai / .pdf / .svg / .dxf at ANY zoom level!)
+extern "C" HRESULT WINAPI FlyLookRenderVectorRegionW(
+    const wchar_t *filePath,
+    int pageIndex,
+    float normX,
+    float normY,
+    float normW,
+    float normH,
+    int outPxW,
+    int outPxH,
+    HBITMAP *outBitmap) {
+    try {
+        EnsureSelfPinned();
+        if (!filePath || !filePath[0] || !outBitmap || outPxW < 16 || outPxH < 16) return E_INVALIDARG;
+        *outBitmap = nullptr;
+
+        std::wstring ext = GetLowerExtFromPath(filePath);
+        if (ext != L".ai" && ext != L".pdf" && ext != L".svg" && ext != L".dxf") return S_FALSE;
+
+        IStream *stm = nullptr;
+        HRESULT hr = SHCreateStreamOnFileEx(filePath, STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, nullptr, &stm);
+        if (FAILED(hr) || !stm) return FAILED(hr) ? hr : E_FAIL;
+        struct StmGuard { IStream *s; ~StmGuard() { SafeRelease(s); } } sg{stm};
+
+        if (ext == L".svg") {
+            return RenderSvgVectorRegionD2D(stm, normX, normY, normW, normH, outPxW, outPxH, outBitmap);
+        }
+        if (ext == L".dxf") {
+            return RenderDxfVectorRegionD2D(stm, outPxW, outPxH, normX, normY, normW, normH, false, 0, outBitmap);
+        }
+
+        if (!EnsureWinPdfApis()) return E_FAIL;
+        EnsureMtaAlive();
+
+        auto *job = new (std::nothrow) PdfRenderJob();
+        if (!job) return E_OUTOFMEMORY;
+        job->cx = static_cast<UINT>(std::max(outPxW, outPxH));
+        job->pageIndex = static_cast<UINT32>(std::max(0, pageIndex));
+        job->useSourceRect = true;
+        job->normX = normX;
+        job->normY = normY;
+        job->normW = normW;
+        job->normH = normH;
+        job->reqOutW = std::max(16, std::min(outPxW, 3840));
+        job->reqOutH = std::max(16, std::min(outPxH, 3840));
+        job->decorate = false;
+        job->style = (ext == L".ai") ? kStyleAi : kStylePdf;
+
+        uint64_t fsz = StreamGetSize(stm);
+        if (fsz > 0 && fsz <= 96u * 1024u * 1024u) {
+            job->memStream = CopyStreamToAgileHGlobalStream(stm, 96u * 1024u * 1024u);
+        } else {
+            job->memStream = CopyStreamToTempFileStream(stm, 512u * 1024u * 1024u, job->tempFileToDelete);
+        }
+        if (!job->memStream) { job->Release(); return E_FAIL; }
+
+        job->AddRef();
+        HANDLE hThread = CreateThread(nullptr, 0, PdfRenderMtaThreadProc, job, 0, nullptr);
+        if (!hThread) { job->Release(); job->Release(); return E_FAIL; }
+        DWORD wr = WaitForSingleObject(hThread, 18000);
+        CloseHandle(hThread);
+
+        if (wr == WAIT_OBJECT_0 && SUCCEEDED(job->hr) && job->hbmp) {
+            *outBitmap = job->hbmp;
+            job->hbmp = nullptr;
+            job->Release();
+            return S_OK;
+        }
+        job->Release();
+        return E_FAIL;
     } catch (...) {
         return E_FAIL;
     }

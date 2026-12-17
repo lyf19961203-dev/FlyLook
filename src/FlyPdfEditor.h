@@ -1,0 +1,879 @@
+#pragma once
+// FlyPdfEditor.h — FlyLook v1.5.0 Zero-Dependency Lossless PDF Page Reorder & Delete Engine
+// Implements ISO 32000-1 §7.5.6 Incremental Updates supporting BOTH classic xref tables AND
+// PDF 1.5+ compressed /XRef streams (with PNG predictors) + /ObjStm compressed object streams!
+// Never re-encodes or degrades artwork, fonts, ICC profiles, or vector paths.
+
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <algorithm>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace FlyPdfEditor {
+
+// ============================================================================
+// Minimal RFC 1950 / 1951 Inflate (for PDF /FlateDecode /XRef & /ObjStm)
+// ============================================================================
+
+struct BitReader {
+    const uint8_t *data;
+    size_t len;
+    size_t bytePos = 0;
+    uint32_t bitBuf = 0;
+    int bitCnt = 0;
+
+    uint32_t ReadBits(int n) {
+        while (bitCnt < n) {
+            if (bytePos >= len) return 0;
+            bitBuf |= static_cast<uint32_t>(data[bytePos++]) << bitCnt;
+            bitCnt += 8;
+        }
+        uint32_t v = bitBuf & ((1u << n) - 1u);
+        bitBuf >>= n;
+        bitCnt -= n;
+        return v;
+    }
+    void AlignByte() {
+        int drop = bitCnt & 7;
+        bitBuf >>= drop;
+        bitCnt -= drop;
+    }
+};
+
+struct HuffTable {
+    static constexpr int kMaxBits = 15;
+    int count[kMaxBits + 1] = {};
+    int symbol[288] = {};
+
+    bool Build(const int *lengths, int n) {
+        memset(count, 0, sizeof(count));
+        for (int i = 0; i < n; ++i) {
+            if (lengths[i] < 0 || lengths[i] > kMaxBits) return false;
+            count[lengths[i]]++;
+        }
+        int offs[kMaxBits + 1] = {};
+        for (int b = 1; b < kMaxBits; ++b) offs[b + 1] = offs[b] + count[b];
+        for (int i = 0; i < n; ++i) {
+            if (lengths[i] > 0) symbol[offs[lengths[i]]++] = i;
+        }
+        return true;
+    }
+
+    int Decode(BitReader &br) const {
+        int code = 0, first = 0, index = 0;
+        for (int len = 1; len <= kMaxBits; ++len) {
+            code |= static_cast<int>(br.ReadBits(1));
+            int c = count[len];
+            if (code - c < first) return symbol[index + (code - first)];
+            index += c;
+            first = (first + c) << 1;
+            code <<= 1;
+        }
+        return -1;
+    }
+};
+
+static bool InflateRaw(const uint8_t *src, size_t srcLen, std::vector<uint8_t> &out, size_t maxOut = 32u * 1024u * 1024u) {
+    out.clear();
+    BitReader br{src, srcLen};
+
+    static const int kLenBase[29]  = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
+    static const int kLenExtra[29] = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
+    static const int kDistBase[30] = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
+    static const int kDistExtra[30]= {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
+    static const int kClOrder[19]  = {16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
+
+    bool bfinal = false;
+    while (!bfinal) {
+        if (br.bytePos >= srcLen && br.bitCnt == 0) return false;
+        bfinal = (br.ReadBits(1) != 0);
+        uint32_t btype = br.ReadBits(2);
+        if (btype == 0) {
+            br.AlignByte();
+            uint32_t len = br.ReadBits(16);
+            uint32_t nlen = br.ReadBits(16);
+            if (((len ^ 0xFFFFu) & 0xFFFFu) != nlen) return false;
+            if (br.bytePos + len > srcLen || out.size() + len > maxOut) return false;
+            out.insert(out.end(), src + br.bytePos, src + br.bytePos + len);
+            br.bytePos += len;
+        } else if (btype == 1 || btype == 2) {
+            HuffTable litLen, distTab;
+            if (btype == 1) {
+                int ll[288], dl[32];
+                for (int i = 0; i <= 143; ++i) ll[i] = 8;
+                for (int i = 144; i <= 255; ++i) ll[i] = 9;
+                for (int i = 256; i <= 279; ++i) ll[i] = 7;
+                for (int i = 280; i <= 287; ++i) ll[i] = 8;
+                for (int i = 0; i < 32; ++i) dl[i] = 5;
+                litLen.Build(ll, 288);
+                distTab.Build(dl, 32);
+            } else {
+                int hlit  = static_cast<int>(br.ReadBits(5)) + 257;
+                int hdist = static_cast<int>(br.ReadBits(5)) + 1;
+                int hclen = static_cast<int>(br.ReadBits(4)) + 4;
+                if (hlit > 286 || hdist > 30) return false;
+                int clLen[19] = {};
+                for (int i = 0; i < hclen; ++i) clLen[kClOrder[i]] = static_cast<int>(br.ReadBits(3));
+                HuffTable clTab;
+                if (!clTab.Build(clLen, 19)) return false;
+                int lengths[320] = {};
+                int idx = 0, total = hlit + hdist;
+                while (idx < total) {
+                    int sym = clTab.Decode(br);
+                    if (sym < 0) return false;
+                    if (sym < 16) {
+                        lengths[idx++] = sym;
+                    } else if (sym == 16) {
+                        if (idx == 0) return false;
+                        int rep = static_cast<int>(br.ReadBits(2)) + 3;
+                        int prev = lengths[idx - 1];
+                        while (rep-- > 0 && idx < total) lengths[idx++] = prev;
+                    } else if (sym == 17) {
+                        int rep = static_cast<int>(br.ReadBits(3)) + 3;
+                        while (rep-- > 0 && idx < total) lengths[idx++] = 0;
+                    } else if (sym == 18) {
+                        int rep = static_cast<int>(br.ReadBits(7)) + 11;
+                        while (rep-- > 0 && idx < total) lengths[idx++] = 0;
+                    } else {
+                        return false;
+                    }
+                }
+                if (!litLen.Build(lengths, hlit) || !distTab.Build(lengths + hlit, hdist)) return false;
+            }
+            for (;;) {
+                int sym = litLen.Decode(br);
+                if (sym < 0) return false;
+                if (sym < 256) {
+                    if (out.size() >= maxOut) return false;
+                    out.push_back(static_cast<uint8_t>(sym));
+                } else if (sym == 256) {
+                    break;
+                } else {
+                    int li = sym - 257;
+                    if (li < 0 || li >= 29) return false;
+                    int length = kLenBase[li] + static_cast<int>(br.ReadBits(kLenExtra[li]));
+                    int di = distTab.Decode(br);
+                    if (di < 0 || di >= 30) return false;
+                    int dist = kDistBase[di] + static_cast<int>(br.ReadBits(kDistExtra[di]));
+                    if (dist <= 0 || static_cast<size_t>(dist) > out.size() || out.size() + length > maxOut) return false;
+                    for (int k = 0; k < length; ++k) out.push_back(out[out.size() - static_cast<size_t>(dist)]);
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool InflateZlib(const uint8_t *src, size_t srcLen, std::vector<uint8_t> &out) {
+    if (srcLen < 6) return false;
+    uint8_t cmf = src[0], flg = src[1];
+    if ((cmf & 0x0F) == 8 && (((static_cast<uint32_t>(cmf) << 8) | flg) % 31) == 0) {
+        size_t off = (flg & 0x20) ? 6 : 2;
+        if (off < srcLen) {
+            if (InflateRaw(src + off, srcLen - off, out)) return true;
+        }
+    }
+    return InflateRaw(src, srcLen, out);
+}
+
+// ============================================================================
+// PDF Object & XRef Parser (Supports Classic XRef, PDF 1.5+ /XRef Streams & /ObjStm)
+// ============================================================================
+
+struct XRefEntry {
+    int type = 0;          // 0=free, 1=uncompressed at offset, 2=compressed inside ObjStm
+    uint64_t field2 = 0;   // byte offset (type 1) or ObjStm object number (type 2)
+    uint32_t field3 = 0;   // gen num (type 1) or index inside ObjStm (type 2)
+};
+
+struct PdfDocumentIndex {
+    std::vector<uint8_t> data;
+    std::unordered_map<int, XRefEntry> xref;
+    std::unordered_map<int, std::unordered_map<int, std::string>> objStmCache;
+    int rootObj = -1;
+    int sizeVal = 0;
+    uint64_t lastStartXref = 0;
+    bool usesXRefStream = false;
+};
+
+static bool IsPdfWs(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\0';
+}
+
+static bool IsPdfDelim(char c) {
+    return IsPdfWs(c) || c == '(' || c == ')' || c == '<' || c == '>' ||
+           c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '%';
+}
+
+static void SkipWsAndComments(const char *s, size_t len, size_t &p) {
+    while (p < len) {
+        if (IsPdfWs(s[p])) { ++p; continue; }
+        if (s[p] == '%') {
+            while (p < len && s[p] != '\n' && s[p] != '\r') ++p;
+            continue;
+        }
+        break;
+    }
+}
+
+// Finds balanced << ... >> starting at or after pos, returning full substring including << and >>
+static bool ExtractDictAt(const char *s, size_t len, size_t pos, std::string &outDict, size_t &outEnd) {
+    size_t p = pos;
+    while (p + 1 < len) {
+        if (s[p] == '<' && s[p + 1] == '<') break;
+        ++p;
+    }
+    if (p + 1 >= len) return false;
+    size_t start = p;
+    int depth = 0;
+    while (p < len) {
+        if (s[p] == '%' ) { while (p < len && s[p] != '\n' && s[p] != '\r') ++p; continue; }
+        if (s[p] == '(') {
+            int pd = 1; ++p;
+            while (p < len && pd > 0) {
+                if (s[p] == '\\' && p + 1 < len) { p += 2; continue; }
+                if (s[p] == '(') ++pd;
+                else if (s[p] == ')') --pd;
+                ++p;
+            }
+            continue;
+        }
+        if (p + 1 < len && s[p] == '<' && s[p + 1] == '<') { ++depth; p += 2; continue; }
+        if (p + 1 < len && s[p] == '>' && s[p + 1] == '>') {
+            --depth; p += 2;
+            if (depth == 0) {
+                outDict.assign(s + start, p - start);
+                outEnd = p;
+                return true;
+            }
+            continue;
+        }
+        ++p;
+    }
+    return false;
+}
+
+// Finds top-level key "/Key" inside a PDF dictionary string "<< ... >>" and returns offset right after the key
+static bool FindTopLevelKey(const std::string &dict, const char *key, size_t &valPos) {
+    const char *s = dict.data();
+    const size_t len = dict.size();
+    const size_t klen = strlen(key);
+    size_t p = 0;
+    int dictDepth = 0, arrDepth = 0;
+
+    while (p < len) {
+        if (s[p] == '%') { while (p < len && s[p] != '\n' && s[p] != '\r') ++p; continue; }
+        if (s[p] == '(') {
+            int pd = 1; ++p;
+            while (p < len && pd > 0) {
+                if (s[p] == '\\' && p + 1 < len) { p += 2; continue; }
+                if (s[p] == '(') ++pd; else if (s[p] == ')') --pd;
+                ++p;
+            }
+            continue;
+        }
+        if (p + 1 < len && s[p] == '<' && s[p + 1] == '<') { ++dictDepth; p += 2; continue; }
+        if (p + 1 < len && s[p] == '>' && s[p + 1] == '>') { --dictDepth; p += 2; continue; }
+        if (s[p] == '[') { ++arrDepth; ++p; continue; }
+        if (s[p] == ']') { --arrDepth; ++p; continue; }
+
+        if (dictDepth == 1 && arrDepth == 0 && s[p] == '/' && p + klen <= len &&
+            memcmp(s + p, key, klen) == 0 && (p + klen == len || IsPdfDelim(s[p + klen]))) {
+            valPos = p + klen;
+            SkipWsAndComments(s, len, valPos);
+            return true;
+        }
+        ++p;
+    }
+    return false;
+}
+
+static bool ReadDictInt(const std::string &dict, const char *key, int64_t &outVal) {
+    size_t p = 0;
+    if (!FindTopLevelKey(dict, key, p)) return false;
+    char *endPtr = nullptr;
+    long long v = strtoll(dict.c_str() + p, &endPtr, 10);
+    if (endPtr == dict.c_str() + p) return false;
+    outVal = static_cast<int64_t>(v);
+    return true;
+}
+
+static bool ReadDictRef(const std::string &dict, const char *key, int &outObjId) {
+    size_t p = 0;
+    if (!FindTopLevelKey(dict, key, p)) return false;
+    int obj = 0, gen = 0;
+    char rch = 0;
+    if (sscanf(dict.c_str() + p, "%d %d %c", &obj, &gen, &rch) == 3 && rch == 'R' && obj > 0) {
+        outObjId = obj;
+        return true;
+    }
+    return false;
+}
+
+static bool ReadDictIntArray(const std::string &dict, const char *key, std::vector<int64_t> &outArr) {
+    outArr.clear();
+    size_t p = 0;
+    if (!FindTopLevelKey(dict, key, p) || p >= dict.size() || dict[p] != '[') return false;
+    ++p;
+    while (p < dict.size()) {
+        SkipWsAndComments(dict.data(), dict.size(), p);
+        if (p >= dict.size() || dict[p] == ']') break;
+        char *endPtr = nullptr;
+        long long v = strtoll(dict.c_str() + p, &endPtr, 10);
+        if (endPtr == dict.c_str() + p) break;
+        outArr.push_back(static_cast<int64_t>(v));
+        p = static_cast<size_t>(endPtr - dict.c_str());
+    }
+    return !outArr.empty();
+}
+
+static bool ReadDictRefArray(const std::string &dict, const char *key, std::vector<int> &outRefs) {
+    outRefs.clear();
+    size_t p = 0;
+    if (!FindTopLevelKey(dict, key, p) || p >= dict.size() || dict[p] != '[') return false;
+    ++p;
+    while (p < dict.size()) {
+        SkipWsAndComments(dict.data(), dict.size(), p);
+        if (p >= dict.size() || dict[p] == ']') break;
+        int obj = 0, gen = 0;
+        char rch = 0;
+        int consumed = 0;
+        if (sscanf(dict.c_str() + p, "%d %d %c%n", &obj, &gen, &rch, &consumed) == 3 && rch == 'R' && consumed > 0) {
+            outRefs.push_back(obj);
+            p += static_cast<size_t>(consumed);
+        } else {
+            ++p;
+        }
+    }
+    return !outRefs.empty();
+}
+
+static bool ReadDictName(const std::string &dict, const char *key, std::string &outName) {
+    size_t p = 0;
+    if (!FindTopLevelKey(dict, key, p) || p >= dict.size() || dict[p] != '/') return false;
+    size_t s = p + 1;
+    size_t e = s;
+    while (e < dict.size() && !IsPdfDelim(dict[e])) ++e;
+    outName.assign(dict.data() + s, e - s);
+    return !outName.empty();
+}
+
+static bool ApplyPngPredictorDecode(const std::vector<uint8_t> &in, int columns, std::vector<uint8_t> &out) {
+    if (columns <= 0) return false;
+    size_t rowBytes = static_cast<size_t>(columns);
+    size_t stride = rowBytes + 1;
+    if (in.size() % stride != 0) return false;
+    size_t rows = in.size() / stride;
+    out.assign(rows * rowBytes, 0);
+
+    for (size_t r = 0; r < rows; ++r) {
+        uint8_t filter = in[r * stride];
+        const uint8_t *srcRow = in.data() + r * stride + 1;
+        uint8_t *dstRow = out.data() + r * rowBytes;
+        const uint8_t *prevRow = (r > 0) ? (out.data() + (r - 1) * rowBytes) : nullptr;
+        for (size_t c = 0; c < rowBytes; ++c) {
+            uint8_t raw = srcRow[c];
+            uint8_t left = (c > 0) ? dstRow[c - 1] : 0;
+            uint8_t up   = prevRow ? prevRow[c] : 0;
+            uint8_t upL  = (prevRow && c > 0) ? prevRow[c - 1] : 0;
+            uint8_t val = raw;
+            if (filter == 1) val = static_cast<uint8_t>(raw + left);
+            else if (filter == 2) val = static_cast<uint8_t>(raw + up);
+            else if (filter == 3) val = static_cast<uint8_t>(raw + ((static_cast<int>(left) + static_cast<int>(up)) >> 1));
+            else if (filter == 4) {
+                int p = static_cast<int>(left) + static_cast<int>(up) - static_cast<int>(upL);
+                int pa = abs(p - static_cast<int>(left));
+                int pb = abs(p - static_cast<int>(up));
+                int pc = abs(p - static_cast<int>(upL));
+                uint8_t pr = (pa <= pb && pa <= pc) ? left : ((pb <= pc) ? up : upL);
+                val = static_cast<uint8_t>(raw + pr);
+            }
+            dstRow[c] = val;
+        }
+    }
+    return true;
+}
+
+static bool ExtractObjectStreamBytes(const PdfDocumentIndex &idx, size_t dictEndPos, const std::string &dict, std::vector<uint8_t> &outBytes) {
+    outBytes.clear();
+    const char *s = reinterpret_cast<const char *>(idx.data.data());
+    size_t len = idx.data.size();
+    size_t p = dictEndPos;
+    SkipWsAndComments(s, len, p);
+    if (p + 6 > len || memcmp(s + p, "stream", 6) != 0) return false;
+    p += 6;
+    if (p < len && s[p] == '\r') ++p;
+    if (p < len && s[p] == '\n') ++p;
+
+    int64_t streamLen = -1;
+    ReadDictInt(dict, "/Length", streamLen);
+    if (streamLen < 0 || p + static_cast<size_t>(streamLen) > len) {
+        // Fallback: scan for endstream
+        const char *es = nullptr;
+        for (size_t q = p; q + 9 <= len; ++q) {
+            if (memcmp(s + q, "endstream", 9) == 0) { es = s + q; break; }
+        }
+        if (!es) return false;
+        streamLen = static_cast<int64_t>(es - (s + p));
+        while (streamLen > 0 && (s[p + streamLen - 1] == '\n' || s[p + streamLen - 1] == '\r')) --streamLen;
+    }
+    if (streamLen <= 0) return false;
+
+    const uint8_t *rawPtr = idx.data.data() + p;
+    size_t rawLen = static_cast<size_t>(streamLen);
+
+    std::string filterName;
+    bool flate = (ReadDictName(dict, "/Filter", filterName) && filterName == "FlateDecode") ||
+                 (dict.find("/FlateDecode") != std::string::npos);
+    if (flate) {
+        if (!InflateZlib(rawPtr, rawLen, outBytes)) return false;
+    } else {
+        outBytes.assign(rawPtr, rawPtr + rawLen);
+    }
+
+    // Handle /DecodeParms << /Predictor 12 /Columns N >>
+    size_t dpPos = 0;
+    if (FindTopLevelKey(dict, "/DecodeParms", dpPos)) {
+        std::string dpDict;
+        size_t dpEnd = 0;
+        if (ExtractDictAt(dict.data(), dict.size(), dpPos, dpDict, dpEnd)) {
+            int64_t pred = 1, cols = 1;
+            ReadDictInt(dpDict, "/Predictor", pred);
+            ReadDictInt(dpDict, "/Columns", cols);
+            if (pred >= 10 && pred <= 15 && cols > 0) {
+                std::vector<uint8_t> decoded;
+                if (ApplyPngPredictorDecode(outBytes, static_cast<int>(cols), decoded)) {
+                    outBytes = std::move(decoded);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static bool ParseXRefAt(PdfDocumentIndex &idx, uint64_t offset, int depth = 0) {
+    if (depth > 24 || offset >= idx.data.size()) return false;
+    const char *s = reinterpret_cast<const char *>(idx.data.data());
+    const size_t len = idx.data.size();
+    size_t p = static_cast<size_t>(offset);
+    SkipWsAndComments(s, len, p);
+
+    if (p + 4 <= len && memcmp(s + p, "xref", 4) == 0) {
+        p += 4;
+        while (p < len) {
+            SkipWsAndComments(s, len, p);
+            if (p + 7 <= len && memcmp(s + p, "trailer", 7) == 0) {
+                p += 7;
+                break;
+            }
+            int firstObj = 0, count = 0, consumed = 0;
+            if (sscanf(s + p, "%d %d%n", &firstObj, &count, &consumed) != 2 || consumed <= 0 || count < 0 || count > 2000000) {
+                break;
+            }
+            p += static_cast<size_t>(consumed);
+            for (int i = 0; i < count; ++i) {
+                SkipWsAndComments(s, len, p);
+                unsigned long long offVal = 0;
+                unsigned int genVal = 0;
+                char flag = 'f';
+                int c2 = 0;
+                if (sscanf(s + p, "%llu %u %c%n", &offVal, &genVal, &flag, &c2) != 3 || c2 <= 0) break;
+                p += static_cast<size_t>(c2);
+                int objNum = firstObj + i;
+                if (idx.xref.find(objNum) == idx.xref.end()) {
+                    idx.xref[objNum] = {(flag == 'n') ? 1 : 0, offVal, genVal};
+                }
+            }
+        }
+
+        std::string trDict;
+        size_t trEnd = 0;
+        if (!ExtractDictAt(s, len, p, trDict, trEnd)) return false;
+
+        int rObj = -1;
+        if (idx.rootObj < 0 && ReadDictRef(trDict, "/Root", rObj)) idx.rootObj = rObj;
+        int64_t szVal = 0;
+        if (idx.sizeVal <= 0 && ReadDictInt(trDict, "/Size", szVal)) idx.sizeVal = static_cast<int>(szVal);
+
+        int64_t xrefStm = -1;
+        if (ReadDictInt(trDict, "/XRefStm", xrefStm) && xrefStm > 0) {
+            ParseXRefAt(idx, static_cast<uint64_t>(xrefStm), depth + 1);
+        }
+        int64_t prevOff = -1;
+        if (ReadDictInt(trDict, "/Prev", prevOff) && prevOff > 0) {
+            ParseXRefAt(idx, static_cast<uint64_t>(prevOff), depth + 1);
+        }
+        return true;
+    }
+
+    // PDF 1.5+ /Type /XRef stream object
+    std::string dict;
+    size_t dictEnd = 0;
+    if (!ExtractDictAt(s, len, p, dict, dictEnd)) return false;
+    std::string typeName;
+    if (!ReadDictName(dict, "/Type", typeName) || typeName != "XRef") return false;
+    if (depth == 0) idx.usesXRefStream = true;
+
+    int rObj = -1;
+    if (idx.rootObj < 0 && ReadDictRef(dict, "/Root", rObj)) idx.rootObj = rObj;
+    int64_t szVal = 0;
+    if (idx.sizeVal <= 0 && ReadDictInt(dict, "/Size", szVal)) idx.sizeVal = static_cast<int>(szVal);
+
+    std::vector<int64_t> W;
+    if (!ReadDictIntArray(dict, "/W", W) || W.size() != 3) return false;
+    int w0 = static_cast<int>(W[0]), w1 = static_cast<int>(W[1]), w2 = static_cast<int>(W[2]);
+    if (w0 < 0 || w1 < 0 || w2 < 0 || w0 > 8 || w1 > 8 || w2 > 8) return false;
+    int recSz = w0 + w1 + w2;
+    if (recSz <= 0) return false;
+
+    std::vector<int64_t> indexArr;
+    if (!ReadDictIntArray(dict, "/Index", indexArr) || (indexArr.size() % 2) != 0) {
+        indexArr = {0, szVal};
+    }
+
+    std::vector<uint8_t> streamBytes;
+    if (!ExtractObjectStreamBytes(idx, dictEnd, dict, streamBytes)) return false;
+
+    auto readBE = [](const uint8_t *ptr, int nb) -> uint64_t {
+        uint64_t v = 0;
+        for (int i = 0; i < nb; ++i) v = (v << 8) | ptr[i];
+        return v;
+    };
+
+    size_t off = 0;
+    for (size_t pair = 0; pair + 1 < indexArr.size(); pair += 2) {
+        int startId = static_cast<int>(indexArr[pair]);
+        int count   = static_cast<int>(indexArr[pair + 1]);
+        for (int i = 0; i < count && off + static_cast<size_t>(recSz) <= streamBytes.size(); ++i) {
+            const uint8_t *rp = streamBytes.data() + off;
+            off += static_cast<size_t>(recSz);
+            int f0 = (w0 > 0) ? static_cast<int>(readBE(rp, w0)) : 1;
+            uint64_t f1 = (w1 > 0) ? readBE(rp + w0, w1) : 0;
+            uint32_t f2 = (w2 > 0) ? static_cast<uint32_t>(readBE(rp + w0 + w1, w2)) : 0;
+            int objNum = startId + i;
+            if (idx.xref.find(objNum) == idx.xref.end()) {
+                idx.xref[objNum] = {f0, f1, f2};
+            }
+        }
+    }
+
+    int64_t prevOff = -1;
+    if (ReadDictInt(dict, "/Prev", prevOff) && prevOff > 0) {
+        ParseXRefAt(idx, static_cast<uint64_t>(prevOff), depth + 1);
+    }
+    return true;
+}
+
+static bool LoadObjectDict(PdfDocumentIndex &idx, int objId, std::string &outDict) {
+    auto it = idx.xref.find(objId);
+    if (it == idx.xref.end()) return false;
+    const XRefEntry &e = it->second;
+
+    if (e.type == 1) {
+        if (e.field2 >= idx.data.size()) return false;
+        size_t endPos = 0;
+        return ExtractDictAt(reinterpret_cast<const char *>(idx.data.data()), idx.data.size(),
+                             static_cast<size_t>(e.field2), outDict, endPos);
+    }
+    if (e.type == 2) {
+        int stmObjId = static_cast<int>(e.field2);
+        auto cit = idx.objStmCache.find(stmObjId);
+        if (cit == idx.objStmCache.end()) {
+            // Decode /ObjStm once and cache all contained objects!
+            auto sit = idx.xref.find(stmObjId);
+            if (sit == idx.xref.end() || sit->second.type != 1) return false;
+            std::string stmDict;
+            size_t stmDictEnd = 0;
+            if (!ExtractDictAt(reinterpret_cast<const char *>(idx.data.data()), idx.data.size(),
+                               static_cast<size_t>(sit->second.field2), stmDict, stmDictEnd)) return false;
+            int64_t nObjs = 0, firstOff = 0;
+            if (!ReadDictInt(stmDict, "/N", nObjs) || !ReadDictInt(stmDict, "/First", firstOff)) return false;
+            std::vector<uint8_t> rawStm;
+            if (!ExtractObjectStreamBytes(idx, stmDictEnd, stmDict, rawStm)) return false;
+            if (firstOff < 0 || static_cast<size_t>(firstOff) > rawStm.size()) return false;
+
+            std::string hdr(reinterpret_cast<const char *>(rawStm.data()), static_cast<size_t>(firstOff));
+            std::vector<std::pair<int, size_t>> entries;
+            size_t hp = 0;
+            for (int64_t i = 0; i < nObjs; ++i) {
+                SkipWsAndComments(hdr.data(), hdr.size(), hp);
+                int oid = 0; unsigned long long rel = 0; int cons = 0;
+                if (sscanf(hdr.c_str() + hp, "%d %llu%n", &oid, &rel, &cons) != 2 || cons <= 0) break;
+                hp += static_cast<size_t>(cons);
+                entries.emplace_back(oid, static_cast<size_t>(firstOff) + static_cast<size_t>(rel));
+            }
+            auto &bucket = idx.objStmCache[stmObjId];
+            for (size_t i = 0; i < entries.size(); ++i) {
+                size_t st = entries[i].second;
+                size_t en = (i + 1 < entries.size()) ? entries[i + 1].second : rawStm.size();
+                if (st < en && en <= rawStm.size()) {
+                    bucket[entries[i].first].assign(reinterpret_cast<const char *>(rawStm.data() + st), en - st);
+                }
+            }
+            cit = idx.objStmCache.find(stmObjId);
+        }
+        auto oit = cit->second.find(objId);
+        if (oit == cit->second.end()) return false;
+        size_t endPos = 0;
+        return ExtractDictAt(oit->second.data(), oit->second.size(), 0, outDict, endPos);
+    }
+    return false;
+}
+
+static void CollectLeafPages(PdfDocumentIndex &idx, int nodeObjId, int rootPagesId,
+                             std::vector<int> &leafPages, std::unordered_set<int> &needsParentFix,
+                             std::unordered_set<int> &visited, int depth = 0) {
+    if (depth > 32 || !visited.insert(nodeObjId).second) return;
+    std::string dict;
+    if (!LoadObjectDict(idx, nodeObjId, dict)) return;
+
+    std::string typeName;
+    ReadDictName(dict, "/Type", typeName);
+    if (typeName == "Page") {
+        leafPages.push_back(nodeObjId);
+        int parentId = -1;
+        if (ReadDictRef(dict, "/Parent", parentId) && parentId != rootPagesId) {
+            needsParentFix.insert(nodeObjId);
+        }
+        return;
+    }
+
+    std::vector<int> kids;
+    if (ReadDictRefArray(dict, "/Kids", kids)) {
+        for (int k : kids) {
+            CollectLeafPages(idx, k, rootPagesId, leafPages, needsParentFix, visited, depth + 1);
+        }
+    }
+}
+
+static std::string ReplaceParentRefInDict(const std::string &dict, int newParentId) {
+    size_t valPos = 0;
+    if (!FindTopLevelKey(dict, "/Parent", valPos)) return dict;
+    int obj = 0, gen = 0; char rch = 0; int cons = 0;
+    if (sscanf(dict.c_str() + valPos, "%d %d %c%n", &obj, &gen, &rch, &cons) == 3 && rch == 'R' && cons > 0) {
+        char rep[48] = {};
+        _snprintf(rep, sizeof(rep) - 1, "%d 0 R", newParentId);
+        return dict.substr(0, valPos) + rep + dict.substr(valPos + static_cast<size_t>(cons));
+    }
+    return dict;
+}
+
+// ============================================================================
+// Public Entry Point: Lossless Save PDF with Reordered / Deleted Page Indices
+// newPageIndices: 0-based indices into original pages (e.g. {2, 0, 1} or {0, 2})
+// ============================================================================
+
+static bool SaveReorderedPdfLossless(const std::wstring &srcPath,
+                                     const std::wstring &dstPath,
+                                     const std::vector<int> &newPageIndices,
+                                     std::wstring &outErr) {
+    outErr.clear();
+    if (newPageIndices.empty()) {
+        outErr = L"至少需要保留 1 个页面，无法保存空 PDF。";
+        return false;
+    }
+
+    // 1. Read entire source PDF
+    HANDLE hf = CreateFileW(srcPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) { outErr = L"无法读取原始 PDF 文件。"; return false; }
+    LARGE_INTEGER fsz = {};
+    GetFileSizeEx(hf, &fsz);
+    if (fsz.QuadPart < 32 || fsz.QuadPart > 512ll * 1024ll * 1024ll) {
+        CloseHandle(hf);
+        outErr = L"PDF 文件过大或格式无效。";
+        return false;
+    }
+
+    PdfDocumentIndex idx;
+    idx.data.resize(static_cast<size_t>(fsz.QuadPart));
+    size_t got = 0;
+    while (got < idx.data.size()) {
+        DWORD toRead = static_cast<DWORD>(std::min<size_t>(idx.data.size() - got, 4u << 20));
+        DWORD rd = 0;
+        if (!ReadFile(hf, idx.data.data() + got, toRead, &rd, nullptr) || rd == 0) break;
+        got += rd;
+    }
+    CloseHandle(hf);
+    if (got != idx.data.size() || memcmp(idx.data.data(), "%PDF-", 5) != 0) {
+        outErr = L"该文件不是标准 PDF 文档。";
+        return false;
+    }
+
+    // 2. Locate last startxref
+    size_t tailSz = std::min<size_t>(idx.data.size(), 2048u);
+    std::string tail(reinterpret_cast<const char *>(idx.data.data() + idx.data.size() - tailSz), tailSz);
+    size_t sxPos = tail.rfind("startxref");
+    if (sxPos == std::string::npos) { outErr = L"未找到 PDF 交叉引用表（startxref）。"; return false; }
+    unsigned long long startXrefOff = 0;
+    if (sscanf(tail.c_str() + sxPos + 9, "%llu", &startXrefOff) != 1 || startXrefOff >= idx.data.size()) {
+        outErr = L"PDF 交叉引用偏移无效。";
+        return false;
+    }
+    idx.lastStartXref = startXrefOff;
+
+    if (!ParseXRefAt(idx, startXrefOff) || idx.rootObj <= 0) {
+        outErr = L"无法解析该 PDF 的对象索引（可能是加密或非标准 PDF）。";
+        return false;
+    }
+
+    // 3. Resolve Catalog -> /Pages -> ordered leaf /Page object IDs
+    std::string rootDict;
+    if (!LoadObjectDict(idx, idx.rootObj, rootDict)) { outErr = L"无法读取 PDF 根对象（Catalog）。"; return false; }
+    int pagesObjId = -1;
+    if (!ReadDictRef(rootDict, "/Pages", pagesObjId) || pagesObjId <= 0) { outErr = L"无法定位 PDF 页面树（/Pages）。"; return false; }
+
+    std::vector<int> leafPages;
+    std::unordered_set<int> needsParentFix;
+    std::unordered_set<int> visited;
+    CollectLeafPages(idx, pagesObjId, pagesObjId, leafPages, needsParentFix, visited);
+    if (leafPages.empty()) { outErr = L"未能解析到 PDF 页面节点。"; return false; }
+
+    std::vector<int> targetLeafIds;
+    targetLeafIds.reserve(newPageIndices.size());
+    for (int pi : newPageIndices) {
+        if (pi < 0 || pi >= static_cast<int>(leafPages.size())) {
+            outErr = L"页面索引越界。";
+            return false;
+        }
+        targetLeafIds.push_back(leafPages[static_cast<size_t>(pi)]);
+    }
+
+    // 4. Build ISO 32000-1 Incremental Update Buffer (100% lossless!)
+    std::string patch = "\n";
+    std::map<int, uint64_t> updatedOffsets;
+    const uint64_t baseOff = static_cast<uint64_t>(idx.data.size());
+
+    // Emit updated root /Pages object with exact new Kids order & Count
+    {
+        updatedOffsets[pagesObjId] = baseOff + patch.size();
+        char hdr[64] = {};
+        _snprintf(hdr, sizeof(hdr) - 1, "%d 0 obj\n<< /Type /Pages /Count %zu /Kids [", pagesObjId, targetLeafIds.size());
+        patch += hdr;
+        for (int lid : targetLeafIds) {
+            char refBuf[32] = {};
+            _snprintf(refBuf, sizeof(refBuf) - 1, " %d 0 R", lid);
+            patch += refBuf;
+        }
+        patch += " ] >>\nendobj\n";
+    }
+
+    // If original PDF had a nested /Pages tree, update /Parent on kept leaf pages to point to root /Pages
+    std::unordered_set<int> emittedLeaf;
+    for (int lid : targetLeafIds) {
+        if (needsParentFix.count(lid) && emittedLeaf.insert(lid).second) {
+            std::string leafDict;
+            if (LoadObjectDict(idx, lid, leafDict)) {
+                std::string fixedDict = ReplaceParentRefInDict(leafDict, pagesObjId);
+                updatedOffsets[lid] = baseOff + patch.size();
+                char hdr[48] = {};
+                _snprintf(hdr, sizeof(hdr) - 1, "%d 0 obj\n", lid);
+                patch += hdr;
+                patch += fixedDict;
+                patch += "\nendobj\n";
+            }
+        }
+    }
+
+    int maxObjId = idx.sizeVal;
+    for (const auto &kv : updatedOffsets) maxObjId = std::max(maxObjId, kv.first + 1);
+    uint64_t newXrefOff = baseOff + patch.size();
+
+    if (!idx.usesXRefStream) {
+        // Classic incremental xref table
+        patch += "xref\n";
+        for (const auto &kv : updatedOffsets) {
+            char line[64] = {};
+            _snprintf(line, sizeof(line) - 1, "%d 1\n%010llu 00000 n \n",
+                      kv.first, static_cast<unsigned long long>(kv.second));
+            patch += line;
+        }
+        char trBuf[256] = {};
+        _snprintf(trBuf, sizeof(trBuf) - 1,
+                  "trailer\n<< /Size %d /Root %d 0 R /Prev %llu >>\nstartxref\n%llu\n%%%%EOF\n",
+                  maxObjId, idx.rootObj,
+                  static_cast<unsigned long long>(idx.lastStartXref),
+                  static_cast<unsigned long long>(newXrefOff));
+        patch += trBuf;
+    } else {
+        // PDF 1.5+ uncompressed /Type /XRef stream (100% ISO 32000-1 compliant with /Prev!)
+        int xrefObjId = maxObjId;
+        updatedOffsets[xrefObjId] = newXrefOff;
+        int newSize = xrefObjId + 1;
+
+        std::string indexStr;
+        std::vector<uint8_t> xbin;
+        for (const auto &kv : updatedOffsets) {
+            char ib[32] = {};
+            _snprintf(ib, sizeof(ib) - 1, " %d 1", kv.first);
+            indexStr += ib;
+            // /W [1 4 2] -> type=1 (1B), offset (4B BE), gen=0 (2B BE)
+            uint32_t off32 = static_cast<uint32_t>(kv.second);
+            xbin.push_back(1);
+            xbin.push_back(static_cast<uint8_t>((off32 >> 24) & 0xFF));
+            xbin.push_back(static_cast<uint8_t>((off32 >> 16) & 0xFF));
+            xbin.push_back(static_cast<uint8_t>((off32 >> 8)  & 0xFF));
+            xbin.push_back(static_cast<uint8_t>( off32        & 0xFF));
+            xbin.push_back(0);
+            xbin.push_back(0);
+        }
+
+        char xhdr[512] = {};
+        _snprintf(xhdr, sizeof(xhdr) - 1,
+                  "%d 0 obj\n<< /Type /XRef /Size %d /Root %d 0 R /Prev %llu /W [1 4 2] /Index [%s ] /Length %zu >>\nstream\n",
+                  xrefObjId, newSize, idx.rootObj,
+                  static_cast<unsigned long long>(idx.lastStartXref),
+                  indexStr.c_str(), xbin.size());
+        patch += xhdr;
+        patch.append(reinterpret_cast<const char *>(xbin.data()), xbin.size());
+        char xend[128] = {};
+        _snprintf(xend, sizeof(xend) - 1, "\nendstream\nendobj\nstartxref\n%llu\n%%%%EOF\n",
+                  static_cast<unsigned long long>(newXrefOff));
+        patch += xend;
+    }
+
+    // 5. Write atomically to temp file next to dstPath, then swap!
+    std::wstring tmpPath = dstPath + L".flytmp";
+    HANDLE ho = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (ho == INVALID_HANDLE_VALUE) {
+        outErr = L"无法写入目标 PDF 文件（可能被其他程序占用或路径无写权限）。";
+        return false;
+    }
+    auto writeAll = [&](const void *buf, size_t n) -> bool {
+        const auto *p = static_cast<const uint8_t *>(buf);
+        size_t sent = 0;
+        while (sent < n) {
+            DWORD chunk = static_cast<DWORD>(std::min<size_t>(n - sent, 4u << 20));
+            DWORD wr = 0;
+            if (!WriteFile(ho, p + sent, chunk, &wr, nullptr) || wr != chunk) return false;
+            sent += wr;
+        }
+        return true;
+    };
+
+    bool wOk = writeAll(idx.data.data(), idx.data.size()) && writeAll(patch.data(), patch.size());
+    CloseHandle(ho);
+    if (!wOk) {
+        DeleteFileW(tmpPath.c_str());
+        outErr = L"写入 PDF 数据时发生磁盘错误。";
+        return false;
+    }
+
+    if (!MoveFileExW(tmpPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmpPath.c_str());
+        outErr = L"覆盖目标 PDF 失败（文件可能正在被 Adobe Acrobat 或其他软件打开占用，建议点击「另存为」）。";
+        return false;
+    }
+    return true;
+}
+
+} // namespace FlyPdfEditor
