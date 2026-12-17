@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version tag (e.g. v1.0.0)'
+        description: 'Release version tag (e.g. v1.0.1)'
         required: false
-        default: 'v1.0.0'
+        default: 'v1.0.1'
 
 permissions:
   contents: write
@@ -35,7 +35,7 @@ jobs:
           } elseif ("${{ inputs.version }}") {
             $v = "${{ inputs.version }}"
           } else {
-            $v = "v1.0.0"
+            $v = "v1.0.1"
           }
           "version=$v" >> $env:GITHUB_OUTPUT
 
@@ -43,6 +43,30 @@ jobs:
         shell: pwsh
         run: |
           .\scripts\build.ps1 -Version "${{ steps.ver.outputs.version }}"
+
+      - name: Compose rich Release Notes with SHA-256 checksum
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $zip = "dist/FlyPicture-$ver-win64.zip"
+          $sha = (Get-FileHash $zip -Algorithm SHA256).Hash
+          $sizeKB = [math]::Round((Get-Item $zip).Length / 1KB, 1)
+
+          $notes = ""
+          if (Test-Path "RELEASE_NOTES.md") {
+            $notes = Get-Content "RELEASE_NOTES.md" -Raw -Encoding UTF8
+          }
+          $footer = @"
+
+          ---
+
+          ### 校验信息 (Checksums)
+
+          | 文件 | 大小 | SHA-256 |
+          | :--- | :---: | :--- |
+          | ``FlyPicture-$ver-win64.zip`` | ``$sizeKB KB`` | ``$sha`` |
+          "@
+          Set-Content -Path "build/release_body.md" -Value ($notes.TrimEnd() + "`n" + $footer) -Encoding UTF8
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -54,5 +78,6 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          name: Fly Picture ${{ steps.ver.outputs.version }}
+          body_path: build/release_body.md
           files: dist/FlyPicture-${{ steps.ver.outputs.version }}-win64.zip

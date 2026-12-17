@@ -41,7 +41,7 @@
 
 ## Quick Start
 
-1. Download `FlyPicture-v1.0.0-win64.zip` from [Releases](../../releases) and extract it.
+1. Download the latest `FlyPicture-vX.Y.Z-win64.zip` from [Releases](../../releases) and extract it.
 2. Double-click **`FlyPicture.exe`** and click **Install / Apply**.
 
 Headless CLI flags are also supported:

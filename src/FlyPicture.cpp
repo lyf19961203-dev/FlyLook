@@ -1908,6 +1908,7 @@ public:
             if (!m_pStream) return E_UNEXPECTED;
             static constexpr uint64_t kInMemLimit = 48u * 1024u * 1024u;
             uint64_t fileSize = StreamGetSize(m_pStream);
+            if (fileSize == 0) return static_cast<HRESULT>(0x8004B205); // WTS_E_EXTRACTIONPENDING (avoid blacklisting mid-save files)
 
             // Turbo Fast Path (~1-3 ms, 100x-900x faster than WinRT PDF rasterization!):
             // Dual-probe Head (96KB) + Tail (128KB) for embedded <xmpGImg:image> across ALL .ai & Illustrator .pdf files.

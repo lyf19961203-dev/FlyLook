@@ -49,7 +49,7 @@ Windows 10/11 资源管理器默认无法预览 `.ai`、`.psd`、`.eps`、`.cdr`
 
 ### 方式一：直接下载发布版（推荐）
 
-1. 前往 [Releases](../../releases) 下载最新的 `FlyPicture-v1.0.0-win64.zip` 并解压。
+1. 前往 [Releases](../../releases) 下载最新的 `FlyPicture-vX.Y.Z-win64.zip`（如 `FlyPicture-v1.0.1-win64.zip`）并解压。
 2. 双击运行 **`FlyPicture.exe`**，点击 **「一键安装 / 应用设置」** 即可生效！
 
 > **提示**：全程无需管理员权限；安装后会自动在开始菜单创建 `Fly Picture` 快捷方式，随时可重新打开调整偏好设置或一键卸载。

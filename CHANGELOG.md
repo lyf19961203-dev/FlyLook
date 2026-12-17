@@ -2,6 +2,13 @@
 
 All notable changes to **Fly Picture** will be documented in this file.
 
+## [v1.0.1] - 2026-12-17
+
+### Fixed & Improved
+- **Zero-Flicker Official Windows Thumbnail Cache Purge**: Replaced brute-force `explorer.exe` termination with Microsoft's official `thumbcache.dll` COM cleanup interface (`IEmptyVolumeCache` / `{889900c3-59f3-4c2f-ae21-a409ea01e605}`), clearing locked `thumbcache_*.db` and stale negative-cache entries reliably without closing open Explorer windows.
+- **Mid-Save Protection for `.ai` / `.pdf`**: Return `WTS_E_EXTRACTIONPENDING` (`0x8004B205`) when encountering a transient 0-byte file during Illustrator/Photoshop saves so Windows never permanently blacklists the file in `thumbcache_idx.db`.
+- **Rich Automated Release Notes**: GitHub Actions release workflow now publishes curated Chinese overview, usage guide, changelog, and SHA-256 checksums automatically on every version tag.
+
 ## [v1.0.0] - 2026-12-17
 
 ### Added

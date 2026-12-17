@@ -1,4 +1,4 @@
-// FlyPictureApp.cpp — Fly Picture v1.0.0 Native Win32 GUI Control Panel & Installer
+// FlyPictureApp.cpp — Fly Picture v1.0.1 Native Win32 GUI Control Panel & Installer
 // Zero external dependencies (pure Win32 C++17, Per-Monitor DPI v2, ComCtl32 v6, no UAC required)
 // Supports GUI mode (double-click) and CLI mode: --install | --uninstall | --refresh
 
@@ -32,7 +32,7 @@
 #include <vector>
 
 static const wchar_t *kAppName       = L"Fly Picture";
-static const wchar_t *kAppVersion    = L"v1.0.0";
+static const wchar_t *kAppVersion    = L"v1.0.1";
 static const wchar_t *kCfgRegKey     = L"Software\\FlyPicture";
 static const wchar_t *kThumbIid      = L"{e357fccd-a995-4576-b01f-234630154e96}";
 static const wchar_t *kWinPhotoClsid = L"{C7657C4A-9F68-40fa-A4DF-96BC08EB3551}";
@@ -385,31 +385,84 @@ static AppOptions LoadCurrentOptions() {
     return opt;
 }
 
+// Minimal official IEmptyVolumeCache definition (from emptyvc.h) to purge Windows Thumbnail Cache
+// via C:\Windows\System32\thumbcache.dll WITHOUT killing explorer.exe or hitting file-lock failures!
+struct IEmptyVolumeCache_Local : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Initialize(HKEY hkRegKey, LPCWSTR pcwszVolume, LPWSTR *ppwszDisplayName,
+                                                 LPWSTR *ppwszDescription, DWORD *pdwFlags) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetSpaceUsed(DWORDLONG *pdwlSpaceUsed, IUnknown *picb) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Purge(DWORDLONG dwlSpaceToFree, IUnknown *picb) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ShowProperties(HWND hwnd) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Deactivate(DWORD *pdwFlags) = 0;
+};
+
+static bool PurgeThumbCacheViaOfficialCom() {
+    static const CLSID CLSID_ThumbCacheCleanup =
+        {0x889900c3, 0x59f3, 0x4c2f, {0xae, 0x21, 0xa4, 0x09, 0xea, 0x01, 0xe6, 0x05}};
+    static const IID IID_IEmptyVolumeCache_Local =
+        {0x8fce5227, 0x04da, 0x11d1, {0xa0, 0x04, 0x00, 0x80, 0x5f, 0x8a, 0xbe, 0x06}};
+
+    IEmptyVolumeCache_Local *evc = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ThumbCacheCleanup, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IEmptyVolumeCache_Local, reinterpret_cast<void **>(&evc))) || !evc) {
+        return false;
+    }
+
+    LPWSTR dispName = nullptr;
+    LPWSTR desc = nullptr;
+    DWORD flags = 0;
+    bool ok = false;
+    if (SUCCEEDED(evc->Initialize(nullptr, L"C:\\", &dispName, &desc, &flags))) {
+        DWORDLONG space = 0;
+        evc->GetSpaceUsed(&space, nullptr);
+        if (SUCCEEDED(evc->Purge(static_cast<DWORDLONG>(-1), nullptr))) {
+            ok = true;
+        }
+        DWORD deactFlags = 0;
+        evc->Deactivate(&deactFlags);
+    }
+    if (dispName) CoTaskMemFree(dispName);
+    if (desc) CoTaskMemFree(desc);
+    evc->Release();
+    return ok;
+}
+
 static void RefreshSystemThumbCache() {
     KillProcessesByName(L"dllhost.exe");
-    KillProcessesByName(L"explorer.exe");
-    Sleep(900);
+    Sleep(150);
 
-    std::wstring cacheDir = GetLocalAppDataDir() + L"\\Microsoft\\Windows\\Explorer";
-    const wchar_t *patterns[] = {L"\\thumbcache_*.db", L"\\iconcache_*.db"};
-    for (const wchar_t *pat : patterns) {
-        WIN32_FIND_DATAW fd = {};
-        HANDLE hf = FindFirstFileW((cacheDir + pat).c_str(), &fd);
-        if (hf != INVALID_HANDLE_VALUE) {
-            do {
-                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                    DeleteFileW((cacheDir + L"\\" + fd.cFileName).c_str());
+    // 1. Preferred zero-flicker official Windows COM purge (clears locked thumbcache_*.db & negative cache cleanly!)
+    bool purged = PurgeThumbCacheViaOfficialCom();
+
+    // 2. Fallback only if official COM cleaner is unavailable on a stripped Windows image
+    if (!purged) {
+        KillProcessesByName(L"explorer.exe");
+        std::wstring cacheDir = GetLocalAppDataDir() + L"\\Microsoft\\Windows\\Explorer";
+        const wchar_t *patterns[] = {L"\\thumbcache_*.db", L"\\iconcache_*.db"};
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            Sleep(120);
+            for (const wchar_t *pat : patterns) {
+                WIN32_FIND_DATAW fd = {};
+                HANDLE hf = FindFirstFileW((cacheDir + pat).c_str(), &fd);
+                if (hf != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                            DeleteFileW((cacheDir + L"\\" + fd.cFileName).c_str());
+                        }
+                    } while (FindNextFileW(hf, &fd));
+                    FindClose(hf);
                 }
-            } while (FindNextFileW(hf, &fd));
-            FindClose(hf);
+            }
+        }
+        if (!IsProcessRunning(L"explorer.exe")) {
+            ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
+            Sleep(600);
         }
     }
 
-    Sleep(300);
-    if (!IsProcessRunning(L"explorer.exe")) {
-        ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
-        Sleep(800);
-    }
+    // Refresh icon cache gently & notify all open Explorer windows to re-fetch thumbnails
+    RunHiddenCmd(L"ie4uinit.exe -show", 3000);
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 }
 
 static bool DoInstallOrApply(const AppOptions &opt, bool doRefreshCache, std::wstring &errMsg) {
@@ -1006,7 +1059,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 SetCursor(LoadCursorW(nullptr, IDC_WAIT));
                 RefreshSystemThumbCache();
                 SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-                MessageBoxW(hwnd, L"已清空系统缩略图与图标缓存，并重启资源管理器。", kAppName, MB_ICONINFORMATION);
+                MessageBoxW(hwnd, L"已清空系统缩略图与图标缓存（无需重启资源管理器）！\n\n在当前文件夹按 F5 刷新即可重新加载全部缩略图。", kAppName, MB_ICONINFORMATION);
             } else if (id == ID_BTN_UNINSTALL) {
                 int ans = MessageBoxW(hwnd,
                     L"确定要彻底卸载 Fly Picture 吗？\n\n卸载会完整还原所有用户级缩略图注册项并移除核心文件，不会影响你的设计软件或文件本身。",
