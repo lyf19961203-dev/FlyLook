@@ -37,7 +37,7 @@
 #include <vector>
 
 static const wchar_t *kAppName       = L"FlyLook";
-static const wchar_t *kAppVersion    = L"v1.2.0";
+static const wchar_t *kAppVersion    = L"v1.3.0";
 static const wchar_t *kCfgRegKey     = L"Software\\FlyLook";
 static const wchar_t *kThumbIid      = L"{e357fccd-a995-4576-b01f-234630154e96}";
 static const wchar_t *kWinPhotoClsid = L"{C7657C4A-9F68-40fa-A4DF-96BC08EB3551}";
@@ -73,7 +73,12 @@ static const FormatDef kFormats[] = {
 static constexpr int kNumFormats = static_cast<int>(sizeof(kFormats) / sizeof(kFormats[0]));
 
 static const wchar_t *kStdImageExts[] = {
-    L".jpg", L".jpeg", L".png", L".gif", L".bmp", L".webp", L".tif", L".tiff"
+    L".jpg", L".jpeg", L".jfif", L".png", L".gif", L".bmp", L".webp", L".tif", L".tiff", L".heic", L".avif"
+};
+
+static const wchar_t *kViewerAssocExts[] = {
+    L".jpg", L".jpeg", L".jfif", L".png", L".webp", L".gif", L".bmp", L".tif", L".tiff",
+    L".ico", L".heic", L".avif", L".tga", L".hdr", L".dds", L".svg"
 };
 
 static bool IsOurClsid(const std::wstring &val) {
@@ -494,6 +499,46 @@ static void CleanupLegacyFlyPictureInstall() {
     }
 }
 
+static void RegisterAsDefaultImageViewer(const std::wstring &dstExe) {
+    // 1. Register ProgID FlyLook.Image (double-clicking an image opens FlyLook Official Full-Precision Viewer!)
+    std::wstring openCmd = L"\"" + dstExe + L"\" \"%1\"";
+    std::wstring iconLoc = L"\"" + dstExe + L"\",0";
+    RegWriteString(HKEY_CURRENT_USER, L"Software\\Classes\\FlyLook.Image", nullptr, L"FlyLook 图像");
+    RegWriteString(HKEY_CURRENT_USER, L"Software\\Classes\\FlyLook.Image\\DefaultIcon", nullptr, iconLoc.c_str());
+    RegWriteString(HKEY_CURRENT_USER, L"Software\\Classes\\FlyLook.Image\\shell\\open\\command", nullptr, openCmd.c_str());
+
+    // 2. Register Applications\FlyLook.exe for Open With menu
+    RegWriteString(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\FlyLook.exe", L"FriendlyAppName", L"FlyLook");
+    RegWriteString(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\FlyLook.exe\\shell\\open\\command", nullptr, openCmd.c_str());
+
+    // 3. Official Windows RegisteredApplications + Capabilities (lets Windows Settings set FlyLook default in 1 click, overriding third-party viewers)
+    RegWriteString(HKEY_CURRENT_USER, L"Software\\FlyLook\\Capabilities", L"ApplicationName", L"FlyLook");
+    RegWriteString(HKEY_CURRENT_USER, L"Software\\FlyLook\\Capabilities", L"ApplicationDescription",
+                   L"FlyLook 设计师极速缩略图与原图高精度看图软件（支持 WebP / GIF / JPG / PNG / PSD / AI / PDF 等）");
+    RegWriteString(HKEY_CURRENT_USER, L"Software\\RegisteredApplications", L"FlyLook", L"Software\\FlyLook\\Capabilities");
+
+    for (const wchar_t *ext : kViewerAssocExts) {
+        RegWriteString(HKEY_CURRENT_USER, L"Software\\FlyLook\\Capabilities\\FileAssociations", ext, L"FlyLook.Image");
+        std::wstring owp = std::wstring(L"Software\\Classes\\") + ext + L"\\OpenWithProgids";
+        HKEY hk = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, owp.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+            BYTE empty = 0;
+            RegSetValueExW(hk, L"FlyLook.Image", 0, REG_NONE, &empty, 0);
+            RegCloseKey(hk);
+        }
+    }
+}
+
+static void UnregisterDefaultImageViewer() {
+    RegDeleteValueSafe(HKEY_CURRENT_USER, L"Software\\RegisteredApplications", L"FlyLook");
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\FlyLook.Image");
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\FlyLook.exe");
+    for (const wchar_t *ext : kViewerAssocExts) {
+        std::wstring owp = std::wstring(L"Software\\Classes\\") + ext + L"\\OpenWithProgids";
+        RegDeleteValueSafe(HKEY_CURRENT_USER, owp.c_str(), L"FlyLook.Image");
+    }
+}
+
 static bool DoInstallOrApply(const AppOptions &opt, bool doRefreshCache, std::wstring &errMsg) {
     errMsg.clear();
     std::wstring installDir = GetInstallDir();
@@ -623,6 +668,15 @@ static bool DoInstallOrApply(const AppOptions &opt, bool doRefreshCache, std::ws
         }
     }
 
+    // Standard raster image protection (keep JPG/PNG/GIF/BMP/WEBP/TIF on Windows native handler, neutralizing third-party viewer ProgID hijacks)
+    std::vector<std::wstring> boundStdProgIds;
+    for (const auto &oldP : RegReadMultiSz(HKEY_CURRENT_USER, kCfgRegKey, L"BoundStdProgIds")) {
+        std::wstring pk = std::wstring(L"Software\\Classes\\") + oldP + L"\\ShellEx\\" + kThumbIid;
+        std::wstring v;
+        if (RegReadString(HKEY_CURRENT_USER, pk.c_str(), nullptr, v) && _wcsicmp(v.c_str(), kWinPhotoClsid) == 0) {
+            RegDeleteTreeW(HKEY_CURRENT_USER, pk.c_str());
+        }
+    }
     for (const wchar_t *ext : kStdImageExts) {
         std::vector<std::wstring> cands;
         CollectCandidateProgIds(ext, cands);
@@ -632,6 +686,19 @@ static bool DoInstallOrApply(const AppOptions &opt, bool doRefreshCache, std::ws
             std::wstring shellEx = extKey + L"\\ShellEx\\" + kThumbIid;
             RegWriteString(HKEY_CURRENT_USER, extKey.c_str(), L"PerceivedType", L"image");
             RegWriteString(HKEY_CURRENT_USER, shellEx.c_str(), nullptr, kWinPhotoClsid);
+
+            // Override third-party high-precedence ProgID thumbnail hijacks (e.g. third-party viewer ProgIDs on .webp/.gif/.jpg)
+            for (const auto &progId : cands) {
+                std::wstring pKey = std::wstring(L"Software\\Classes\\") + progId + L"\\ShellEx\\" + kThumbIid;
+                std::wstring lmVal;
+                if (RegReadString(HKEY_LOCAL_MACHINE, pKey.c_str(), nullptr, lmVal) &&
+                    _wcsicmp(lmVal.c_str(), kWinPhotoClsid) != 0) {
+                    RegWriteString(HKEY_CURRENT_USER, pKey.c_str(), nullptr, kWinPhotoClsid);
+                    if (std::find(boundStdProgIds.begin(), boundStdProgIds.end(), progId) == boundStdProgIds.end()) {
+                        boundStdProgIds.push_back(progId);
+                    }
+                }
+            }
         }
     }
 
@@ -648,9 +715,11 @@ static bool DoInstallOrApply(const AppOptions &opt, bool doRefreshCache, std::ws
     }
 
     RegWriteMultiSz(HKEY_CURRENT_USER, kCfgRegKey, L"BoundProgIds", boundProgIds);
+    RegWriteMultiSz(HKEY_CURRENT_USER, kCfgRegKey, L"BoundStdProgIds", boundStdProgIds);
     RegWriteMultiSz(HKEY_CURRENT_USER, kCfgRegKey, L"BoundIconProgIds", boundIconProgIds);
     RegWriteMultiSz(HKEY_CURRENT_USER, kCfgRegKey, L"OwnedTypeOverlayExts", ownedOverlays);
 
+    RegisterAsDefaultImageViewer(dstExe);
     CreateStartMenuShortcut(dstExe);
     FlyPreview::SetAutoStartTray(opt.enableSpacePreview && opt.autoStartTray, dstExe);
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
@@ -691,6 +760,15 @@ static bool DoUninstallAll(bool doRefreshCache) {
     for (const auto &ext : RegReadMultiSz(HKEY_CURRENT_USER, kCfgRegKey, L"OwnedTypeOverlayExts")) {
         RegDeleteValueSafe(HKEY_CURRENT_USER, (std::wstring(L"Software\\Classes\\") + ext).c_str(), L"TypeOverlay");
     }
+
+    for (const auto &p : RegReadMultiSz(HKEY_CURRENT_USER, kCfgRegKey, L"BoundStdProgIds")) {
+        std::wstring pk = std::wstring(L"Software\\Classes\\") + p + L"\\ShellEx\\" + kThumbIid;
+        std::wstring v;
+        if (RegReadString(HKEY_CURRENT_USER, pk.c_str(), nullptr, v) && _wcsicmp(v.c_str(), kWinPhotoClsid) == 0) {
+            RegDeleteTreeW(HKEY_CURRENT_USER, pk.c_str());
+        }
+    }
+    UnregisterDefaultImageViewer();
 
     std::unordered_set<std::wstring> seen;
     for (int i = 0; i < kNumFormats; ++i) {
@@ -746,6 +824,7 @@ enum HitId {
     HIT_BTN_APPLY   = 20,
     HIT_BTN_REFRESH = 21,
     HIT_BTN_UNINST  = 22,
+    HIT_BTN_DEFAPP  = 23,
     HIT_FMT_BASE    = 100
 };
 
@@ -759,7 +838,7 @@ static const RowSpec kRows[5] = {
     {HIT_ROW_BANNER,  L"顶部格式色带",     L"在设计源文件顶部显示柔和色彩标识，普通图片保持纯净"},
     {HIT_ROW_PADDING, L"超宽画板智能补白", L"手环、横幅等极端比例画板完整展示，不丢失右下角角标"},
     {HIT_ROW_OVERLAY, L"原生软件角标",     L"自动识别本机 AI / PS / CDR 等图标，不改动默认打开方式"},
-    {HIT_ROW_SPACE,   L"按空格高清快看",   L"选中设计稿或图片按空格秒看全图与尺寸（Shift+滚轮翻页）"},
+    {HIT_ROW_SPACE,   L"按空格高清快看",   L"支持单图、多页 PDF（Shift+滚轮）与子文件夹缩略图网格"},
     {HIT_ROW_AUTO,    L"开机自启托盘",     L"随系统静默启动空格预览服务，常驻内存仅约 2 MB"},
 };
 
@@ -798,6 +877,7 @@ struct State {
     D2D1_RECT_F rcBtnApply = {};
     D2D1_RECT_F rcBtnRefresh = {};
     D2D1_RECT_F rcBtnUninst = {};
+    D2D1_RECT_F rcBtnDefApp = {};
 };
 
 static State g_st;
@@ -843,6 +923,9 @@ static void ComputeLayoutRects() {
         float y = 424.0f + r * (chipH + gapY);
         g_st.rcFmt[i] = D2D1::RectF(x, y, x + chipW, y + chipH);
     }
+
+    // Header quiet pill button: 设为默认看图 (top-right, aligns cleanly with brand row)
+    g_st.rcBtnDefApp  = D2D1::RectF(cardR - 104.0f, 16.0f, cardR, 42.0f);
 
     // Footer action pills (y = 568..606)
     g_st.rcBtnApply   = D2D1::RectF(cardL,          568.0f, cardL + 226.0f, 606.0f);
@@ -982,6 +1065,16 @@ static void PaintAppleWindow(HWND hwnd) {
     rt->FillRoundedRectangle(D2D1::RoundedRect(rcVer, 9.0f, 9.0f), br);
     br->SetColor(Rgb(0x6E6E73));
     rt->DrawTextW(kAppVersion, static_cast<UINT32>(wcslen(kAppVersion)), g_st.tfSmall, rcVer, br);
+
+    // Quiet Apple SF-Blue pill button: 设为默认看图 (opens Windows Default Apps straight on FlyLook!)
+    {
+        bool hov = (g_st.hoverId == HIT_BTN_DEFAPP);
+        bool prs = (g_st.pressedId == HIT_BTN_DEFAPP);
+        br->SetColor(Rgb(prs ? 0xCBE2FF : (hov ? 0xDCEBFF : 0xEAF3FF)));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(g_st.rcBtnDefApp, 8.0f, 8.0f), br);
+        br->SetColor(Rgb(0x007AFF));
+        rt->DrawTextW(L"设为默认看图", 6, g_st.tfSmall, g_st.rcBtnDefApp, br);
+    }
 
     // Calm live status line with Apple green indicator dot
     float dotY = 52.0f;
@@ -1139,6 +1232,7 @@ static int HitTestDip(float x, float y) {
     for (int i = 0; i < kNumFormats; ++i) {
         if (PtInDip(g_st.rcFmt[i], x, y)) return HIT_FMT_BASE + i;
     }
+    if (PtInDip(g_st.rcBtnDefApp, x, y))  return HIT_BTN_DEFAPP;
     if (PtInDip(g_st.rcBtnApply, x, y))   return HIT_BTN_APPLY;
     if (PtInDip(g_st.rcBtnRefresh, x, y)) return HIT_BTN_REFRESH;
     if (g_st.isInstalled && PtInDip(g_st.rcBtnUninst, x, y)) return HIT_BTN_UNINST;
@@ -1171,6 +1265,19 @@ static void HandleClick(HWND hwnd, int hit) {
         case HIT_LINK_COMMON:
             for (int i = 0; i < kNumFormats; ++i) g_st.opt.formatEnabled[i] = kFormats[i].commonPreset;
             break;
+        case HIT_BTN_DEFAPP: {
+            std::wstring dstExe = GetInstallDir() + L"\\FlyLook.exe";
+            if (!FileExists(dstExe)) dstExe = GetExePath();
+            RegisterAsDefaultImageViewer(dstExe);
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+            // Open Windows 11/10 official Default Apps page focused directly on FlyLook (1 click to claim JPG/PNG/WebP/GIF!)
+            HINSTANCE hi = ShellExecuteW(hwnd, L"open", L"ms-settings:defaultapps?registeredAppUser=FlyLook", nullptr, nullptr, SW_SHOWNORMAL);
+            if (reinterpret_cast<INT_PTR>(hi) <= 32) {
+                ShellExecuteW(hwnd, L"open", L"ms-settings:defaultapps", nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            ShowToast(hwnd, L"已打开系统默认应用页：点击顶部「设为默认值」即可把图片默认关联至 FlyLook");
+            break;
+        }
         case HIT_BTN_APPLY: {
             bool any = false;
             for (int i = 0; i < kNumFormats; ++i) if (g_st.opt.formatEnabled[i]) any = true;
@@ -1372,9 +1479,33 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
                 if (_wcsicmp(argv[i], L"--preview") == 0) { targetPath = argv[i + 1]; break; }
             }
             LocalFree(argv);
-            int rc = targetPath.empty() ? 1 : FlyPreview::RunStandalonePreview(hInstance, targetPath);
+            int rc = targetPath.empty() ? 1 : FlyPreview::RunStandaloneViewer(hInstance, targetPath, false);
             CoUninitialize();
             return rc;
+        }
+        if (cmd.find(L"--view") != std::wstring::npos && argv && argc >= 3) {
+            std::wstring targetPath;
+            for (int i = 1; i + 1 < argc; ++i) {
+                if (_wcsicmp(argv[i], L"--view") == 0) { targetPath = argv[i + 1]; break; }
+            }
+            LocalFree(argv);
+            int rc = targetPath.empty() ? 1 : FlyPreview::RunStandaloneViewer(hInstance, targetPath, true);
+            CoUninitialize();
+            return rc;
+        }
+        // Double-clicking an image associated with FlyLook (or Right-Click -> Open with FlyLook):
+        // Windows passes the file path directly as argv[1]! Launch Official Full-Precision Viewer Mode!
+        if (argv && argc >= 2 && argv[1][0] != L'-') {
+            std::wstring targetPath = argv[1];
+            DWORD attr = GetFileAttributesW(targetPath.c_str());
+            LocalFree(argv);
+            if (attr != INVALID_FILE_ATTRIBUTES) {
+                int rc = FlyPreview::RunStandaloneViewer(hInstance, targetPath, true);
+                CoUninitialize();
+                return rc;
+            }
+            CoUninitialize();
+            return 1;
         }
         if (argv) LocalFree(argv);
 

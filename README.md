@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/logo.png" alt="FlyLook Logo" width="104" height="104" />
   <h1>FlyLook</h1>
-  <p><b>Windows 设计师极速缩略图 + 按空格高清快看套件 · 15 种专业格式 · 零第三方依赖 · 整包仅 346 KB</b></p>
+  <p><b>Windows 设计师极速缩略图 + 子文件夹空格画廊 + 原图高精度看图套件 · 零第三方依赖 · 整包仅 365 KB</b></p>
   <p>
     <a href="README_EN.md">English</a> ·
     <a href="#快速开始">快速开始</a> ·
@@ -26,17 +26,17 @@ Windows 10/11 资源管理器默认无法预览 `.ai`、`.psd`、`.eps`、`.cdr`
 
 **FlyLook** 从零采用原生 C++17 / Direct2D / Win32 COM 编写，彻底解决上述所有问题：
 
-- **真正零依赖**：不依赖 Ghostscript、ImageMagick、.NET、Electron 或 VC++ 运行库，整套产品仅两个极小原生文件（`FlyLook.exe` + `FlyLook.dll`，压缩后仅 **346 KB**）。
-- **内置「按空格高清快看」**：在资源管理器或桌面选中任意设计稿/图片，按 **空格键** 秒开暗色石墨高清悬浮窗——支持滚轮缩放、拖拽、方向键切图、**`Shift + 滚轮` 翻页多页 PDF/AI/CDR**，底部信息栏直显**精确物理尺寸（mm / m）/ 像素尺寸 / 色彩模式与位深 / 文件大小**，后台托盘常驻内存仅约 **2 MB**。
-- **100×–1,000× 缩略图极速加载 + GB 级 PSD 流式高清解码**：SIMD 头尾 XMP 极速扫描引擎 + 原生 5 级 EPS 渲染器 + 2 MB 滑动缓冲流式 PSD/PSB 解码器，700 MB+ `.ai` 与 888 MB+ `.psd` 均流畅出图。
-- **克制的苹果极简风界面与清晰视觉辨识**：
-  - **Direct2D 抗锯齿客户端**：无缝浅灰标题栏、纯白圆角分组卡片、苹果胶囊拨动开关与彩色圆点格式胶囊标签；
-  - **源文件顶部格式色带**：设计源文件顶部自动显示柔和彩色格式色带，普通图片（`.jpg` / `.png` / `.webp` / `.gif` / `.bmp` / `.tif`）100% 走 Windows 原生引擎保持纯净无条；
-  - **超宽画板智能补白 & 原生软件角标**：手环、横幅、易拉宝等极端比例文件完整呈现，自动保留本机 AI / PS / CDR 等原生图标，绝不篡改默认打开方式。
-- **纯用户态绿色安全**：完全基于 `HKCU` 注册表，**无需管理员（UAC）权限**，采用系统原生 `thumbcache.dll` COM 接口无感清空缩略图缓存（不重启资源管理器、不关文件夹），随时一键无痕卸载。
+- **真正零依赖**：不依赖 Ghostscript、ImageMagick、.NET、Electron 或 VC++ 运行库，整套产品仅两个极小原生文件（`FlyLook.exe` + `FlyLook.dll`，压缩后仅 **365 KB**）。
+- **子文件夹空格缩略图画廊**：在资源管理器选中任意子文件夹（如「客户文件」）按 **空格键**，无需点进目录就能直接以暗色网格预览里面全部设计稿与图片缩略图，单击任意卡片直接钻入看大图并支持 `← 返回`！
+- **正式双击看图模式（原图精度）+ 一键「设为默认看图」**：正式注册为 Windows 系统默认看图应用（全面支持 `.webp` / `.gif` / `.jpg` / `.png` / `.bmp` / `.tif` / `.heic` / `.avif` 等 16 种图片格式），双击直入原图精度模式，彻底解决被第三方看图软件顶掉权限的问题。
+- **两段式渐进预览 + 原生 ICC 色彩管理**：打开 700 MB `.ai` / 888 MB `.psd` 时 3–10 ms 秒出预览与苹果蓝流动进度条，告别黑屏等待；自动提取 `.psd` / `.psb`（8BIM `1039`）与常见图片内嵌 ICC 配置文件，通过 Windows 原生 `mscms.dll` / `IWICColorTransform` 精准转 sRGB，彻底告别偏色！
+- **100×–1,000× 缩略图极速加载 + GB 级 PSD 流式高清解码**：SIMD 头尾 XMP 极速扫描引擎 + 原生 5 级 EPS 渲染器 + 2 MB 滑动缓冲流式 PSD/PSB 解码器 + **`Shift + 滚轮` 翻页多页 PDF/AI/CDR**。
+- **克制的苹果极简风 Direct2D 界面**：无缝浅灰标题栏、纯白圆角分组卡片、苹果胶囊拨动开关、彩色圆点格式标签；纯用户态（`HKCU`）免管理员权限安装与官方 COM 无感清缓存。
 
 <div align="center">
   <img src="assets/ui-preview.png" alt="FlyLook Apple-Minimalist Settings" width="480" />
+  <br /><br />
+  <img src="assets/folder-preview.png" alt="FlyLook Folder Grid Quick Preview" width="760" />
   <br /><br />
   <img src="assets/viewer-preview.png" alt="FlyLook Spacebar HD Quick Preview" width="760" />
 </div>
@@ -47,8 +47,8 @@ Windows 10/11 资源管理器默认无法预览 `.ai`、`.psd`、`.eps`、`.cdr`
 
 ### 方式一：直接下载发布版（推荐）
 
-1. 前往 [Releases](../../releases) 下载最新的 `FlyLook-vX.Y.Z-win64.zip`（如 `FlyLook-v1.2.0-win64.zip`）并解压。
-2. 双击运行 **`FlyLook.exe`**，点击 **「一键安装并生效」** 即可同时启用极速缩略图与按空格高清快看！
+1. 前往 [Releases](../../releases) 下载最新的 `FlyLook-vX.Y.Z-win64.zip`（如 `FlyLook-v1.3.0-win64.zip`）并解压。
+2. 双击运行 **`FlyLook.exe`**，点击 **「一键安装并生效」** 即可启用；点击右上角 **「设为默认看图」** 可一键在系统默认应用页把 `.webp` / `.gif` / `.jpg` / `.png` 等双击关联至 FlyLook！
 
 ### 方式二：命令行静默管理
 

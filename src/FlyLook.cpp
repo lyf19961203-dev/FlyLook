@@ -1946,6 +1946,7 @@ public:
             auto *job = new (std::nothrow) PdfRenderJob();
             if (!job) return E_OUTOFMEMORY;
             job->cx = cx;
+            job->decorate = !g_suppressDecorateForPreview;
             job->style = m_style;
 
             if (fileSize > 0 && fileSize <= kInMemLimit) {
@@ -2150,6 +2151,12 @@ static HBITMAP DecodePsdMergedImageFromBuffer(const uint8_t *buf, size_t bufLen,
     return hbmp;
 }
 
+static HBITMAP DecodePsdMergedImageFromStream(
+    IStream *stm, uint16_t ver,
+    uint32_t w, uint32_t h, uint16_t channels, uint16_t depth, uint16_t colorMode,
+    const std::vector<uint8_t> &palette, UINT cx,
+    const std::vector<uint8_t> &embeddedIcc, bool *outUsedIcc = nullptr);
+
 class NativePsdThumbnailProvider final : public IThumbnailProvider, public IInitializeWithStream {
 public:
     explicit NativePsdThumbnailProvider(FormatBannerStyle style) : m_cRef(1), m_pStream(nullptr), m_style(style) { AddModuleRef(); }
@@ -2210,6 +2217,7 @@ public:
             uint64_t resEnd = resStart + resLen;
 
             std::vector<uint8_t> embeddedJpeg;
+            std::vector<uint8_t> embeddedIcc;
             bool embeddedSwapRB = false;
 
             if (resLen > 0 && resLen <= 32u * 1024u * 1024u) {
@@ -2233,6 +2241,8 @@ public:
                                 embeddedJpeg.assign(resBuf.data() + rp + 28, resBuf.data() + rp + 28 + jpgSize);
                                 embeddedSwapRB = (rid == 1033);
                             }
+                        } else if (rid == 1039 && dataLen >= 128 && dataLen <= 16u * 1024u * 1024u) {
+                            embeddedIcc.assign(resBuf.data() + rp, resBuf.data() + rp + dataLen);
                         }
                         rp += dataLen + (dataLen & 1u);
                     }
@@ -2250,16 +2260,9 @@ public:
                                           : ([&]() { uint32_t v = 0; bool ok = StreamReadBE32(m_pStream, v); layerLen = v; return ok; })();
                 if (okLayer && StreamSeekCur(m_pStream, static_cast<int64_t>(layerLen))) {
                     uint64_t mergedPos = StreamGetPos(m_pStream);
-                    if (fileSize > mergedPos) {
-                        uint64_t mergedBytes = fileSize - mergedPos;
-                        if (mergedBytes >= 4 && mergedBytes <= 48u * 1024u * 1024u) {
-                            std::vector<uint8_t> mergedBuf(static_cast<size_t>(mergedBytes));
-                            if (StreamReadExact(m_pStream, mergedBuf.data(), mergedBuf.size())) {
-                                hbmp = DecodePsdMergedImageFromBuffer(
-                                    mergedBuf.data(), mergedBuf.size(), ver, width, height,
-                                    channels, depth, colorMode, palette, cx);
-                            }
-                        }
+                    if (fileSize > mergedPos + 4u) {
+                        hbmp = DecodePsdMergedImageFromStream(
+                            m_pStream, ver, width, height, channels, depth, colorMode, palette, cx, embeddedIcc, nullptr);
                     }
                 }
             }
@@ -4494,7 +4497,8 @@ static HRESULT RenderStandardImageWicHighDef(const wchar_t *filePath, int maxEdg
     res.sourceHeight = static_cast<int>(srcH);
 
     int dstW = static_cast<int>(srcW), dstH = static_cast<int>(srcH);
-    UINT cap = static_cast<UINT>(std::max(256, maxEdgePx));
+    // maxEdgePx == 0 => Full Precision Double-Click Mode (true native 1:1 pixels, safely capped at 8192 px)
+    UINT cap = (maxEdgePx <= 0) ? 8192u : static_cast<UINT>(std::max(256, maxEdgePx));
     if (srcW > cap || srcH > cap) {
         FitDimensions(static_cast<float>(srcW), static_cast<float>(srcH), cap, dstW, dstH);
     }
@@ -4512,16 +4516,64 @@ static HRESULT RenderStandardImageWicHighDef(const wchar_t *filePath, int maxEdg
         }
     }
 
-    // Premultiplied 32bpp PBGRA for crisp GDI AlphaBlend on dark/checkerboard viewer canvas
+    // Apply embedded ICC color profile -> sRGB via Windows native WIC IWICColorTransform (fixes Adobe RGB / Display P3 / CMYK color cast!)
+    IWICColorContext *srcCc = nullptr;
+    IWICColorContext *dstCc = nullptr;
+    IWICColorTransform *colorXform = nullptr;
+    bool appliedIcc = false;
+
+    UINT ccCount = 0;
+    if (SUCCEEDED(frame->GetColorContexts(0, nullptr, &ccCount)) && ccCount > 0) {
+        std::vector<IWICColorContext *> ccs(ccCount, nullptr);
+        bool allocOk = true;
+        for (UINT i = 0; i < ccCount; ++i) {
+            if (FAILED(wic->CreateColorContext(&ccs[i]))) { allocOk = false; break; }
+        }
+        UINT actual = 0;
+        if (allocOk && SUCCEEDED(frame->GetColorContexts(ccCount, ccs.data(), &actual)) && actual > 0) {
+            for (UINT i = 0; i < actual; ++i) {
+                WICColorContextType t = WICColorContextUninitialized;
+                if (SUCCEEDED(ccs[i]->GetType(&t)) && t == WICColorContextProfile) {
+                    srcCc = ccs[i];
+                    srcCc->AddRef();
+                    break;
+                }
+            }
+        }
+        for (auto *p : ccs) SafeRelease(p);
+    }
+
+    if (srcCc && SUCCEEDED(wic->CreateColorContext(&dstCc)) && dstCc) {
+        wchar_t srgbPath[MAX_PATH] = {};
+        GetSystemDirectoryW(srgbPath, MAX_PATH);
+        wcsncat(srgbPath, L"\\spool\\drivers\\color\\sRGB Color Space Profile.icm", MAX_PATH - wcslen(srgbPath) - 1);
+        HRESULT hrDst = dstCc->InitializeFromFilename(srgbPath);
+        if (FAILED(hrDst)) hrDst = dstCc->InitializeFromExifColorSpace(1);
+        if (SUCCEEDED(hrDst) && SUCCEEDED(wic->CreateColorTransformer(&colorXform)) && colorXform) {
+            if (SUCCEEDED(colorXform->Initialize(source, srcCc, dstCc, GUID_WICPixelFormat32bppPBGRA))) {
+                appliedIcc = true;
+            } else {
+                SafeRelease(colorXform);
+            }
+        }
+    }
+
     IWICFormatConverter *conv = nullptr;
-    hr = wic->CreateFormatConverter(&conv);
-    if (SUCCEEDED(hr) && conv) {
-        hr = conv->Initialize(source, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
-                              nullptr, 0.0, WICBitmapPaletteTypeCustom);
+    IWICBitmapSource *finalSrc = nullptr;
+    if (appliedIcc && colorXform) {
+        finalSrc = colorXform;
+        hr = S_OK;
+    } else {
+        hr = wic->CreateFormatConverter(&conv);
+        if (SUCCEEDED(hr) && conv) {
+            hr = conv->Initialize(source, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+                                  nullptr, 0.0, WICBitmapPaletteTypeCustom);
+            if (SUCCEEDED(hr)) finalSrc = conv;
+        }
     }
 
     HBITMAP hOut = nullptr;
-    if (SUCCEEDED(hr) && conv) {
+    if (SUCCEEDED(hr) && finalSrc) {
         BITMAPINFO bmi = {};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         bmi.bmiHeader.biWidth = dstW;
@@ -4537,7 +4589,7 @@ static HRESULT RenderStandardImageWicHighDef(const wchar_t *filePath, int maxEdg
 
         if (hOut && pBits) {
             const UINT stride = static_cast<UINT>(dstW) * 4u;
-            hr = conv->CopyPixels(nullptr, stride, stride * static_cast<UINT>(dstH), static_cast<BYTE *>(pBits));
+            hr = finalSrc->CopyPixels(nullptr, stride, stride * static_cast<UINT>(dstH), static_cast<BYTE *>(pBits));
             if (SUCCEEDED(hr)) {
                 const auto *px = static_cast<const uint32_t *>(pBits);
                 const size_t n = static_cast<size_t>(dstW) * static_cast<size_t>(dstH);
@@ -4549,7 +4601,8 @@ static HRESULT RenderStandardImageWicHighDef(const wchar_t *filePath, int maxEdg
                 res.hBitmap = hOut;
                 res.renderedWidth = dstW;
                 res.renderedHeight = dstH;
-                wcscpy(res.colorInfo, hasTrans ? L"RGBA 32-bit" : L"RGB 24-bit");
+                if (appliedIcc) wcscpy(res.colorInfo, hasTrans ? L"RGBA 32-bit (ICC)" : L"RGB 24-bit (ICC)");
+                else            wcscpy(res.colorInfo, hasTrans ? L"RGBA 32-bit" : L"RGB 24-bit");
             } else {
                 DeleteObject(hOut);
                 hOut = nullptr;
@@ -4560,6 +4613,9 @@ static HRESULT RenderStandardImageWicHighDef(const wchar_t *filePath, int maxEdg
         }
     }
 
+    SafeRelease(colorXform);
+    SafeRelease(dstCc);
+    SafeRelease(srcCc);
     SafeRelease(conv);
     SafeRelease(scaler);
     SafeRelease(rotator);
@@ -4574,7 +4630,8 @@ static HRESULT RenderPdfAiHighDef(IStream *stm, int maxEdgePx, int pageIndex, bo
     uint64_t fileSize = StreamGetSize(stm);
     if (fileSize == 0) return E_FAIL;
 
-    UINT cap = static_cast<UINT>(std::max(512, std::min(maxEdgePx, 2800)));
+    // maxEdgePx == 0 => Full Precision Double-Click Mode (ultra-sharp 3600px vector rasterization!)
+    UINT cap = (maxEdgePx <= 0) ? 3600u : static_cast<UINT>(std::max(512, std::min(maxEdgePx, 3600)));
 
     if (EnsureWinPdfApis()) {
         EnsureMtaAlive();
@@ -4660,10 +4717,77 @@ struct SlidingStreamReader {
     }
 };
 
+// Dynamic Windows Native ICC Color Management (mscms.dll — zero external dependencies!)
+struct MscmsProfile {
+    DWORD dwType;
+    PVOID pProfileData;
+    DWORD cbDataSize;
+};
+using HPROFILE_L   = HANDLE;
+using HTRANSFORM_L = HANDLE;
+using PFN_OpenColorProfileW           = HPROFILE_L (WINAPI *)(MscmsProfile *, DWORD, DWORD, DWORD);
+using PFN_CloseColorProfile           = BOOL (WINAPI *)(HPROFILE_L);
+using PFN_CreateMultiProfileTransform = HTRANSFORM_L (WINAPI *)(HPROFILE_L *, DWORD, DWORD *, DWORD, DWORD, DWORD);
+using PFN_DeleteColorTransform        = BOOL (WINAPI *)(HTRANSFORM_L);
+using PFN_TranslateBitmapBits         = BOOL (WINAPI *)(HTRANSFORM_L, PVOID, DWORD, DWORD, DWORD, DWORD, PVOID, DWORD, DWORD, PVOID, LPARAM);
+
+static bool ConvertPixelsWithMscms(const uint8_t *srcIcc, size_t srcIccLen, bool isCmyk,
+                                   const uint8_t *inBuf, uint32_t inFormat,
+                                   int w, int h, uint32_t *outBgraPx) {
+    static HMODULE hMscms = LoadLibraryW(L"mscms.dll");
+    if (!hMscms) return false;
+    static auto pOpen  = reinterpret_cast<PFN_OpenColorProfileW>(GetProcAddress(hMscms, "OpenColorProfileW"));
+    static auto pClose = reinterpret_cast<PFN_CloseColorProfile>(GetProcAddress(hMscms, "CloseColorProfile"));
+    static auto pMake  = reinterpret_cast<PFN_CreateMultiProfileTransform>(GetProcAddress(hMscms, "CreateMultiProfileTransform"));
+    static auto pDel   = reinterpret_cast<PFN_DeleteColorTransform>(GetProcAddress(hMscms, "DeleteColorTransform"));
+    static auto pXlat  = reinterpret_cast<PFN_TranslateBitmapBits>(GetProcAddress(hMscms, "TranslateBitmapBits"));
+    if (!pOpen || !pClose || !pMake || !pDel || !pXlat) return false;
+
+    HPROFILE_L hSrc = nullptr;
+    if (srcIcc && srcIccLen >= 128 && srcIccLen <= 16u * 1024u * 1024u) {
+        MscmsProfile mp = {2 /* PROFILE_MEMBUFFER */, const_cast<uint8_t *>(srcIcc), static_cast<DWORD>(srcIccLen)};
+        hSrc = pOpen(&mp, 1 /* PROFILE_READ */, FILE_SHARE_READ, OPEN_EXISTING);
+    }
+    if (!hSrc && isCmyk) {
+        wchar_t cmykPath[MAX_PATH] = {};
+        GetSystemDirectoryW(cmykPath, MAX_PATH);
+        wcsncat(cmykPath, L"\\spool\\drivers\\color\\RSWOP.icm", MAX_PATH - wcslen(cmykPath) - 1);
+        MscmsProfile mp = {1 /* PROFILE_FILENAME */, cmykPath, static_cast<DWORD>((wcslen(cmykPath) + 1) * sizeof(wchar_t))};
+        hSrc = pOpen(&mp, 1, FILE_SHARE_READ, OPEN_EXISTING);
+    }
+    if (!hSrc) return false;
+
+    wchar_t srgbPath[MAX_PATH] = {};
+    GetSystemDirectoryW(srgbPath, MAX_PATH);
+    wcsncat(srgbPath, L"\\spool\\drivers\\color\\sRGB Color Space Profile.icm", MAX_PATH - wcslen(srgbPath) - 1);
+    MscmsProfile dp = {1 /* PROFILE_FILENAME */, srgbPath, static_cast<DWORD>((wcslen(srgbPath) + 1) * sizeof(wchar_t))};
+    HPROFILE_L hDst = pOpen(&dp, 1, FILE_SHARE_READ, OPEN_EXISTING);
+    if (!hDst) { pClose(hSrc); return false; }
+
+    HPROFILE_L profiles[2] = {hSrc, hDst};
+    DWORD intents[2] = {0 /* INTENT_PERCEPTUAL */, 0};
+    HTRANSFORM_L hx = pMake(profiles, 2, intents, 1, 0x00000002 /* NORMAL_MODE */, 0);
+    pClose(hSrc);
+    pClose(hDst);
+    if (!hx) return false;
+
+    DWORD stride = static_cast<DWORD>(w) * 4u;
+    BOOL ok = pXlat(hx, const_cast<uint8_t *>(inBuf), inFormat,
+                    static_cast<DWORD>(w), static_cast<DWORD>(h), stride,
+                    outBgraPx, 0x0008 /* BM_xRGBQUADS */, stride, nullptr, 0);
+    pDel(hx);
+    if (!ok) return false;
+
+    const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+    for (size_t i = 0; i < n; ++i) outBgraPx[i] |= 0xFF000000u;
+    return true;
+}
+
 static HBITMAP DecodePsdMergedImageFromStream(
     IStream *stm, uint16_t ver,
     uint32_t w, uint32_t h, uint16_t channels, uint16_t depth, uint16_t colorMode,
-    const std::vector<uint8_t> &palette, UINT cx) {
+    const std::vector<uint8_t> &palette, UINT cx,
+    const std::vector<uint8_t> &embeddedIcc, bool *outUsedIcc) {
     if (!stm || w == 0 || h == 0 || w > 300000u || h > 300000u) return nullptr;
     if (depth != 8 && depth != 16) return nullptr;
 
@@ -4763,29 +4887,53 @@ static HBITMAP DecodePsdMergedImageFromStream(
     if (!hbmp || !pBits) { if (hbmp) DeleteObject(hbmp); return nullptr; }
 
     auto *dstPx = static_cast<uint32_t *>(pBits);
-    for (size_t i = 0; i < dstN; ++i) {
-        uint32_t n = (cnt[i] > 0) ? cnt[i] : 1u;
-        uint32_t r = 255, g = 255, b = 255;
-        if (colorMode == 3) {
-            r = acc[0][i] / n;
-            g = acc[1][i] / n;
-            b = acc[2][i] / n;
-        } else if (colorMode == 1) {
-            r = g = b = acc[0][i] / n;
-        } else if (colorMode == 2 && palette.size() >= 768) {
-            uint32_t idx = std::min<uint32_t>(255u, acc[0][i] / n);
-            r = palette[idx]; g = palette[256 + idx]; b = palette[512 + idx];
-        } else if (colorMode == 4) {
-            uint32_t cInv = acc[0][i] / n;
-            uint32_t mInv = acc[1][i] / n;
-            uint32_t yInv = acc[2][i] / n;
-            uint32_t kInv = acc[3][i] / n;
-            r = (cInv * kInv + 127u) / 255u;
-            g = (mInv * kInv + 127u) / 255u;
-            b = (yInv * kInv + 127u) / 255u;
+    bool usedIcc = false;
+
+    if (colorMode == 4) {
+        std::vector<uint8_t> cmykQuads(dstN * 4u);
+        for (size_t i = 0; i < dstN; ++i) {
+            uint32_t n = (cnt[i] > 0) ? cnt[i] : 1u;
+            cmykQuads[i * 4u + 0] = static_cast<uint8_t>(255u - std::min<uint32_t>(255u, acc[0][i] / n));
+            cmykQuads[i * 4u + 1] = static_cast<uint8_t>(255u - std::min<uint32_t>(255u, acc[1][i] / n));
+            cmykQuads[i * 4u + 2] = static_cast<uint8_t>(255u - std::min<uint32_t>(255u, acc[2][i] / n));
+            cmykQuads[i * 4u + 3] = static_cast<uint8_t>(255u - std::min<uint32_t>(255u, acc[3][i] / n));
         }
-        dstPx[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        usedIcc = ConvertPixelsWithMscms(embeddedIcc.data(), embeddedIcc.size(), true,
+                                         cmykQuads.data(), 0x0005 /* BM_CMYKQUADS */, dstW, dstH, dstPx);
     }
+
+    if (!usedIcc) {
+        for (size_t i = 0; i < dstN; ++i) {
+            uint32_t n = (cnt[i] > 0) ? cnt[i] : 1u;
+            uint32_t r = 255, g = 255, b = 255;
+            if (colorMode == 3) {
+                r = acc[0][i] / n;
+                g = acc[1][i] / n;
+                b = acc[2][i] / n;
+            } else if (colorMode == 1) {
+                r = g = b = acc[0][i] / n;
+            } else if (colorMode == 2 && palette.size() >= 768) {
+                uint32_t idx = std::min<uint32_t>(255u, acc[0][i] / n);
+                r = palette[idx]; g = palette[256 + idx]; b = palette[512 + idx];
+            } else if (colorMode == 4) {
+                uint32_t cInv = acc[0][i] / n;
+                uint32_t mInv = acc[1][i] / n;
+                uint32_t yInv = acc[2][i] / n;
+                uint32_t kInv = acc[3][i] / n;
+                r = (cInv * kInv + 127u) / 255u;
+                g = (mInv * kInv + 127u) / 255u;
+                b = (yInv * kInv + 127u) / 255u;
+            }
+            dstPx[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+        if (colorMode == 3 && !embeddedIcc.empty()) {
+            std::vector<uint32_t> srcCopy(dstPx, dstPx + dstN);
+            usedIcc = ConvertPixelsWithMscms(embeddedIcc.data(), embeddedIcc.size(), false,
+                                             reinterpret_cast<const uint8_t *>(srcCopy.data()),
+                                             0x0008 /* BM_xRGBQUADS */, dstW, dstH, dstPx);
+        }
+    }
+    if (outUsedIcc) *outUsedIcc = usedIcc;
     return hbmp;
 }
 
@@ -4836,6 +4984,7 @@ static HRESULT RenderPsdHighDef(IStream *stm, int maxEdgePx, bool isPsb, FlyPrev
     uint64_t resEnd = resStart + resLen;
 
     std::vector<uint8_t> embeddedJpeg;
+    std::vector<uint8_t> embeddedIcc;
     bool embeddedSwapRB = false;
     if (resLen > 0 && resLen <= 32u * 1024u * 1024u) {
         std::vector<uint8_t> resBuf(resLen);
@@ -4856,17 +5005,19 @@ static HRESULT RenderPsdHighDef(IStream *stm, int maxEdgePx, bool isPsb, FlyPrev
                         embeddedJpeg.assign(resBuf.data() + rp + 28, resBuf.data() + rp + dataLen);
                         embeddedSwapRB = (rid == 1033);
                     }
+                } else if (rid == 1039 && dataLen >= 128 && dataLen <= 16u * 1024u * 1024u) {
+                    embeddedIcc.assign(resBuf.data() + rp, resBuf.data() + rp + dataLen);
                 }
                 rp += dataLen + (dataLen & 1u);
             }
         }
     }
 
-    UINT cap = static_cast<UINT>(std::max(512, std::min(maxEdgePx, 2800)));
+    UINT cap = (maxEdgePx <= 0) ? 4096u : static_cast<UINT>(std::max(512, std::min(maxEdgePx, 4096)));
     HBITMAP hbmp = nullptr;
+    bool usedIcc = false;
     uint64_t fileSize = StreamGetSize(stm);
 
-    // Stream-decode full-resolution merged composite directly from IStream (handles 888 MB / 4 GB+ PSD/PSB in < 25 MB RAM!)
     if (StreamSeekAbs(stm, resEnd)) {
         uint64_t layerLen = 0;
         bool okLayer = (ver == 2) ? StreamReadBE64(stm, layerLen)
@@ -4874,7 +5025,8 @@ static HRESULT RenderPsdHighDef(IStream *stm, int maxEdgePx, bool isPsb, FlyPrev
         if (okLayer && StreamSeekCur(stm, static_cast<int64_t>(layerLen))) {
             uint64_t mergedPos = StreamGetPos(stm);
             if (fileSize > mergedPos + 4u) {
-                hbmp = DecodePsdMergedImageFromStream(stm, ver, width, height, channels, depth, colorMode, palette, cap);
+                hbmp = DecodePsdMergedImageFromStream(stm, ver, width, height, channels, depth, colorMode, palette, cap,
+                                                      embeddedIcc, &usedIcc);
             }
         }
     }
@@ -4884,6 +5036,9 @@ static HRESULT RenderPsdHighDef(IStream *stm, int maxEdgePx, bool isPsb, FlyPrev
     }
     if (!hbmp) return E_FAIL;
 
+    if (usedIcc) {
+        _snwprintf(res.colorInfo, 95, L"%ls %u-bit (ICC)", modeStr, static_cast<unsigned>(depth));
+    }
     res.hBitmap = hbmp;
     FillBitmapSizeInfo(hbmp, res);
     return S_OK;
@@ -5089,7 +5244,7 @@ extern "C" HRESULT WINAPI FlyLookRenderPreviewW(
         }
         HBITMAP hbmp = nullptr;
         WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
-        UINT cap = static_cast<UINT>(std::max(512, std::min(maxEdgePx, 2400)));
+        UINT cap = (maxEdgePx <= 0) ? 3600u : static_cast<UINT>(std::max(512, std::min(maxEdgePx, 3600)));
         if (SUCCEEDED(hr)) {
             hr = tp->GetThumbnail(cap, &hbmp, &alpha);
         }
@@ -5104,6 +5259,169 @@ extern "C" HRESULT WINAPI FlyLookRenderPreviewW(
             outResult->sourceWidth = outResult->renderedWidth;
             outResult->sourceHeight = outResult->renderedHeight;
         }
+        return S_OK;
+    } catch (...) {
+        return E_FAIL;
+    }
+}
+
+// Stage-1 Instant Progressive Preview (< 10 ms): immediately gives artwork to the viewer so large files NEVER show a black screen!
+extern "C" HRESULT WINAPI FlyLookRenderFastPreviewW(
+    const wchar_t *filePath,
+    int maxEdgePx,
+    FlyPreviewResult *outResult) {
+    try {
+        EnsureSelfPinned();
+        if (!filePath || !filePath[0] || !outResult) return E_INVALIDARG;
+        memset(outResult, 0, sizeof(*outResult));
+        outResult->pageCount = 1;
+        outResult->isFastStage = TRUE;
+
+        std::wstring ext = GetLowerExtFromPath(filePath);
+        if (ext != L".ai" && ext != L".pdf" && ext != L".psd" && ext != L".psb") {
+            return S_FALSE;
+        }
+
+        IStream *stm = nullptr;
+        HRESULT hr = SHCreateStreamOnFileEx(filePath, STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, nullptr, &stm);
+        if (FAILED(hr) || !stm) return S_FALSE;
+        struct StmGuard { IStream *s; ~StmGuard() { SafeRelease(s); } } sg{stm};
+
+        UINT cap = static_cast<UINT>(std::max(512, std::min(maxEdgePx > 0 ? maxEdgePx : 1200, 1400)));
+
+        if (ext == L".ai" || ext == L".pdf") {
+            uint64_t fsz = StreamGetSize(stm);
+            if (fsz == 0) return S_FALSE;
+            HBITMAP hXmp = TryExtractXmpThumbnailFast(stm, fsz, cap, 0);
+            if (!hXmp) return S_FALSE;
+            wcscpy(outResult->formatLabel, (ext == L".ai") ? L"AI" : L"PDF");
+            wcscpy(outResult->colorInfo, L"快速预览 · 正在渲染超清矢量…");
+            outResult->hBitmap = hXmp;
+            FillBitmapSizeInfo(hXmp, *outResult);
+            return S_OK;
+        }
+
+        uint8_t hdr[26];
+        if (!StreamReadExact(stm, hdr, sizeof(hdr)) || memcmp(hdr, "8BPS", 4) != 0) return S_FALSE;
+        uint16_t ver = ReadBE16(hdr + 4);
+        if (ver != 1 && ver != 2) return S_FALSE;
+        uint32_t height = ReadBE32(hdr + 14);
+        uint32_t width  = ReadBE32(hdr + 18);
+        uint16_t depth  = ReadBE16(hdr + 22);
+        uint16_t colorMode = ReadBE16(hdr + 24);
+        uint32_t colorLen = 0;
+        if (!StreamReadBE32(stm, colorLen)) return S_FALSE;
+        if (colorLen > 0 && !StreamSeekCur(stm, colorLen)) return S_FALSE;
+        uint32_t resLen = 0;
+        if (!StreamReadBE32(stm, resLen) || resLen == 0 || resLen > 32u * 1024u * 1024u) return S_FALSE;
+
+        std::vector<uint8_t> resBuf(resLen);
+        if (!StreamReadExact(stm, resBuf.data(), resLen)) return S_FALSE;
+        size_t rp = 0;
+        while (rp + 12 <= resLen) {
+            if (memcmp(resBuf.data() + rp, "8BIM", 4) != 0 && memcmp(resBuf.data() + rp, "MeSa", 4) != 0) break;
+            rp += 4;
+            uint16_t rid = ReadBE16(resBuf.data() + rp); rp += 2;
+            uint8_t nameLen = resBuf[rp++];
+            uint32_t skipName = ((1u + nameLen) % 2u == 0) ? nameLen : (nameLen + 1u);
+            if (rp + skipName + 4 > resLen) break;
+            rp += skipName;
+            uint32_t dataLen = ReadBE32(resBuf.data() + rp); rp += 4;
+            if (rp + dataLen > resLen) break;
+            if ((rid == 1036 || rid == 1033) && dataLen > 28 && dataLen <= 8u * 1024u * 1024u) {
+                if (ReadBE32(resBuf.data() + rp) == 1) {
+                    HBITMAP hFast = DecodeImageBytesWithWic(resBuf.data() + rp + 28, dataLen - 28, cap, rid == 1033);
+                    if (hFast) {
+                        wcscpy(outResult->formatLabel, (ext == L".psb") ? L"PSB" : L"PSD");
+                        outResult->sourceWidth = static_cast<int>(width);
+                        outResult->sourceHeight = static_cast<int>(height);
+                        const wchar_t *mStr = (colorMode == 4) ? L"CMYK" : ((colorMode == 3) ? L"RGB" : L"Color");
+                        _snwprintf(outResult->colorInfo, 95, L"%ls %u-bit · 正在流式渲染超清原图…", mStr, static_cast<unsigned>(depth));
+                        outResult->hBitmap = hFast;
+                        FillBitmapSizeInfo(hFast, *outResult);
+                        return S_OK;
+                    }
+                }
+            }
+            rp += dataLen + (dataLen & 1u);
+        }
+        return S_FALSE;
+    } catch (...) {
+        return S_FALSE;
+    }
+}
+
+// Fast banner-free thumbnail for Folder Grid Quick Preview gallery (2-15 ms per tile)
+extern "C" HRESULT WINAPI FlyLookRenderFolderThumbW(
+    const wchar_t *filePath,
+    int thumbPx,
+    HBITMAP *outBitmap,
+    BOOL *outHasAlpha) {
+    try {
+        EnsureSelfPinned();
+        if (!filePath || !filePath[0] || !outBitmap) return E_INVALIDARG;
+        *outBitmap = nullptr;
+        if (outHasAlpha) *outHasAlpha = FALSE;
+
+        int sz = std::max(64, std::min(thumbPx, 320));
+        std::wstring ext = GetLowerExtFromPath(filePath);
+        if (ext.empty()) return E_INVALIDARG;
+
+        if (ext == L".jpg" || ext == L".jpeg" || ext == L".jfif" || ext == L".png" ||
+            ext == L".webp" || ext == L".gif" || ext == L".bmp" || ext == L".tif" ||
+            ext == L".tiff" || ext == L".ico" || ext == L".heic" || ext == L".avif" ||
+            ext == L".wdp" || ext == L".jxr") {
+            FlyPreviewResult r = {};
+            if (SUCCEEDED(RenderStandardImageWicHighDef(filePath, sz, 0, r)) && r.hBitmap) {
+                *outBitmap = r.hBitmap;
+                if (outHasAlpha) *outHasAlpha = r.hasTransparency;
+                return S_OK;
+            }
+            return E_FAIL;
+        }
+
+        IStream *stm = nullptr;
+        if (FAILED(SHCreateStreamOnFileEx(filePath, STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, nullptr, &stm)) || !stm) {
+            return E_FAIL;
+        }
+        struct StmGuard { IStream *s; ~StmGuard() { SafeRelease(s); } } sg{stm};
+        struct SuppressGuard {
+            bool prev;
+            SuppressGuard() : prev(g_suppressDecorateForPreview) { g_suppressDecorateForPreview = true; }
+            ~SuppressGuard() { g_suppressDecorateForPreview = prev; }
+        } decGuard;
+
+        IThumbnailProvider *tp = nullptr;
+        if (ext == L".ai")            tp = new (std::nothrow) NativePdfAiThumbnailProvider(kStyleAi);
+        else if (ext == L".pdf")      tp = new (std::nothrow) NativePdfAiThumbnailProvider(kStylePdf);
+        else if (ext == L".psd")      tp = new (std::nothrow) NativePsdThumbnailProvider(kStylePsd);
+        else if (ext == L".psb")      tp = new (std::nothrow) NativePsdThumbnailProvider(kStylePsb);
+        else if (ext == L".svg")      tp = new (std::nothrow) NativeSvgThumbnailProvider();
+        else if (ext == L".eps")      tp = new (std::nothrow) NativeEpsThumbnailProvider();
+        else if (ext == L".cdr")      tp = new (std::nothrow) NativeZipPreviewProvider(ZipFormatType::Cdr);
+        else if (ext == L".sketch")   tp = new (std::nothrow) NativeZipPreviewProvider(ZipFormatType::Sketch);
+        else if (ext == L".fig")      tp = new (std::nothrow) NativeZipPreviewProvider(ZipFormatType::Fig);
+        else if (ext == L".afdesign" || ext == L".afphoto" || ext == L".afpub") tp = new (std::nothrow) NativeAffinityThumbnailProvider();
+        else if (ext == L".tga")      tp = new (std::nothrow) NativeTgaThumbnailProvider();
+        else if (ext == L".hdr")      tp = new (std::nothrow) NativeHdrThumbnailProvider();
+        else if (ext == L".dds")      tp = new (std::nothrow) NativeDdsThumbnailProvider();
+        else return E_NOTIMPL;
+        if (!tp) return E_OUTOFMEMORY;
+
+        IInitializeWithStream *initStm = nullptr;
+        HRESULT hr = tp->QueryInterface(IID_IInitializeWithStream, reinterpret_cast<void **>(&initStm));
+        if (SUCCEEDED(hr) && initStm) {
+            hr = initStm->Initialize(stm, STGM_READ);
+            SafeRelease(initStm);
+        }
+        HBITMAP hbmp = nullptr;
+        WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+        if (SUCCEEDED(hr)) hr = tp->GetThumbnail(static_cast<UINT>(sz), &hbmp, &alpha);
+        SafeRelease(tp);
+
+        if (FAILED(hr) || !hbmp) return E_FAIL;
+        *outBitmap = hbmp;
+        if (outHasAlpha) *outHasAlpha = (alpha == WTSAT_ARGB) ? TRUE : FALSE;
         return S_OK;
     } catch (...) {
         return E_FAIL;

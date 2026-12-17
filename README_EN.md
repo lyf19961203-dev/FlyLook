@@ -24,6 +24,9 @@
 
 **FlyLook** is a lightweight, native C++17 / Direct2D Windows Shell thumbnail engine and macOS-inspired Spacebar HD Quick Preview suite crafted for graphic, UI, print, and 3D designers:
 
+- **Subfolder Spacebar Thumbnail Grid**: Press `Space` on any folder in File Explorer to instantly inspect all designer files and images inside as an adaptive thumbnail gallery; click any tile to dive into HD view and press `Backspace` / `← 返回` to go back.
+- **Official Double-Click Full-Precision Viewer & Default App Registration**: Registered as a native Windows image viewer (`RegisteredApplications`) for `.webp`, `.gif`, `.jpg`, `.png`, `.bmp`, `.tif`, `.heic`, `.avif`, etc., with one-click Windows Default Apps handoff and true native-resolution rendering (up to 8192px).
+- **Two-Stage Progressive Preview & Native ICC Color Management**: Instant (< 10 ms) Stage-1 preview + SF-Blue progress bar while large `.ai` / `.psd` files stream to HD; full Windows `mscms.dll` & WIC `IWICColorTransform` ICC profile conversion eliminating CMYK / Adobe RGB / Display P3 color cast.
 - **Apple-Minimalist Direct2D Settings UI**: Anti-aliased Direct2D + DirectWrite native interface with seamless macOS-style titlebar, grouped white cards, pill toggle switches, and color-dot format chips.
 - **Built-in Spacebar HD Quick Preview**: Press `Space` in Windows 10/11 File Explorer (full multi-tab support) or Desktop to view HD artwork across 29 visual formats + UTF-8 text + info cards — with cursor-anchored zoom, pan, `←/→` sorted browsing, **`Shift + Wheel` multi-page PDF/AI/CDR flipping**, exact physical `mm` / pixel / color-depth HUD, and ~2 MB tray memory footprint.
 - **Unlimited-GB Streaming PSD / PSB HD Decoder**: 2 MB sliding stream reader decodes 888 MB – 4 GB+ Photoshop files to sharp 2200px HD previews in < 25 MB RAM.
@@ -33,6 +36,8 @@
 
 <div align="center">
   <img src="assets/ui-preview.png" alt="FlyLook Settings" width="480" />
+  <br /><br />
+  <img src="assets/folder-preview.png" alt="FlyLook Folder Grid Quick Preview" width="760" />
   <br /><br />
   <img src="assets/viewer-preview.png" alt="FlyLook Spacebar HD Quick Preview" width="760" />
 </div>

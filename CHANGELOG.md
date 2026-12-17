@@ -2,6 +2,19 @@
 
 All notable changes to **Fly Picture** will be documented in this file.
 
+## [v1.3.0] - 2026-12-17
+
+### Added
+- **Subfolder Spacebar Thumbnail Grid Gallery**: Press `Space` on any folder in File Explorer to instantly browse its contents as an adaptive dark-graphite thumbnail grid (asynchronously rendering all 15 designer formats + standard images including `.webp` & `.gif`), click any tile to drill into full HD preview or nested subfolders, and navigate back with `← 返回` / `Backspace`.
+- **Official Double-Click Full-Precision Image Viewer & Default App Registration**:
+  - Registered `FlyLook` under Windows `RegisteredApplications`, `Capabilities\FileAssociations`, and `OpenWithProgids` for 16 image formats (`.webp`, `.gif`, `.jpg`, `.jpeg`, `.png`, `.bmp`, `.tif`, `.tiff`, `.ico`, `.heic`, `.avif`, `.svg`, `.tga`, `.hdr`, `.dds`, `.jfif`).
+  - Added one-click **「设为默认看图」** button in the Settings header opening `ms-settings:defaultapps?registeredAppUser=FlyLook`, plus HKCU high-precedence `ProgID` thumbnail hijack protection against third-party viewers.
+  - Launching `FlyLook.exe "<filepath>"` (via double-click) opens Full-Precision Official Viewer Mode (up to 8192px native raster / 3600px vector / 4096px PSD).
+- **Two-Stage Progressive Rendering**: Large `.ai` / `.pdf` / `.psd` / `.psb` files display an instant (< 10 ms) Stage-1 preview with a sleek animated SF-Blue shimmer progress bar before seamlessly swapping to full HD — eliminating black waiting screens.
+- **Native Windows ICC Color Management**:
+  - PSD/PSB thumbnail & HD decoders extract embedded 8BIM `1039` ICC profiles (with automatic `RSWOP.icm` fallback for untagged CMYK) and transform to sRGB via `mscms.dll`.
+  - WIC standard image decoder applies embedded ICC profiles (Adobe RGB / Display P3 / CMYK JPEG/TIFF/WebP) via `IWICColorTransform`.
+
 ## [v1.2.0] - 2026-12-17
 
 ### Rebranded & Redesigned

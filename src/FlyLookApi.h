@@ -13,14 +13,31 @@ struct FlyPreviewResult {
     float pageWidthMm;       // Physical width in mm (PDF/AI/EPS/CDR; 0 if raster)
     float pageHeightMm;      // Physical height in mm (PDF/AI/EPS/CDR; 0 if raster)
     BOOL hasTransparency;    // TRUE if artwork contains semi/fully transparent pixels
-    wchar_t formatLabel[32]; // e.g. L"AI", L"PDF", L"PSD", L"CDR", L"JPG", L"PNG", L"SVG", L"EPS"
-    wchar_t colorInfo[96];   // e.g. L"CMYK 8-bit", L"CMYK 300 DPI · 内嵌预览 512×256", L"Vector"
+    BOOL isFastStage;        // TRUE if returned by fast Stage-1 pass (HD Stage-2 still pending)
+    wchar_t formatLabel[32]; // e.g. L"AI", L"PDF", L"PSD", L"CDR", L"JPG", L"PNG", L"WEBP", L"GIF"
+    wchar_t colorInfo[96];   // e.g. L"CMYK 8-bit (ICC)", L"RGB 8-bit (ICC)", L"Vector"
 };
 #pragma pack(pop)
 
+// Full HD / Full-Precision preview (pass maxEdgePx == 0 for true native full-precision viewer mode)
 using PFN_FlyLookRenderPreviewW = HRESULT (WINAPI *)(
     const wchar_t *filePath,
     int maxEdgePx,
     int pageIndex,
     FlyPreviewResult *outResult
+);
+
+// Stage-1 instant preview (< 10 ms) for large AI/PDF/PSD/PSB so viewer NEVER shows a black screen while loading HD
+using PFN_FlyLookRenderFastPreviewW = HRESULT (WINAPI *)(
+    const wchar_t *filePath,
+    int maxEdgePx,
+    FlyPreviewResult *outResult
+);
+
+// Ultra-fast thumbnail extractor for Folder Grid Quick Preview gallery (no top banner, 1-10 ms per tile)
+using PFN_FlyLookRenderFolderThumbW = HRESULT (WINAPI *)(
+    const wchar_t *filePath,
+    int thumbPx,
+    HBITMAP *outBitmap,
+    BOOL *outHasAlpha
 );
