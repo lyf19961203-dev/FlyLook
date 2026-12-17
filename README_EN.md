@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/logo.png" alt="Fly Picture Logo" width="108" height="108" />
   <h1>Fly Picture</h1>
-  <p><b>Ultra-fast, zero-dependency Windows Explorer thumbnail engine for 15 designer formats.</b></p>
+  <p><b>Ultra-fast, zero-dependency Windows Explorer thumbnail engine & Spacebar HD Quick Preview for 15 designer formats (~323 KB).</b></p>
   <p>
     <a href="README.md">简体中文</a> ·
     <a href="#quick-start">Quick Start</a> ·
@@ -24,6 +24,7 @@
 
 **Fly Picture** is a lightweight, native C++17 Windows Shell `IThumbnailProvider` + DPI-aware Win32 Control Panel built specifically for graphic, UI, print, and 3D designers:
 
+- **Built-in Spacebar HD Quick Preview**: Press `Space` in Windows 10/11 File Explorer (including multi-tab Explorer) or Desktop to view full HD artwork across 29 visual formats (15 designer + 14 raster) + UTF-8 text preview + file info cards — with cursor-anchored zoom, pan, `←/→` sorted browsing, multi-page PDF/AI flipping, physical `mm` & pixel/color-depth HUD, and ~2 MB tray memory footprint.
 - **Truly Zero External Dependencies**: No Ghostscript, no ImageMagick, no .NET, no Electron, no VC++ Redistributable — just two tiny native binaries (`FlyPicture.exe` + `FlyPicture.dll`).
 - **100×–1,000× Faster Folder Loading**: Head/Tail/Mid-Head SIMD XMP scanning for `.ai`/`.pdf` (even 700 MB+ files in milliseconds), uncompressed BMP WinRT PDF rendering, and persistent WIC/Direct2D WARP singletons.
 - **Native 5-Tier Zero-Dependency EPS Engine**: XMP preview → Photoshop 8BIM → DOS EPS TIFF/WMF → ASCII EPSI `%%BeginPreview` → Pure C++ Direct2D PostScript/Illustrator vector fallback.
@@ -34,6 +35,8 @@
 - **Per-User `HKCU` Installation (Zero UAC)**: One-click install, toggle individual formats or visual preferences, refresh thumbcache, or uninstall completely without touching your default app associations.
 
 <div align="center">
+  <img src="assets/viewer-preview.png" alt="Fly Picture Spacebar HD Quick Preview" width="760" />
+  <br /><br />
   <img src="assets/ui-preview.png" alt="Fly Picture Control Panel" width="520" />
 </div>
 

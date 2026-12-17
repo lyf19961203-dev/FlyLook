@@ -1,6 +1,7 @@
-// FlyPictureApp.cpp — Fly Picture v1.0.1 Native Win32 GUI Control Panel & Installer
+// FlyPictureApp.cpp — Fly Picture v1.1.0 Native Win32 Control Panel, Installer & Spacebar HD Quick Preview
 // Zero external dependencies (pure Win32 C++17, Per-Monitor DPI v2, ComCtl32 v6, no UAC required)
-// Supports GUI mode (double-click) and CLI mode: --install | --uninstall | --refresh
+// Supports GUI mode (double-click), Tray Spacebar HD Viewer (--tray), Standalone Preview (--preview <file>),
+// and CLI mode: --install | --uninstall | --refresh | --stop-tray
 
 #ifndef UNICODE
 #define UNICODE
@@ -32,7 +33,7 @@
 #include <vector>
 
 static const wchar_t *kAppName       = L"Fly Picture";
-static const wchar_t *kAppVersion    = L"v1.0.1";
+static const wchar_t *kAppVersion    = L"v1.1.0";
 static const wchar_t *kCfgRegKey     = L"Software\\FlyPicture";
 static const wchar_t *kThumbIid      = L"{e357fccd-a995-4576-b01f-234630154e96}";
 static const wchar_t *kWinPhotoClsid = L"{C7657C4A-9F68-40fa-A4DF-96BC08EB3551}";
@@ -344,6 +345,8 @@ struct AppOptions {
     bool enableExtremePadding = true;
     bool preserveTypeOverlay = true;
     bool protectStandardImages = true;
+    bool enableSpacePreview = true;
+    bool autoStartTray = true;
     bool formatEnabled[kNumFormats] = {};
 
     AppOptions() {
@@ -374,6 +377,8 @@ static AppOptions LoadCurrentOptions() {
     opt.enableExtremePadding  = (RegReadDword(HKEY_CURRENT_USER, kCfgRegKey, L"EnableExtremePadding", 1) != 0);
     opt.preserveTypeOverlay   = (RegReadDword(HKEY_CURRENT_USER, kCfgRegKey, L"PreserveTypeOverlay", 1) != 0);
     opt.protectStandardImages = (RegReadDword(HKEY_CURRENT_USER, kCfgRegKey, L"ProtectStandardImages", 1) != 0);
+    opt.enableSpacePreview    = (RegReadDword(HKEY_CURRENT_USER, kCfgRegKey, L"EnableSpacePreview", 1) != 0);
+    opt.autoStartTray         = (RegReadDword(HKEY_CURRENT_USER, kCfgRegKey, L"AutoStartTray", 1) != 0);
     if (installed) {
         for (int i = 0; i < kNumFormats; ++i) {
             std::wstring k = std::wstring(L"Software\\Classes\\") + kFormats[i].ext + L"\\ShellEx\\" + kThumbIid;
@@ -465,6 +470,8 @@ static void RefreshSystemThumbCache() {
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 }
 
+#include "FlyQuickPreview.h"
+
 static bool DoInstallOrApply(const AppOptions &opt, bool doRefreshCache, std::wstring &errMsg) {
     errMsg.clear();
     std::wstring installDir = GetInstallDir();
@@ -482,6 +489,7 @@ static bool DoInstallOrApply(const AppOptions &opt, bool doRefreshCache, std::ws
     }
 
     CreateDirectoryW(installDir.c_str(), nullptr);
+    FlyPreview::StopTrayDaemon();
     KillProcessesByName(L"dllhost.exe");
     Sleep(250);
     CleanupOldFilesInDir(installDir);
@@ -503,6 +511,8 @@ static bool DoInstallOrApply(const AppOptions &opt, bool doRefreshCache, std::ws
     RegWriteDword(HKEY_CURRENT_USER, kCfgRegKey, L"PaddingRatioPct",       62);
     RegWriteDword(HKEY_CURRENT_USER, kCfgRegKey, L"PreserveTypeOverlay",   opt.preserveTypeOverlay ? 1 : 0);
     RegWriteDword(HKEY_CURRENT_USER, kCfgRegKey, L"ProtectStandardImages", opt.protectStandardImages ? 1 : 0);
+    RegWriteDword(HKEY_CURRENT_USER, kCfgRegKey, L"EnableSpacePreview",    opt.enableSpacePreview ? 1 : 0);
+    RegWriteDword(HKEY_CURRENT_USER, kCfgRegKey, L"AutoStartTray",         opt.autoStartTray ? 1 : 0);
 
     // Register all unique CLSIDs (13 thumbnail providers + 1 icon passthrough)
     std::unordered_set<std::wstring> regClsids;
@@ -629,13 +639,20 @@ static bool DoInstallOrApply(const AppOptions &opt, bool doRefreshCache, std::ws
     RegWriteMultiSz(HKEY_CURRENT_USER, kCfgRegKey, L"OwnedTypeOverlayExts", ownedOverlays);
 
     CreateStartMenuShortcut(dstExe);
+    FlyPreview::SetAutoStartTray(opt.enableSpacePreview && opt.autoStartTray, dstExe);
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 
     if (doRefreshCache) RefreshSystemThumbCache();
+    if (opt.enableSpacePreview) {
+        FlyPreview::StartTrayDaemon(dstExe);
+        Sleep(180);
+    }
     return true;
 }
 
 static bool DoUninstallAll(bool doRefreshCache) {
+    FlyPreview::StopTrayDaemon();
+    FlyPreview::SetAutoStartTray(false, L"");
     for (int i = 0; i < kNumFormats; ++i) {
         std::wstring shellEx = std::wstring(L"Software\\Classes\\") + kFormats[i].ext + L"\\ShellEx\\" + kThumbIid;
         std::wstring v;
@@ -706,6 +723,8 @@ enum CtrlId {
     ID_CHK_PADDING    = 102,
     ID_CHK_OVERLAY    = 103,
     ID_CHK_STDPHOTO   = 104,
+    ID_CHK_SPACEVIEW  = 105,
+    ID_CHK_AUTOSTART  = 106,
     ID_BTN_ALL_FMT    = 110,
     ID_BTN_COMMON_FMT = 111,
     ID_BTN_INSTALL    = 120,
@@ -732,6 +751,8 @@ struct UiState {
     HWND chkPadding = nullptr;
     HWND chkOverlay = nullptr;
     HWND chkStdPhoto = nullptr;
+    HWND chkSpaceView = nullptr;
+    HWND chkAutoStart = nullptr;
     HWND chkFmt[kNumFormats] = {};
     HWND btnAllFmt = nullptr;
     HWND btnCommonFmt = nullptr;
@@ -740,6 +761,7 @@ struct UiState {
     HWND btnUninstall = nullptr;
 
     bool isInstalled = false;
+    bool trayRunning = false;
     int activeFmtCount = 0;
     std::wstring statusSubText;
 
@@ -750,20 +772,26 @@ static UiState g_ui;
 
 static void UpdateStatusData() {
     g_ui.isInstalled = IsFlyPictureInstalled(&g_ui.activeFmtCount);
+    g_ui.trayRunning = FlyPreview::IsTrayDaemonRunning();
     if (g_ui.isInstalled) {
-        g_ui.statusSubText = L"引擎位置：%LocalAppData%\\FlyPicture\\FlyPicture.dll（零第三方依赖）";
+        g_ui.statusSubText = g_ui.trayRunning
+            ? L"缩略图引擎已就绪  ·  按空格高清看图托盘运行中（纯用户态，零依赖）"
+            : L"引擎位置：%LocalAppData%\\FlyPicture\\FlyPicture.dll（按空格预览未启动）";
     } else {
-        g_ui.statusSubText = L"点击下方「一键安装 / 应用设置」即刻启用（纯用户态，无需管理员权限）";
+        g_ui.statusSubText = L"点击下方「一键安装 / 应用设置」即刻启用缩略图与按空格高清看图";
     }
     if (g_ui.btnUninstall) EnableWindow(g_ui.btnUninstall, g_ui.isInstalled ? TRUE : FALSE);
 }
 
 static void SyncUiFromRegistry() {
     AppOptions opt = LoadCurrentOptions();
-    SendMessageW(g_ui.chkBanner,   BM_SETCHECK, opt.enableTopBanner       ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_ui.chkPadding,  BM_SETCHECK, opt.enableExtremePadding  ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_ui.chkOverlay,  BM_SETCHECK, opt.preserveTypeOverlay   ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_ui.chkStdPhoto, BM_SETCHECK, opt.protectStandardImages ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_ui.chkBanner,    BM_SETCHECK, opt.enableTopBanner       ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_ui.chkPadding,   BM_SETCHECK, opt.enableExtremePadding  ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_ui.chkOverlay,   BM_SETCHECK, opt.preserveTypeOverlay   ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_ui.chkStdPhoto,  BM_SETCHECK, opt.protectStandardImages ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_ui.chkSpaceView, BM_SETCHECK, opt.enableSpacePreview    ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_ui.chkAutoStart, BM_SETCHECK, opt.autoStartTray         ? BST_CHECKED : BST_UNCHECKED, 0);
+    EnableWindow(g_ui.chkAutoStart, opt.enableSpacePreview ? TRUE : FALSE);
     for (int i = 0; i < kNumFormats; ++i) {
         SendMessageW(g_ui.chkFmt[i], BM_SETCHECK, opt.formatEnabled[i] ? BST_CHECKED : BST_UNCHECKED, 0);
     }
@@ -773,10 +801,12 @@ static void SyncUiFromRegistry() {
 
 static AppOptions CollectUiOptions() {
     AppOptions opt;
-    opt.enableTopBanner       = (SendMessageW(g_ui.chkBanner,   BM_GETCHECK, 0, 0) == BST_CHECKED);
-    opt.enableExtremePadding  = (SendMessageW(g_ui.chkPadding,  BM_GETCHECK, 0, 0) == BST_CHECKED);
-    opt.preserveTypeOverlay   = (SendMessageW(g_ui.chkOverlay,  BM_GETCHECK, 0, 0) == BST_CHECKED);
-    opt.protectStandardImages = (SendMessageW(g_ui.chkStdPhoto, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    opt.enableTopBanner       = (SendMessageW(g_ui.chkBanner,    BM_GETCHECK, 0, 0) == BST_CHECKED);
+    opt.enableExtremePadding  = (SendMessageW(g_ui.chkPadding,   BM_GETCHECK, 0, 0) == BST_CHECKED);
+    opt.preserveTypeOverlay   = (SendMessageW(g_ui.chkOverlay,   BM_GETCHECK, 0, 0) == BST_CHECKED);
+    opt.protectStandardImages = (SendMessageW(g_ui.chkStdPhoto,  BM_GETCHECK, 0, 0) == BST_CHECKED);
+    opt.enableSpacePreview    = (SendMessageW(g_ui.chkSpaceView, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    opt.autoStartTray         = (SendMessageW(g_ui.chkAutoStart, BM_GETCHECK, 0, 0) == BST_CHECKED);
     for (int i = 0; i < kNumFormats; ++i) {
         opt.formatEnabled[i] = (SendMessageW(g_ui.chkFmt[i], BM_GETCHECK, 0, 0) == BST_CHECKED);
     }
@@ -860,7 +890,7 @@ static void PaintMainWindow(HWND hwnd, HDC hdc) {
     SelectObject(hdc, g_ui.fSub);
     SetTextColor(hdc, RGB(176, 194, 222));
     RECT rcSub = {g_ui.S(78), g_ui.S(49), W - g_ui.S(20), g_ui.S(72)};
-    DrawTextW(hdc, L"设计师极速缩略图增强工具 · 15 种专业格式 · 零第三方依赖", -1, &rcSub, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    DrawTextW(hdc, L"设计师缩略图 + 按空格高清看图套件 · 15 种专业格式 · 零第三方依赖", -1, &rcSub, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
     int padX = g_ui.S(18);
     int cardW = W - padX * 2;
@@ -896,25 +926,25 @@ static void PaintMainWindow(HWND hwnd, HDC hdc) {
     RECT rcSt2 = {padX + g_ui.S(34), g_ui.S(133), padX + cardW - g_ui.S(14), g_ui.S(154)};
     DrawTextW(hdc, g_ui.statusSubText.c_str(), -1, &rcSt2, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS);
 
-    // 3. Card 2: Display Preferences Card (y=174..310)
-    RECT rcCard2 = {padX, g_ui.S(174), padX + cardW, g_ui.S(310)};
+    // 3. Card 2: Display & Spacebar Quick Preview Preferences Card (y=174..362)
+    RECT rcCard2 = {padX, g_ui.S(174), padX + cardW, g_ui.S(362)};
     FillRoundedRect(hdc, rcCard2, rad, RGB(255, 255, 255), RGB(222, 228, 238));
     SelectObject(hdc, g_ui.fSection);
     SetTextColor(hdc, RGB(24, 34, 52));
     RECT rcS2 = {padX + g_ui.S(16), g_ui.S(184), padX + cardW - g_ui.S(16), g_ui.S(204)};
-    DrawTextW(hdc, L"视觉与显示偏好", -1, &rcS2, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    DrawTextW(hdc, L"视觉偏好与按空格高清快看", -1, &rcS2, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
-    // 4. Card 3: Formats Card (y=322..468)
-    RECT rcCard3 = {padX, g_ui.S(322), padX + cardW, g_ui.S(468)};
+    // 4. Card 3: Formats Card (y=374..520)
+    RECT rcCard3 = {padX, g_ui.S(374), padX + cardW, g_ui.S(520)};
     FillRoundedRect(hdc, rcCard3, rad, RGB(255, 255, 255), RGB(222, 228, 238));
-    RECT rcS3 = {padX + g_ui.S(16), g_ui.S(334), padX + g_ui.S(320), g_ui.S(356)};
+    RECT rcS3 = {padX + g_ui.S(16), g_ui.S(386), padX + g_ui.S(320), g_ui.S(408)};
     DrawTextW(hdc, L"接管的设计师源文件格式（15 种）", -1, &rcS3, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
     // 5. Footer
     SelectObject(hdc, g_ui.fSmall);
     SetTextColor(hdc, RGB(120, 134, 154));
-    RECT rcFoot = {padX, g_ui.S(528), padX + cardW, g_ui.S(548)};
-    DrawTextW(hdc, L"MIT Open Source  ·  免管理员权限 (HKCU)  ·  支持本地磁盘与同步盘", -1, &rcFoot, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    RECT rcFoot = {padX, g_ui.S(580), padX + cardW, g_ui.S(600)};
+    DrawTextW(hdc, L"MIT Open Source  ·  免管理员权限 (HKCU)  ·  缩略图 + 空格高清看图一体", -1, &rcFoot, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 
     SelectObject(hdc, oldFont);
 }
@@ -975,29 +1005,31 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 return b;
             };
 
-            // Display option checkboxes inside Card 2
-            g_ui.chkBanner   = mkChk(ID_CHK_BANNER,   L"设计源文件顶部显示彩色格式条（2345 风格，普通图片保持纯净）", 34, 210, 490, 22);
-            g_ui.chkPadding  = mkChk(ID_CHK_PADDING,  L"超窄 / 超宽画板智能补白卡片（手环、横幅等完整显示且不丢角标）", 34, 234, 490, 22);
-            g_ui.chkOverlay  = mkChk(ID_CHK_OVERLAY,  L"自动保留右下角原生软件角标（动态识别本机 AI / PS / CDR 等图标）", 34, 258, 490, 22);
-            g_ui.chkStdPhoto = mkChk(ID_CHK_STDPHOTO, L"保护普通图片（JPG / PNG / WEBP 等）走 Windows 原生引擎", 34, 282, 490, 22);
+            // Display & Spacebar Preview option checkboxes inside Card 2
+            g_ui.chkBanner    = mkChk(ID_CHK_BANNER,    L"设计源文件顶部显示彩色格式条（2345 风格，普通图片保持纯净）", 34, 210, 490, 22);
+            g_ui.chkPadding   = mkChk(ID_CHK_PADDING,   L"超窄 / 超宽画板智能补白卡片（手环、横幅等完整显示且不丢角标）", 34, 234, 490, 22);
+            g_ui.chkOverlay   = mkChk(ID_CHK_OVERLAY,   L"自动保留右下角原生软件角标（动态识别本机 AI / PS / CDR 等图标）", 34, 258, 490, 22);
+            g_ui.chkStdPhoto  = mkChk(ID_CHK_STDPHOTO,  L"保护普通图片（JPG / PNG / WEBP 等）走 Windows 原生引擎", 34, 282, 490, 22);
+            g_ui.chkSpaceView = mkChk(ID_CHK_SPACEVIEW, L"启用按空格高清快看（选中设计稿/图片按空格秒看全图与尺寸）", 34, 308, 490, 22);
+            g_ui.chkAutoStart = mkChk(ID_CHK_AUTOSTART, L"开机自动启动按空格预览托盘（纯用户态，常驻内存仅约 4 MB）", 54, 332, 470, 22);
 
             // Format preset quick buttons inside Card 3 header
-            g_ui.btnAllFmt    = mkBtn(ID_BTN_ALL_FMT,    L"全选",     426, 333, 48, 24, BS_PUSHBUTTON, g_ui.fSmall);
-            g_ui.btnCommonFmt = mkBtn(ID_BTN_COMMON_FMT, L"仅常用",   480, 333, 52, 24, BS_PUSHBUTTON, g_ui.fSmall);
+            g_ui.btnAllFmt    = mkBtn(ID_BTN_ALL_FMT,    L"全选",     426, 385, 48, 24, BS_PUSHBUTTON, g_ui.fSmall);
+            g_ui.btnCommonFmt = mkBtn(ID_BTN_COMMON_FMT, L"仅常用",   480, 385, 52, 24, BS_PUSHBUTTON, g_ui.fSmall);
 
             // 15 format checkboxes in clean 3x5 grid inside Card 3
             for (int i = 0; i < kNumFormats; ++i) {
                 int row = i / 5;
                 int col = i % 5;
                 int x = 34 + col * 100;
-                int y = 368 + row * 31;
+                int y = 420 + row * 31;
                 g_ui.chkFmt[i] = mkChk(ID_FMT_BASE + i, kFormats[i].ext, x, y, 94, 22);
             }
 
             // Bottom Action Buttons
-            g_ui.btnInstall   = mkBtn(ID_BTN_INSTALL,   L"一键安装 / 应用设置",  18, 480, 206, 38, BS_OWNERDRAW,  g_ui.fBtnBold);
-            g_ui.btnRefresh   = mkBtn(ID_BTN_REFRESH,   L"刷新缩略图缓存",      236, 480, 152, 38, BS_PUSHBUTTON, g_ui.fBody);
-            g_ui.btnUninstall = mkBtn(ID_BTN_UNINSTALL, L"彻底卸载",            400, 480, 142, 38, BS_PUSHBUTTON, g_ui.fBody);
+            g_ui.btnInstall   = mkBtn(ID_BTN_INSTALL,   L"一键安装 / 应用设置",  18, 532, 206, 38, BS_OWNERDRAW,  g_ui.fBtnBold);
+            g_ui.btnRefresh   = mkBtn(ID_BTN_REFRESH,   L"刷新缩略图缓存",      236, 532, 152, 38, BS_PUSHBUTTON, g_ui.fBody);
+            g_ui.btnUninstall = mkBtn(ID_BTN_UNINSTALL, L"彻底卸载",            400, 532, 142, 38, BS_PUSHBUTTON, g_ui.fBody);
 
             SyncUiFromRegistry();
             return 0;
@@ -1031,7 +1063,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         case WM_COMMAND: {
             int id = LOWORD(wParam);
-            if (id == ID_BTN_ALL_FMT) {
+            if (id == ID_CHK_SPACEVIEW) {
+                bool on = (SendMessageW(g_ui.chkSpaceView, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                EnableWindow(g_ui.chkAutoStart, on ? TRUE : FALSE);
+            } else if (id == ID_BTN_ALL_FMT) {
                 for (int i = 0; i < kNumFormats; ++i) SendMessageW(g_ui.chkFmt[i], BM_SETCHECK, BST_CHECKED, 0);
             } else if (id == ID_BTN_COMMON_FMT) {
                 for (int i = 0; i < kNumFormats; ++i) {
@@ -1051,7 +1086,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 SetCursor(LoadCursorW(nullptr, IDC_ARROW));
                 SyncUiFromRegistry();
                 if (ok) {
-                    MessageBoxW(hwnd, L"Fly Picture 已成功安装并刷新缩略图缓存！\n\n现在直接打开任意设计文件夹即可体验极速缩略图预览。", kAppName, MB_ICONINFORMATION);
+                    MessageBoxW(hwnd, L"Fly Picture 已成功安装并刷新缩略图缓存！\n\n现在打开任意设计文件夹即可查看极速缩略图，选中文件按「空格键」即可秒看高清全图与尺寸信息。", kAppName, MB_ICONINFORMATION);
                 } else {
                     MessageBoxW(hwnd, err.c_str(), kAppName, MB_ICONERROR);
                 }
@@ -1102,9 +1137,39 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
         if (pfn) pfn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
-    // Headless CLI mode for scripting / CI / automated verification
+    // Headless CLI, Tray Daemon, and Standalone Preview modes
     if (lpCmdLine && lpCmdLine[0]) {
+        int argc = 0;
+        LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
         std::wstring cmd = lpCmdLine;
+
+        if (cmd.find(L"--tray") != std::wstring::npos) {
+            if (argv) LocalFree(argv);
+            int rc = FlyPreview::RunTrayDaemon(hInstance);
+            CoUninitialize();
+            return rc;
+        }
+        if (cmd.find(L"--stop-tray") != std::wstring::npos) {
+            if (argv) LocalFree(argv);
+            FlyPreview::StopTrayDaemon();
+            CoUninitialize();
+            return 0;
+        }
+        if (cmd.find(L"--preview") != std::wstring::npos && argv && argc >= 3) {
+            std::wstring targetPath;
+            for (int i = 1; i + 1 < argc; ++i) {
+                if (_wcsicmp(argv[i], L"--preview") == 0) {
+                    targetPath = argv[i + 1];
+                    break;
+                }
+            }
+            LocalFree(argv);
+            int rc = targetPath.empty() ? 1 : FlyPreview::RunStandalonePreview(hInstance, targetPath);
+            CoUninitialize();
+            return rc;
+        }
+        if (argv) LocalFree(argv);
+
         if (cmd.find(L"--install") != std::wstring::npos) {
             bool noRefresh = (cmd.find(L"--no-refresh") != std::wstring::npos);
             AppOptions opt = LoadCurrentOptions();
@@ -1147,7 +1212,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
         ReleaseDC(nullptr, hdc);
     }
     int cw = MulDiv(560, static_cast<int>(initDpi), 96);
-    int ch = MulDiv(556, static_cast<int>(initDpi), 96);
+    int ch = MulDiv(608, static_cast<int>(initDpi), 96);
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     RECT rc = {0, 0, cw, ch};
     bool adjOk = false;
@@ -1162,7 +1227,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     int sx = (GetSystemMetrics(SM_CXSCREEN) - ww) / 2;
     int sy = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
 
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Fly Picture — 设计师极速缩略图增强工具",
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Fly Picture — 设计师极速缩略图与按空格看图套件",
                                 style, sx, sy, ww, wh, nullptr, nullptr, hInstance, nullptr);
     if (!hwnd) { CoUninitialize(); return 1; }
 

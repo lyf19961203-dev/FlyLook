@@ -73,7 +73,7 @@ Write-Host "[3/4] Building FlyPicture.exe (x64, native Win32 GUI + CLI)..." -For
     (Join-Path $SrcDir "FlyPictureApp.cpp") `
     $AppRes `
     -o $OutExe `
-    -lole32 -lcomctl32 -lshell32 -lshlwapi -lgdi32 -luser32 -ladvapi32 -luuid
+    -lole32 -loleaut32 -lcomctl32 -lshell32 -lshlwapi -lgdi32 -lmsimg32 -ldwmapi -luser32 -ladvapi32 -luuid
 if ($LASTEXITCODE -ne 0) { throw "Failed to build FlyPicture.exe" }
 
 # Verify FlyPicture.exe is true GUI subsystem (2 = IMAGE_SUBSYSTEM_WINDOWS_GUI, zero console popup)

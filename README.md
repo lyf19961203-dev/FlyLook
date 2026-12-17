@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/logo.png" alt="Fly Picture Logo" width="108" height="108" />
   <h1>Fly Picture</h1>
-  <p><b>Windows 设计师极速缩略图增强引擎 · 15 种专业格式 · 零第三方依赖 · 毫秒级秒开</b></p>
+  <p><b>Windows 设计师极速缩略图 + 按空格高清看图套件 · 15 种专业格式 · 零第三方依赖 · 整包仅 323 KB</b></p>
   <p>
     <a href="README_EN.md">English</a> ·
     <a href="#快速开始">快速开始</a> ·
@@ -31,15 +31,18 @@ Windows 10/11 资源管理器默认无法预览 `.ai`、`.psd`、`.eps`、`.cdr`
 
 **Fly Picture** 从零用原生 C++17 / Win32 COM 编写，彻底解决上述所有问题：
 
-- **真正零依赖**：不依赖 Ghostscript、ImageMagick、.NET、Electron 或 VC++ 运行库，整套产品仅两个极小原生文件（`FlyPicture.exe` + `FlyPicture.dll`）。
-- **100×–1,000× 极速加载**：内置 SIMD 级头尾 XMP 极速扫描引擎 + 原生 5 级 EPS 渲染器 + 持久化 WIC/Direct2D 渲染管线，700 MB 级 `.ai` 与多页 `.pdf` 毫秒级出图。
+- **真正零依赖**：不依赖 Ghostscript、ImageMagick、.NET、Electron 或 VC++ 运行库，整套产品仅两个极小原生文件（`FlyPicture.exe` + `FlyPicture.dll`，压缩后仅 **323 KB**）。
+- **全新「按空格高清快看」（零依赖取代 QuickLook）**：在资源管理器或桌面选中任意设计稿/图片，按 **空格键** 秒开无边框暗色高清大图——支持滚轮缩放、拖拽、方向键切图、多页 `.pdf`/`.ai` 翻页，底部信息栏直显**精确物理尺寸（mm）/ 像素尺寸 / 色彩模式与位深 / 文件大小**，常驻内存仅约 **2–4 MB**！
+- **100×–1,000× 缩略图极速加载**：内置 SIMD 级头尾 XMP 极速扫描引擎 + 原生 5 级 EPS 渲染器 + 持久化 WIC/Direct2D 渲染管线，700 MB 级 `.ai` 与多页 `.pdf` 毫秒级出图。
 - **设计师专属视觉辨识**：
   - **2345 风格顶部彩色格式条**：一眼区分 `.ai` / `.pdf` / `.psd` / `.cdr` / `.eps` / `.svg` 等源文件；普通图片（`.jpg` / `.png` / `.webp` / `.gif` / `.tif` 等）100% 走 Windows 原生引擎，保持纯净无条。
   - **极端比例智能补白卡片**：超宽手环（25×1.9cm）、超长易拉宝（80×200cm）完整展示，不再丢失右下角软件图标。
   - **动态保留原生软件角标**：自动读取你电脑上已安装的 Illustrator / Photoshop / Acrobat / CorelDRAW 等软件原生图标，绝不篡改双击打开方式，同时修正「详细信息 / 另存为」窗口的 16×16 小图标显示。
-- **纯用户态绿色安装**：完全基于 `HKCU` 注册表，**无需管理员（UAC）权限**，随时通过图形界面一键开关格式、切换风格或彻底无痕卸载。
+- **纯用户态绿色安装 & 无感清缓存**：完全基于 `HKCU` 注册表，**无需管理员（UAC）权限**，采用 Windows 官方 `thumbcache.dll` COM 接口无感清空缩略图缓存（不重启资源管理器、不关文件夹），随时一键无痕卸载。
 
 <div align="center">
+  <img src="assets/viewer-preview.png" alt="Fly Picture Spacebar HD Quick Preview" width="760" />
+  <br /><br />
   <img src="assets/ui-preview.png" alt="Fly Picture Control Panel" width="520" />
 </div>
 
@@ -57,15 +60,22 @@ Windows 10/11 资源管理器默认无法预览 `.ai`、`.psd`、`.eps`、`.cdr`
 ### 方式二：命令行静默部署
 
 ```powershell
-# 一键安装全部 15 种格式并刷新系统缩略图缓存
-.\FlyPicture.exe --install
-
-# 仅清空并刷新系统缩略图缓存
-.\FlyPicture.exe --refresh
-
-# 彻底卸载并还原所有注册表项
-.\FlyPicture.exe --uninstall
+# 命令行静默管理
+.\FlyPicture.exe --install                 # 一键安装缩略图 + 启动空格高清看图托盘
+.\FlyPicture.exe --refresh                 # 无感清空系统缩略图缓存（不重启资源管理器）
+.\FlyPicture.exe --preview "poster.ai"     # 命令行直接打开高清预览窗
+.\FlyPicture.exe --uninstall               # 彻底卸载并还原所有注册表项
 ```
+
+### 空格高清看图快捷键
+
+| 操作 / 快捷键 | 功能 |
+| :--- | :--- |
+| **`Space` / `Esc`** | 秒开 / 秒关高清悬浮看图窗（严格仅在文件列表焦点生效，绝不误触搜索/重命名） |
+| **`←` / `→`（或 `↑` / `↓`）** | 按资源管理器当前排序切换上 / 下一张文件 |
+| **`PgUp` / `PgDn`（或 `[` / `]`）** | 多页 PDF / 多画板 AI / 多帧 TIFF 翻页 |
+| **滚轮 / `+` / `-` / 双击** | 围绕鼠标位置无级缩放（10%–800%）/ 切换 `1:1` 与适应窗口 |
+| **`Enter` / `F`** | 用默认设计软件打开并关闭预览 / 窗口最大化切换 |
 
 ---
 

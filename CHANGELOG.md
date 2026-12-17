@@ -2,6 +2,21 @@
 
 All notable changes to **Fly Picture** will be documented in this file.
 
+## [v1.1.0] - 2026-12-17
+
+### Added
+- **Native Spacebar HD Quick Preview Viewer** (`FlyQuickPreview.h` + exported `FlyPictureRenderPreviewW` C-ABI):
+  - Press `Space` in Windows 10/11 File Explorer (full multi-tab support!) or Desktop to open a sleek dark-slate frameless HD viewer with zero external dependencies.
+  - Covers all **15 designer source formats** + **14 standard raster formats** (with EXIF auto-orientation and dark transparency checkerboard) + **UTF-8/16 text preview** + **quick file/folder info card**.
+  - **Designer HUD Metadata Bar**: exact physical dimensions in `mm` for `.ai` / `.pdf` / `.eps`, true pixel dimensions + color mode/bit depth (`RGB`/`CMYK 8/16-bit`) for `.psd` / `.psb`, file size, zoom %, and folder index.
+  - **Rich Navigation**: cursor-anchored wheel zoom (`10%–800%`), left-drag pan, double-click `1:1 / Fit`, `← / →` sibling switching in Explorer's exact sort order, `PgUp / PgDn` multi-page PDF/AI/TIFF flipping, `Enter` to open in default app, `F`/`F11` maximize.
+  - **Ultra-Light System Tray Daemon (`--tray`)**: ~1.7 MB private memory, single-instance mutex, right-click menu (Settings / Zero-Flicker Cache Refresh / Pause / Exit), optional HKCU auto-start toggle, and standalone CLI preview (`--preview "<path>"`).
+- **Control Panel Upgrade**: Added Spacebar Quick Preview and Auto-Start Tray toggles + live tray status indicator.
+
+### Fixed
+- **PSD / TGA / HDR 1:1 Native Resolution**: Prevented forward-splatting upscaling when source artwork is smaller than HD preview cap (`2200 px`), eliminating grid artifacts and preserving exact lossless native pixels.
+- **Detached Tray Launch**: Launch background tray daemon with `CreateProcessW(..., FALSE, DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)` so headless CLI/script installations exit immediately without waiting on inherited handles.
+
 ## [v1.0.1] - 2026-12-17
 
 ### Fixed & Improved
