@@ -1,0 +1,4 @@
+LIBRARY FlyPicture
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow   PRIVATE

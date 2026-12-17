@@ -1,0 +1,19 @@
+# Build & Release artifacts
+build/
+dist/
+*.obj
+*.o
+*.res
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.old_*
+
+# Local editor / OS clutter
+.vscode/
+.vs/
+*.user
+Thumbs.db
+Desktop.ini
+.DS_Store
