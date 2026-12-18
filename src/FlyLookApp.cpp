@@ -38,11 +38,12 @@
 #include <vector>
 
 static const wchar_t *kAppName       = L"FlyLook";
-static const wchar_t *kAppVersion    = L"v1.9.1";
+static const wchar_t *kAppVersion    = L"v1.9.2";
 static const wchar_t *kCfgRegKey     = L"Software\\FlyLook";
 static const wchar_t *kThumbIid      = L"{e357fccd-a995-4576-b01f-234630154e96}";
 static const wchar_t *kWinPhotoClsid = L"{C7657C4A-9F68-40fa-A4DF-96BC08EB3551}";
 static const wchar_t *kIconFbClsid   = L"{8A4F2E10-7C3B-4D9A-B5E2-91F0C4A8D30E}";
+static const wchar_t *kUniversalThumbClsid = L"{8A4F2E10-7C3B-4D9A-B5E2-91F0C4A8D312}";
 static const wchar_t *kSageClsid     = L"{4A34B3E3-F50E-4FF6-8979-7E4176466FF2}";
 
 struct FormatDef {
@@ -512,6 +513,19 @@ static void RegisterAsDefaultImageViewer(const std::wstring &dstExe) {
     RegWriteString(HKEY_CURRENT_USER, L"Software\\Classes\\FlyLook.Image\\DefaultIcon", nullptr, iconLoc.c_str());
     RegWriteString(HKEY_CURRENT_USER, L"Software\\Classes\\FlyLook.Image\\shell\\open\\command", nullptr, openCmd.c_str());
 
+    // Bind universal IThumbnailProvider directly to FlyLook.Image so Explorer grid AND Win11 Details Pane
+    // ALWAYS render crisp thumbnails for BOTH raster images AND PDF/design files associated with FlyLook!
+    std::wstring dstDll = GetInstallDir() + L"\\FlyLook.dll";
+    if (!FileExists(dstDll)) dstDll = GetExeDir() + L"\\FlyLook.dll";
+    std::wstring clsidBase = std::wstring(L"Software\\Classes\\CLSID\\") + kUniversalThumbClsid;
+    RegWriteString(HKEY_CURRENT_USER, clsidBase.c_str(), nullptr, L"FlyLook Universal Thumbnail Provider");
+    RegWriteDword(HKEY_CURRENT_USER, clsidBase.c_str(), L"DisableProcessIsolation", 0);
+    RegWriteString(HKEY_CURRENT_USER, (clsidBase + L"\\InprocServer32").c_str(), nullptr, dstDll.c_str());
+    RegWriteString(HKEY_CURRENT_USER, (clsidBase + L"\\InprocServer32").c_str(), L"ThreadingModel", L"Both");
+    RegWriteString(HKEY_CURRENT_USER,
+                   (std::wstring(L"Software\\Classes\\FlyLook.Image\\ShellEx\\") + kThumbIid).c_str(),
+                   nullptr, kUniversalThumbClsid);
+
     // 2. Register Applications\FlyLook.exe for Open With menu
     RegWriteString(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\FlyLook.exe", L"FriendlyAppName", L"FlyLook");
     RegWriteString(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\FlyLook.exe\\shell\\open\\command", nullptr, openCmd.c_str());
@@ -537,6 +551,7 @@ static void RegisterAsDefaultImageViewer(const std::wstring &dstExe) {
 static void UnregisterDefaultImageViewer() {
     RegDeleteValueSafe(HKEY_CURRENT_USER, L"Software\\RegisteredApplications", L"FlyLook");
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\FlyLook.Image");
+    RegDeleteTreeW(HKEY_CURRENT_USER, (std::wstring(L"Software\\Classes\\CLSID\\") + kUniversalThumbClsid).c_str());
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\FlyLook.exe");
     for (const wchar_t *ext : kViewerAssocExts) {
         std::wstring owp = std::wstring(L"Software\\Classes\\") + ext + L"\\OpenWithProgids";

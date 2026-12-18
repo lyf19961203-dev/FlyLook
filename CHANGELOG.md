@@ -2,6 +2,11 @@
 
 All notable changes to **FlyLook** will be documented in this file.
 
+## [v1.9.2] - 2026-12-18
+
+### Fixed
+- **PDF Explorer Thumbnails & Win11 Details Pane Preview When FlyLook Is Default Viewer**: Added `NativeUniversalThumbnailProvider` (`CLSID_FP_Universal`) and registered it under `HKCU\Software\Classes\FlyLook.Image\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}`. When `.pdf`, `.png`, `.jpg`, or other formats are associated with `FlyLook.Image` as the default app, both Explorer thumbnails and the Windows 11 Details Pane now render crisp content previews (PDF/PSD/EPS/SVG via FlyLook engines, raster images via pure bannerless WIC) instead of falling back to the app icon.
+
 ## [v1.9.1] - 2026-12-18
 
 ### Added & Improved

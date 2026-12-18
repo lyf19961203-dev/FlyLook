@@ -84,6 +84,7 @@ static const CLSID CLSID_FP_IconFallback = {0x8A4F2E10, 0x7C3B, 0x4D9A, {0xB5, 0
 static const CLSID CLSID_FP_Dwg      = {0x8A4F2E10, 0x7C3B, 0x4D9A, {0xB5, 0xE2, 0x91, 0xF0, 0xC4, 0xA8, 0xD3, 0x0F}};
 static const CLSID CLSID_FP_Dxf      = {0x8A4F2E10, 0x7C3B, 0x4D9A, {0xB5, 0xE2, 0x91, 0xF0, 0xC4, 0xA8, 0xD3, 0x10}};
 static const CLSID CLSID_FP_Dwf      = {0x8A4F2E10, 0x7C3B, 0x4D9A, {0xB5, 0xE2, 0x91, 0xF0, 0xC4, 0xA8, 0xD3, 0x11}};
+static const CLSID CLSID_FP_Universal = {0x8A4F2E10, 0x7C3B, 0x4D9A, {0xB5, 0xE2, 0x91, 0xF0, 0xC4, 0xA8, 0xD3, 0x12}};
 
 struct FormatBannerStyle {
     const wchar_t *label;
@@ -5421,11 +5422,168 @@ private:
     IStream *m_pStream;
 };
 
+// Universal Thumbnail Provider for ProgID FlyLook.Image (handles BOTH pure WIC images in Explorer & Win11 Details Pane
+// AND PDF/PSD/EPS/SVG files when user associates FlyLook as their default viewer!)
+class NativeUniversalThumbnailProvider final : public IThumbnailProvider, public IInitializeWithStream {
+public:
+    NativeUniversalThumbnailProvider() : m_cRef(1), m_pStream(nullptr) { AddModuleRef(); }
+
+    IFACEMETHODIMP QueryInterface(REFIID riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, __uuidof(IThumbnailProvider))) {
+            *ppv = static_cast<IThumbnailProvider *>(this); AddRef(); return S_OK;
+        }
+        if (IsEqualIID(riid, __uuidof(IInitializeWithStream))) {
+            *ppv = static_cast<IInitializeWithStream *>(this); AddRef(); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&m_cRef)); }
+    IFACEMETHODIMP_(ULONG) Release() override {
+        ULONG c = static_cast<ULONG>(InterlockedDecrement(&m_cRef));
+        if (c == 0) delete this;
+        return c;
+    }
+    IFACEMETHODIMP Initialize(IStream *pstream, DWORD) override {
+        if (!pstream) return E_INVALIDARG;
+        if (m_pStream) return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
+        m_pStream = pstream;
+        m_pStream->AddRef();
+        return S_OK;
+    }
+    IFACEMETHODIMP GetThumbnail(UINT cx, HBITMAP *phbmp, WTS_ALPHATYPE *pdwAlpha) override {
+        try {
+            if (!phbmp || !pdwAlpha) return E_POINTER;
+            *phbmp = nullptr; *pdwAlpha = WTSAT_UNKNOWN;
+            if (!m_pStream) return E_UNEXPECTED;
+
+            uint8_t hdr[32] = {};
+            ULONG got = 0;
+            StreamSeekAbs(m_pStream, 0);
+            m_pStream->Read(hdr, sizeof(hdr), &got);
+            StreamSeekAbs(m_pStream, 0);
+            if (got < 4) return E_FAIL;
+
+            // 1. PDF (%PDF-) -> FlyLook PDF engine (crisp vector + red PDF banner)
+            if (got >= 5 && memcmp(hdr, "%PDF-", 5) == 0) {
+                auto *p = new (std::nothrow) NativePdfAiThumbnailProvider(kStylePdf);
+                if (!p) return E_OUTOFMEMORY;
+                HRESULT hr = p->Initialize(m_pStream, STGM_READ);
+                if (SUCCEEDED(hr)) hr = p->GetThumbnail(cx, phbmp, pdwAlpha);
+                p->Release();
+                return hr;
+            }
+            // 2. PSD / PSB (8BPS)
+            if (memcmp(hdr, "8BPS", 4) == 0) {
+                bool isPsb = (got >= 6 && hdr[4] == 0 && hdr[5] == 2);
+                auto *p = new (std::nothrow) NativePsdThumbnailProvider(isPsb ? kStylePsb : kStylePsd);
+                if (!p) return E_OUTOFMEMORY;
+                HRESULT hr = p->Initialize(m_pStream, STGM_READ);
+                if (SUCCEEDED(hr)) hr = p->GetThumbnail(cx, phbmp, pdwAlpha);
+                p->Release();
+                return hr;
+            }
+            // 3. EPS (%!PS- or DOS binary header)
+            if ((got >= 5 && memcmp(hdr, "%!PS-", 5) == 0) ||
+                (hdr[0] == 0xC5 && hdr[1] == 0xD0 && hdr[2] == 0xD3 && hdr[3] == 0xC6)) {
+                auto *p = new (std::nothrow) NativeEpsThumbnailProvider();
+                if (!p) return E_OUTOFMEMORY;
+                HRESULT hr = p->Initialize(m_pStream, STGM_READ);
+                if (SUCCEEDED(hr)) hr = p->GetThumbnail(cx, phbmp, pdwAlpha);
+                p->Release();
+                return hr;
+            }
+            // 4. SVG (<svg or <?xml)
+            {
+                std::string headStr(reinterpret_cast<const char *>(hdr), got);
+                if (headStr.find("<svg") != std::string::npos || headStr.find("<?xml") != std::string::npos) {
+                    auto *p = new (std::nothrow) NativeSvgThumbnailProvider();
+                    if (!p) return E_OUTOFMEMORY;
+                    HRESULT hr = p->Initialize(m_pStream, STGM_READ);
+                    if (SUCCEEDED(hr)) hr = p->GetThumbnail(cx, phbmp, pdwAlpha);
+                    p->Release();
+                    return hr;
+                }
+            }
+
+            // 5. Standard raster images (PNG / JPG / WebP / GIF / BMP / TIF / ICO / HEIC / AVIF) -> 100% pure WIC thumbnail!
+            IWICImagingFactory *wic = GetSharedWicFactory();
+            if (!wic) return E_FAIL;
+            IWICBitmapDecoder *dec = nullptr;
+            IWICBitmapFrameDecode *frame = nullptr;
+            IWICBitmapScaler *scaler = nullptr;
+            IWICFormatConverter *conv = nullptr;
+            HRESULT hr = wic->CreateDecoderFromStream(m_pStream, nullptr, WICDecodeMetadataCacheOnDemand, &dec);
+            if (SUCCEEDED(hr) && dec) hr = dec->GetFrame(0, &frame);
+            UINT srcW = 0, srcH = 0;
+            if (SUCCEEDED(hr) && frame) hr = frame->GetSize(&srcW, &srcH);
+            if (SUCCEEDED(hr) && srcW > 0 && srcH > 0) {
+                int dstW = static_cast<int>(srcW), dstH = static_cast<int>(srcH);
+                if (srcW > cx || srcH > cx) {
+                    FitDimensions(static_cast<float>(srcW), static_cast<float>(srcH), cx, dstW, dstH);
+                }
+                IWICBitmapSource *src = frame;
+                if (static_cast<UINT>(dstW) != srcW || static_cast<UINT>(dstH) != srcH) {
+                    if (SUCCEEDED(wic->CreateBitmapScaler(&scaler)) &&
+                        SUCCEEDED(scaler->Initialize(frame, static_cast<UINT>(dstW), static_cast<UINT>(dstH), WICBitmapInterpolationModeFant))) {
+                        src = scaler;
+                    } else {
+                        dstW = static_cast<int>(srcW); dstH = static_cast<int>(srcH);
+                    }
+                }
+                hr = wic->CreateFormatConverter(&conv);
+                if (SUCCEEDED(hr)) {
+                    hr = conv->Initialize(src, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+                }
+                if (SUCCEEDED(hr)) {
+                    BITMAPINFO bmi = {};
+                    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                    bmi.bmiHeader.biWidth = dstW;
+                    bmi.bmiHeader.biHeight = -dstH;
+                    bmi.bmiHeader.biPlanes = 1;
+                    bmi.bmiHeader.biBitCount = 32;
+                    bmi.bmiHeader.biCompression = BI_RGB;
+                    void *pBits = nullptr;
+                    HDC hdc = GetDC(nullptr);
+                    HBITMAP hOut = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &pBits, nullptr, 0);
+                    if (hdc) ReleaseDC(nullptr, hdc);
+                    if (hOut && pBits) {
+                        hr = conv->CopyPixels(nullptr, static_cast<UINT>(dstW * 4), static_cast<UINT>(dstW * dstH * 4), static_cast<BYTE *>(pBits));
+                        if (SUCCEEDED(hr)) {
+                            auto *px = static_cast<uint8_t *>(pBits);
+                            const size_t totalPx = static_cast<size_t>(dstW) * static_cast<size_t>(dstH);
+                            bool hasAlpha = false;
+                            for (size_t i = 0; i < totalPx; ++i) {
+                                if (px[i * 4 + 3] < 250) { hasAlpha = true; break; }
+                            }
+                            *phbmp = hOut;
+                            *pdwAlpha = hasAlpha ? WTSAT_ARGB : WTSAT_RGB;
+                        } else {
+                            DeleteObject(hOut);
+                        }
+                    } else {
+                        hr = E_OUTOFMEMORY;
+                    }
+                }
+            }
+            SafeRelease(conv); SafeRelease(scaler); SafeRelease(frame); SafeRelease(dec);
+            return (*phbmp != nullptr) ? S_OK : (FAILED(hr) ? hr : E_FAIL);
+        } catch (...) {
+            return E_FAIL;
+        }
+    }
+private:
+    ~NativeUniversalThumbnailProvider() { SafeRelease(m_pStream); ReleaseModuleRef(); }
+    volatile LONG m_cRef;
+    IStream *m_pStream;
+};
+
 // ============================================================================
 // Class Factory & DLL Entry Points
 // ============================================================================
 
-enum class ProviderKind { Ai, Pdf, Psd, Psb, Svg, Eps, Cdr, Sketch, Fig, Affinity, Tga, Hdr, Dds, Dwg, Dxf, Dwf, IconFallback };
+enum class ProviderKind { Ai, Pdf, Psd, Psb, Svg, Eps, Cdr, Sketch, Fig, Affinity, Tga, Hdr, Dds, Dwg, Dxf, Dwf, IconFallback, Universal };
 
 class ProviderClassFactory final : public IClassFactory {
 public:
@@ -5473,6 +5631,7 @@ public:
                 case ProviderKind::Dxf:          obj = static_cast<IThumbnailProvider *>(new (std::nothrow) NativeDxfThumbnailProvider()); break;
                 case ProviderKind::Dwf:          obj = static_cast<IThumbnailProvider *>(new (std::nothrow) NativeZipPreviewProvider(ZipFormatType::Dwf)); break;
                 case ProviderKind::IconFallback: obj = static_cast<IExtractIconW_Local *>(new (std::nothrow) NativeDefaultIconProvider()); break;
+                case ProviderKind::Universal:    obj = static_cast<IThumbnailProvider *>(new (std::nothrow) NativeUniversalThumbnailProvider()); break;
             }
             if (!obj) return E_OUTOFMEMORY;
             HRESULT hr = obj->QueryInterface(riid, ppv);
@@ -5522,6 +5681,7 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID *ppv) {
     else if (IsEqualCLSID(rclsid, CLSID_FP_Dxf))      kind = ProviderKind::Dxf;
     else if (IsEqualCLSID(rclsid, CLSID_FP_Dwf))      kind = ProviderKind::Dwf;
     else if (IsEqualCLSID(rclsid, CLSID_FP_IconFallback)) kind = ProviderKind::IconFallback;
+    else if (IsEqualCLSID(rclsid, CLSID_FP_Universal))    kind = ProviderKind::Universal;
     else return CLASS_E_CLASSNOTAVAILABLE;
 
     auto *factory = new (std::nothrow) ProviderClassFactory(kind);

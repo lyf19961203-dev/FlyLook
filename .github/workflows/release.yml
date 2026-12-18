@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version tag (e.g. v1.9.1)'
+        description: 'Release version tag (e.g. v1.9.2)'
         required: false
-        default: 'v1.9.1'
+        default: 'v1.9.2'
 
 permissions:
   contents: write
@@ -35,7 +35,7 @@ jobs:
           } elseif ("${{ inputs.version }}") {
             $v = "${{ inputs.version }}"
           } else {
-            $v = "v1.9.1"
+            $v = "v1.9.2"
           }
           "version=$v" >> $env:GITHUB_OUTPUT
 
