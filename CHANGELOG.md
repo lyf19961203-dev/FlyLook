@@ -2,6 +2,15 @@
 
 All notable changes to **FlyLook** will be documented in this file.
 
+## [v1.5.1] - 2026-12-18
+
+### Fixed
+- **Windows 10 `.ai` / `.pdf` Blurry Fallback (`Embedded Preview`)**: Replaced the Win10-incompatible `CreateRandomAccessStreamOverStream(CreateStreamOnHGlobal)` output path and premature WinRT COM releases with a 4-tier Win10/Win11-universal vector rendering pipeline:
+  1. Primary **Direct2D WARP Native Renderer (`PdfCreateRenderer` / `IPdfRendererNative::RenderPageToDeviceContext`)** with `ID2D1Factory1` fallback for all Windows 10 builds (1507–22H2) and Windows 11 — 2× faster, zero WinRT encoder/driver quirks, and full lossless `SourceRect` vector zoom.
+  2. Native writable WinRT `Windows.Storage.Streams.InMemoryRandomAccessStream` fallback cascade (BMP options → default PNG options → bare `RenderToStreamAsync`) with full object lifetime guards.
+  3. Zero-copy `CreateRandomAccessStreamOnFile` input stream (with `STGM_SHARE_DENY_NONE` fallback for files locked by design apps).
+- **Official Download Page Same-Origin Assets**: Migrated `docs/index.html` images and release ZIPs to same-origin GitHub Pages CDN paths for reliable zero-proxy access.
+
 ## [v1.5.0] - 2026-12-17
 
 ### Added

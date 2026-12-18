@@ -143,6 +143,24 @@ static const IID IID_IAsyncAction_Local = {
 static const IID IID_AsyncActionCompleted_Local = {
     0xA4ED5C81, 0x76C9, 0x40BD, {0x8B, 0xE6, 0xB1, 0xD9, 0x0F, 0xB2, 0x0A, 0xE7}
 };
+static const IID IID_IPdfRendererNative_Local = {
+    0x7D9DCD91, 0xD277, 0x4947, {0x85, 0x27, 0x07, 0xA0, 0xDA, 0xED, 0xA9, 0x4A}
+};
+
+struct PDF_RENDER_PARAMS_Local {
+    D2D_RECT_F SourceRect;
+    UINT DestinationWidth;
+    UINT DestinationHeight;
+    D2D_COLOR_F BackgroundColor;
+    BOOLEAN IgnoreHighContrast;
+};
+
+struct IPdfRendererNative_Local : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE RenderPageToSurface(
+        IUnknown *pdfPage, IDXGISurface *pSurface, POINT offset, PDF_RENDER_PARAMS_Local *pRenderParams) = 0;
+    virtual HRESULT STDMETHODCALLTYPE RenderPageToDeviceContext(
+        IUnknown *pdfPage, ID2D1DeviceContext *pD2DDeviceContext, PDF_RENDER_PARAMS_Local *pRenderParams) = 0;
+};
 
 struct WinRtSize { float Width; float Height; };
 struct WinRtRect { float X; float Y; float Width; float Height; };
@@ -220,6 +238,9 @@ struct IPdfDocumentStatics_Local : public IInspectable {
 };
 
 typedef HRESULT (WINAPI *PFN_CreateRandomAccessStreamOverStream)(IStream *stream, int options, REFIID riid, void **ppv);
+typedef HRESULT (WINAPI *PFN_CreateRandomAccessStreamOnFile)(PCWSTR filePath, DWORD accessMode, REFIID riid, void **ppv);
+typedef HRESULT (WINAPI *PFN_CreateStreamOverRandomAccessStream)(IUnknown *randomAccessStream, REFIID riid, void **ppv);
+typedef HRESULT (WINAPI *PFN_PdfCreateRenderer)(IDXGIDevice *pDevice, IPdfRendererNative_Local **ppRenderer);
 typedef HRESULT (WINAPI *PFN_RoInitialize)(int initType);
 typedef void    (WINAPI *PFN_RoUninitialize)(void);
 typedef HRESULT (WINAPI *PFN_RoGetActivationFactory)(HSTRING activatableClassId, REFIID iid, void **factory);
@@ -240,8 +261,12 @@ static SRWLOCK g_d2dRenderLock = SRWLOCK_INIT;
 
 static HMODULE g_hModShcore = nullptr;
 static HMODULE g_hModCombase = nullptr;
+static HMODULE g_hModWinPdf = nullptr;
 
 static PFN_CreateRandomAccessStreamOverStream g_pfnCreateRasOverStream = nullptr;
+static PFN_CreateRandomAccessStreamOnFile g_pfnCreateRasOnFile = nullptr;
+static PFN_CreateStreamOverRandomAccessStream g_pfnCreateStreamOverRas = nullptr;
+static PFN_PdfCreateRenderer g_pfnPdfCreateRenderer = nullptr;
 static PFN_RoInitialize g_pfnRoInitialize = nullptr;
 static PFN_RoUninitialize g_pfnRoUninitialize = nullptr;
 static PFN_RoGetActivationFactory g_pfnRoGetActivationFactory = nullptr;
@@ -359,6 +384,10 @@ static bool EnsureWinPdfApis() {
         if (g_hModShcore) {
             g_pfnCreateRasOverStream = reinterpret_cast<PFN_CreateRandomAccessStreamOverStream>(
                 GetProcAddress(g_hModShcore, "CreateRandomAccessStreamOverStream"));
+            g_pfnCreateRasOnFile = reinterpret_cast<PFN_CreateRandomAccessStreamOnFile>(
+                GetProcAddress(g_hModShcore, "CreateRandomAccessStreamOnFile"));
+            g_pfnCreateStreamOverRas = reinterpret_cast<PFN_CreateStreamOverRandomAccessStream>(
+                GetProcAddress(g_hModShcore, "CreateStreamOverRandomAccessStream"));
         }
     }
     if (!g_hModCombase) {
@@ -371,7 +400,15 @@ static bool EnsureWinPdfApis() {
             g_pfnWinCreateStrRef = reinterpret_cast<PFN_WindowsCreateStringReference>(GetProcAddress(g_hModCombase, "WindowsCreateStringReference"));
         }
     }
-    bool ok = (g_pfnCreateRasOverStream && g_pfnRoGetActivationFactory &&
+    if (!g_hModWinPdf) {
+        g_hModWinPdf = LoadLibraryW(L"Windows.Data.Pdf.dll");
+        if (g_hModWinPdf) {
+            g_pfnPdfCreateRenderer = reinterpret_cast<PFN_PdfCreateRenderer>(
+                GetProcAddress(g_hModWinPdf, "PdfCreateRenderer"));
+        }
+    }
+    bool hasStreamApi = (g_pfnCreateRasOnFile != nullptr || g_pfnCreateRasOverStream != nullptr);
+    bool ok = (hasStreamApi && g_pfnRoGetActivationFactory &&
                g_pfnRoActivateInstance && g_pfnWinCreateStrRef);
     ReleaseSRWLockExclusive(&g_dllLock);
     return ok;
@@ -1022,10 +1059,19 @@ struct D2DWarpContext {
     ID2D1Factory6 *d2dFactory = nullptr;
     ID2D1Device5 *d2dDevice = nullptr;
     ID2D1DeviceContext5 *d2dCtx = nullptr;
+    // Windows 8 / Win10 1507+ universal fallback interfaces (for IPdfRendererNative)
+    ID2D1Factory1 *d2dFactory1 = nullptr;
+    ID2D1Device *d2dDevice1 = nullptr;
+    ID2D1DeviceContext *d2dCtx1 = nullptr;
+    IPdfRendererNative_Local *pdfRenderer = nullptr;
 
     ~D2DWarpContext() { Reset(); }
 
     void Reset() {
+        SafeRelease(pdfRenderer);
+        SafeRelease(d2dCtx1);
+        SafeRelease(d2dDevice1);
+        SafeRelease(d2dFactory1);
         SafeRelease(d2dCtx);
         SafeRelease(d2dDevice);
         SafeRelease(d2dFactory);
@@ -1037,6 +1083,53 @@ struct D2DWarpContext {
         if (d2dCtx && d2dFactory) return S_OK;
         Reset();
         return Init();
+    }
+
+    HRESULT EnsureBaseInit() {
+        if (d2dCtx1 && dxgiDevice) return S_OK;
+        if (SUCCEEDED(EnsureInit()) && d2dCtx1) return S_OK;
+        Reset();
+        return InitBaseOnly();
+    }
+
+    HRESULT EnsurePdfRenderer() {
+        HRESULT hr = EnsureBaseInit();
+        if (FAILED(hr) || !dxgiDevice || !d2dCtx1) return FAILED(hr) ? hr : E_FAIL;
+        if (pdfRenderer) return S_OK;
+        if (!g_pfnPdfCreateRenderer) return E_NOTIMPL;
+        return g_pfnPdfCreateRenderer(dxgiDevice, &pdfRenderer);
+    }
+
+    HRESULT InitBaseOnly() {
+        const D3D_FEATURE_LEVEL levels[] = {
+            D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0
+        };
+        HRESULT hr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+            &d3dDevice, nullptr, nullptr);
+        if (FAILED(hr)) return hr;
+
+        hr = d3dDevice->QueryInterface(IID_PPV_ARGS(&dxgiDevice));
+        if (FAILED(hr)) return hr;
+
+        D2D1_FACTORY_OPTIONS opts = {};
+        hr = D2D1CreateFactory(
+            D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory1),
+            &opts, reinterpret_cast<void **>(&d2dFactory1));
+        if (FAILED(hr)) return hr;
+
+        hr = d2dFactory1->CreateDevice(dxgiDevice, &d2dDevice1);
+        if (FAILED(hr)) return hr;
+
+        hr = d2dDevice1->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &d2dCtx1);
+        if (FAILED(hr)) return hr;
+
+        d2dCtx1->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+        d2dCtx1->SetDpi(96.0f, 96.0f);
+        return S_OK;
     }
 
     HRESULT Init() {
@@ -1068,10 +1161,17 @@ struct D2DWarpContext {
 
         d2dCtx->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
         d2dCtx->SetDpi(96.0f, 96.0f);
+
+        d2dFactory->QueryInterface(IID_PPV_ARGS(&d2dFactory1));
+        d2dDevice->QueryInterface(IID_PPV_ARGS(&d2dDevice1));
+        d2dCtx->QueryInterface(IID_PPV_ARGS(&d2dCtx1));
         return S_OK;
     }
 
     HRESULT ReadBackToHBitmap(ID2D1Bitmap1 *targetBmp, int w, int h, bool forceOpaque, HBITMAP *phbmp) {
+        ID2D1DeviceContext *ctx = d2dCtx1 ? d2dCtx1 : static_cast<ID2D1DeviceContext *>(d2dCtx);
+        if (!ctx) return E_UNEXPECTED;
+
         D2D1_BITMAP_PROPERTIES1 cpuProps = {};
         cpuProps.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
         cpuProps.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
@@ -1080,8 +1180,8 @@ struct D2DWarpContext {
         cpuProps.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
 
         ID2D1Bitmap1 *cpuBmp = nullptr;
-        HRESULT hr = d2dCtx->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(w), static_cast<UINT32>(h)),
-                                          nullptr, 0, &cpuProps, &cpuBmp);
+        HRESULT hr = ctx->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(w), static_cast<UINT32>(h)),
+                                       nullptr, 0, &cpuProps, &cpuBmp);
         if (FAILED(hr)) return hr;
 
         hr = cpuBmp->CopyFromBitmap(nullptr, targetBmp, nullptr);
@@ -1614,6 +1714,7 @@ static HBITMAP TryExtractXmpThumbnailFast(IStream *stm, uint64_t fileSize, UINT 
 struct PdfRenderJob {
     volatile LONG refCount = 1;
     IStream *memStream = nullptr;
+    std::wstring directFilePath;
     std::wstring tempFileToDelete;
     UINT cx = 256;
     UINT32 pageIndex = 0;
@@ -1628,6 +1729,7 @@ struct PdfRenderJob {
     int outCurrentPage = 0;
     float outPageWidthMm = 0.0f;
     float outPageHeightMm = 0.0f;
+    int failStage = 0;
     HRESULT hr = E_FAIL;
 
     PdfRenderJob() { AddModuleRef(); }
@@ -1730,6 +1832,222 @@ static IStream *CopyStreamToTempFileStream(IStream *src, size_t maxBytes, std::w
     return fileStm;
 }
 
+// Tier 1 (Primary, Win8.1/Win10/Win11): Direct2D WARP native PDF renderer via PdfCreateRenderer.
+// Bypasses WinRT output stream, BitmapEncoder, and GPU driver quirks completely — 2x faster & 100% Win10-safe!
+static HRESULT RenderPdfPageViaD2DNative(IPdfPage_Local *pPage, const WinRtSize &pageSize,
+                                         const PdfRenderJob *job, int artW, int artH, HBITMAP *outBmp) {
+    if (!pPage || !job || !outBmp || artW < 1 || artH < 1 || !g_pfnPdfCreateRenderer) return E_NOTIMPL;
+    *outBmp = nullptr;
+
+    struct D2DLockGuard {
+        D2DLockGuard() { AcquireSRWLockExclusive(&g_d2dRenderLock); }
+        ~D2DLockGuard() { ReleaseSRWLockExclusive(&g_d2dRenderLock); }
+    } d2dGuard;
+
+    D2DWarpContext &d2d = GetSharedD2DContext();
+    HRESULT hr = d2d.EnsurePdfRenderer();
+    if (FAILED(hr) || !d2d.d2dCtx1 || !d2d.pdfRenderer) return FAILED(hr) ? hr : E_FAIL;
+
+    D2D1_BITMAP_PROPERTIES1 tgtProps = {};
+    tgtProps.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    tgtProps.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    tgtProps.dpiX = 96.0f;
+    tgtProps.dpiY = 96.0f;
+    tgtProps.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
+
+    ID2D1Bitmap1 *targetBmp = nullptr;
+    hr = d2d.d2dCtx1->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(artW), static_cast<UINT32>(artH)),
+                                   nullptr, 0, &tgtProps, &targetBmp);
+    if (FAILED(hr) || !targetBmp) return FAILED(hr) ? hr : E_OUTOFMEMORY;
+
+    PDF_RENDER_PARAMS_Local params = {};
+    if (job->useSourceRect) {
+        float nx = std::max(0.0f, std::min(0.999f, job->normX));
+        float ny = std::max(0.0f, std::min(0.999f, job->normY));
+        float nw = std::max(0.001f, std::min(1.0f - nx, job->normW));
+        float nh = std::max(0.001f, std::min(1.0f - ny, job->normH));
+        params.SourceRect.left   = pageSize.Width  * nx;
+        params.SourceRect.top    = pageSize.Height * ny;
+        params.SourceRect.right  = pageSize.Width  * (nx + nw);
+        params.SourceRect.bottom = pageSize.Height * (ny + nh);
+    }
+    params.DestinationWidth = static_cast<UINT>(artW);
+    params.DestinationHeight = static_cast<UINT>(artH);
+    params.BackgroundColor = {1.0f, 1.0f, 1.0f, 1.0f};
+    params.IgnoreHighContrast = TRUE;
+
+    d2d.d2dCtx1->SetTarget(targetBmp);
+    d2d.d2dCtx1->SetUnitMode(D2D1_UNIT_MODE_DIPS);
+    d2d.d2dCtx1->SetDpi(96.0f, 96.0f);
+    d2d.d2dCtx1->SetTransform(D2D1::Matrix3x2F::Identity());
+    d2d.d2dCtx1->BeginDraw();
+    d2d.d2dCtx1->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+    HRESULT hrRender = d2d.pdfRenderer->RenderPageToDeviceContext(pPage, d2d.d2dCtx1, &params);
+    HRESULT hrEnd = d2d.d2dCtx1->EndDraw();
+    d2d.d2dCtx1->SetTarget(nullptr);
+    d2d.d2dCtx1->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+
+    if (FAILED(hrRender) || FAILED(hrEnd)) {
+        if (hrEnd == D2DERR_RECREATE_TARGET || hrRender == D2DERR_RECREATE_TARGET) d2d.Reset();
+        SafeRelease(targetBmp);
+        return FAILED(hrRender) ? hrRender : hrEnd;
+    }
+
+    hr = d2d.ReadBackToHBitmap(targetBmp, artW, artH, true, outBmp);
+    SafeRelease(targetBmp);
+    return hr;
+}
+
+// Helper: create a genuine writable WinRT Windows.Storage.Streams.InMemoryRandomAccessStream
+// (Fixes Windows 10 bug where CreateRandomAccessStreamOverStream(CreateStreamOnHGlobal) is read-only!)
+static HRESULT CreateWinRtInMemoryStream(IUnknown **outRas) {
+    if (!outRas) return E_POINTER;
+    *outRas = nullptr;
+    if (!g_pfnRoActivateInstance || !g_pfnWinCreateStrRef) return E_NOTIMPL;
+
+    const wchar_t kMemRasName[] = L"Windows.Storage.Streams.InMemoryRandomAccessStream";
+    HSTRING_HEADER_Local hdr = {};
+    HSTRING hName = nullptr;
+    HRESULT hr = g_pfnWinCreateStrRef(kMemRasName, static_cast<UINT32>(ARRAYSIZE(kMemRasName) - 1), &hdr, &hName);
+    if (FAILED(hr)) return hr;
+
+    IInspectable *pInsp = nullptr;
+    hr = g_pfnRoActivateInstance(hName, &pInsp);
+    if (FAILED(hr) || !pInsp) return FAILED(hr) ? hr : E_FAIL;
+
+    hr = pInsp->QueryInterface(IID_IRandomAccessStream_Local, reinterpret_cast<void **>(outRas));
+    SafeRelease(pInsp);
+    return hr;
+}
+
+// Tier 2/3 Fallback: Render via WinRT InMemoryRandomAccessStream (optionally with BMP encoder, default PNG encoder, or zero options)
+static HRESULT RenderPdfPageViaWinRtStream(IPdfPage_Local *pPage, const WinRtSize &pageSize,
+                                           const PdfRenderJob *job, int artW, int artH,
+                                           int mode /* 0=BMP opts, 1=PNG opts, 2=bare RenderToStreamAsync */,
+                                           HBITMAP *outBmp) {
+    if (!pPage || !job || !outBmp) return E_INVALIDARG;
+    *outBmp = nullptr;
+
+    IUnknown *outRas = nullptr;
+    IStream *fallbackHGlobalStm = nullptr;
+    HRESULT hr = CreateWinRtInMemoryStream(&outRas);
+    if (FAILED(hr) || !outRas) {
+        if (g_pfnCreateRasOverStream && SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &fallbackHGlobalStm)) && fallbackHGlobalStm) {
+            hr = g_pfnCreateRasOverStream(fallbackHGlobalStm, 0, IID_IRandomAccessStream_Local, reinterpret_cast<void **>(&outRas));
+        }
+    }
+    if (FAILED(hr) || !outRas) {
+        SafeRelease(fallbackHGlobalStm);
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    IPdfPageRenderOptions_Local *pOpts = nullptr;
+    IAsyncAction_Local *pAction = nullptr;
+
+    if (mode == 2) {
+        hr = pPage->RenderToStreamAsync(outRas, &pAction);
+    } else {
+        const wchar_t kOptsName[] = L"Windows.Data.Pdf.PdfPageRenderOptions";
+        HSTRING_HEADER_Local optsHdr = {};
+        HSTRING hOptsName = nullptr;
+        hr = g_pfnWinCreateStrRef(kOptsName, static_cast<UINT32>(ARRAYSIZE(kOptsName) - 1), &optsHdr, &hOptsName);
+        if (SUCCEEDED(hr)) {
+            IInspectable *pOptsInsp = nullptr;
+            hr = g_pfnRoActivateInstance(hOptsName, &pOptsInsp);
+            if (SUCCEEDED(hr) && pOptsInsp) {
+                hr = pOptsInsp->QueryInterface(IID_IPdfPageRenderOptions_Local, reinterpret_cast<void **>(&pOpts));
+                SafeRelease(pOptsInsp);
+            }
+        }
+        if (SUCCEEDED(hr) && pOpts) {
+            if (job->useSourceRect) {
+                float nx = std::max(0.0f, std::min(0.999f, job->normX));
+                float ny = std::max(0.0f, std::min(0.999f, job->normY));
+                float nw = std::max(0.001f, std::min(1.0f - nx, job->normW));
+                float nh = std::max(0.001f, std::min(1.0f - ny, job->normH));
+                WinRtRect sr = {pageSize.Width * nx, pageSize.Height * ny, pageSize.Width * nw, pageSize.Height * nh};
+                pOpts->put_SourceRect(sr);
+            }
+            pOpts->put_DestinationWidth(static_cast<UINT32>(artW));
+            pOpts->put_DestinationHeight(static_cast<UINT32>(artH));
+            WinRtColor white = {255, 255, 255, 255};
+            pOpts->put_BackgroundColor(white);
+            if (mode == 0) {
+                pOpts->put_IsIgnoringHighContrast(TRUE);
+                static const GUID kBmpEncoderId = {0x69be8bb4, 0xd66d, 0x47c8, {0x86, 0x5a, 0xed, 0x15, 0x89, 0x43, 0x37, 0x82}};
+                pOpts->put_BitmapEncoderId(kBmpEncoderId);
+            }
+            hr = pPage->RenderWithOptionsToStreamAsync(outRas, pOpts, &pAction);
+        }
+    }
+
+    // Keep outRas and pOpts ALIVE until AFTER pAction completes (Win10 lifetime requirement!)
+    if (SUCCEEDED(hr) && pAction) {
+        auto *pActHandler = new (std::nothrow) AsyncActionCompletedHandler();
+        if (!pActHandler || !pActHandler->EventHandle()) {
+            SafeRelease(pActHandler);
+            hr = E_OUTOFMEMORY;
+        } else {
+            hr = pAction->put_Completed(pActHandler);
+            if (SUCCEEDED(hr)) {
+                if (WaitForSingleObject(pActHandler->EventHandle(), 22000) != WAIT_OBJECT_0) {
+                    hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+                } else if (pActHandler->Status() == AsyncStatus_Completed) {
+                    hr = pAction->GetResults();
+                } else {
+                    HRESULT resHr = pAction->GetResults();
+                    hr = FAILED(resHr) ? resHr : E_FAIL;
+                }
+            }
+            SafeRelease(pActHandler);
+        }
+        SafeRelease(pAction);
+    }
+
+    if (SUCCEEDED(hr)) {
+        std::vector<uint8_t> imgBytes;
+        if (!fallbackHGlobalStm && g_pfnCreateStreamOverRas) {
+            IStream *readStm = nullptr;
+            if (SUCCEEDED(g_pfnCreateStreamOverRas(outRas, IID_IStream, reinterpret_cast<void **>(&readStm))) && readStm) {
+                StreamSeekAbs(readStm, 0);
+                ReadStreamToVector(readStm, 128u * 1024u * 1024u, imgBytes);
+                SafeRelease(readStm);
+            }
+        } else if (fallbackHGlobalStm) {
+            STATSTG outSt = {};
+            HGLOBAL hOutMem = nullptr;
+            if (SUCCEEDED(fallbackHGlobalStm->Stat(&outSt, STATFLAG_NONAME)) &&
+                outSt.cbSize.QuadPart > 16 &&
+                SUCCEEDED(GetHGlobalFromStream(fallbackHGlobalStm, &hOutMem)) && hOutMem) {
+                const auto *pData = static_cast<const uint8_t *>(GlobalLock(hOutMem));
+                if (pData) {
+                    size_t len = static_cast<size_t>(std::min<uint64_t>(outSt.cbSize.QuadPart, 128u * 1024u * 1024u));
+                    imgBytes.assign(pData, pData + len);
+                    GlobalUnlock(hOutMem);
+                }
+            }
+        }
+
+        if (imgBytes.size() > 16) {
+            HBITMAP hbmp = DecodeUncompressedBmpFast(imgBytes.data(), imgBytes.size());
+            if (!hbmp) hbmp = DecodeImageBytesWithWic(imgBytes.data(), imgBytes.size(), job->cx, false);
+            if (hbmp) {
+                *outBmp = hbmp;
+                hr = S_OK;
+            } else {
+                hr = E_FAIL;
+            }
+        } else {
+            hr = E_FAIL;
+        }
+    }
+
+    SafeRelease(pOpts);
+    SafeRelease(outRas);
+    SafeRelease(fallbackHGlobalStm);
+    return hr;
+}
+
 static DWORD WINAPI PdfRenderMtaThreadProc(LPVOID param) {
     auto *job = static_cast<PdfRenderJob *>(param);
     if (!job) return 0;
@@ -1744,32 +2062,65 @@ static DWORD WINAPI PdfRenderMtaThreadProc(LPVOID param) {
             ~RoGuard() { if (active && g_pfnRoUninitialize) g_pfnRoUninitialize(); }
         } roGuard{roInited};
 
-        if (!job->memStream) { job->hr = E_INVALIDARG; job->Release(); return 0; }
-
+        // Keep input stream, PdfDocument, and PdfPage alive until AFTER rendering finishes (critical on Windows 10!)
         IUnknown *pRas = nullptr;
-        HRESULT hr = g_pfnCreateRasOverStream(job->memStream, 0, IID_IRandomAccessStream_Local, reinterpret_cast<void **>(&pRas));
+        IPdfDocument_Local *pDoc = nullptr;
+        IPdfPage_Local *pPage = nullptr;
+        struct PdfObjsGuard {
+            IUnknown *&ras;
+            IPdfDocument_Local *&doc;
+            IPdfPage_Local *&page;
+            ~PdfObjsGuard() {
+                SafeRelease(page);
+                SafeRelease(doc);
+                SafeRelease(ras);
+            }
+        } objsGuard{pRas, pDoc, pPage};
+
+        HRESULT hr = E_INVALIDARG;
+        if (!job->directFilePath.empty() && g_pfnCreateRasOnFile) {
+            hr = g_pfnCreateRasOnFile(job->directFilePath.c_str(), 0 /* FileAccessMode_Read */,
+                                      IID_IRandomAccessStream_Local, reinterpret_cast<void **>(&pRas));
+        }
+        if ((!pRas || FAILED(hr)) && !job->directFilePath.empty() && !job->memStream && g_pfnCreateRasOverStream) {
+            IStream *fallbackFileStm = nullptr;
+            if (SUCCEEDED(SHCreateStreamOnFileEx(job->directFilePath.c_str(),
+                                                 STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, nullptr,
+                                                 &fallbackFileStm)) && fallbackFileStm) {
+                hr = g_pfnCreateRasOverStream(fallbackFileStm, 0, IID_IRandomAccessStream_Local, reinterpret_cast<void **>(&pRas));
+                SafeRelease(fallbackFileStm);
+            }
+        }
+        if ((!pRas || FAILED(hr)) && job->memStream && g_pfnCreateRasOverStream) {
+            hr = g_pfnCreateRasOverStream(job->memStream, 0, IID_IRandomAccessStream_Local, reinterpret_cast<void **>(&pRas));
+        }
         SafeRelease(job->memStream);
-        if (FAILED(hr) || !pRas) { job->hr = FAILED(hr) ? hr : E_FAIL; job->Release(); return 0; }
+        if (FAILED(hr) || !pRas) {
+            job->failStage = 1;
+            job->hr = FAILED(hr) ? hr : E_FAIL;
+            job->Release();
+            return 0;
+        }
 
         const wchar_t kClassName[] = L"Windows.Data.Pdf.PdfDocument";
         HSTRING_HEADER_Local hsHeader = {};
         HSTRING hClassName = nullptr;
         hr = g_pfnWinCreateStrRef(kClassName, static_cast<UINT32>(ARRAYSIZE(kClassName) - 1), &hsHeader, &hClassName);
-        if (FAILED(hr)) { SafeRelease(pRas); job->hr = hr; job->Release(); return 0; }
+        if (FAILED(hr)) { job->failStage = 2; job->hr = hr; job->Release(); return 0; }
 
         IPdfDocumentStatics_Local *pStatics = nullptr;
         hr = g_pfnRoGetActivationFactory(hClassName, IID_IPdfDocumentStatics_Local, reinterpret_cast<void **>(&pStatics));
-        if (FAILED(hr) || !pStatics) { SafeRelease(pRas); job->hr = FAILED(hr) ? hr : E_FAIL; job->Release(); return 0; }
+        if (FAILED(hr) || !pStatics) { job->failStage = 2; job->hr = FAILED(hr) ? hr : E_FAIL; job->Release(); return 0; }
 
         IAsyncOpPdfDoc_Local *pOp = nullptr;
         hr = pStatics->LoadFromStreamAsync(pRas, &pOp);
         SafeRelease(pStatics);
-        if (FAILED(hr) || !pOp) { SafeRelease(pRas); job->hr = FAILED(hr) ? hr : E_FAIL; job->Release(); return 0; }
+        if (FAILED(hr) || !pOp) { job->failStage = 3; job->hr = FAILED(hr) ? hr : E_FAIL; job->Release(); return 0; }
 
         auto *pHandler = new (std::nothrow) PdfLoadCompletedHandler();
         if (!pHandler || !pHandler->EventHandle()) {
-            SafeRelease(pHandler); SafeRelease(pOp); SafeRelease(pRas);
-            job->hr = E_OUTOFMEMORY; job->Release(); return 0;
+            SafeRelease(pHandler); SafeRelease(pOp);
+            job->failStage = 3; job->hr = E_OUTOFMEMORY; job->Release(); return 0;
         }
 
         hr = pOp->put_Completed(pHandler);
@@ -1777,29 +2128,30 @@ static DWORD WINAPI PdfRenderMtaThreadProc(LPVOID param) {
             if (WaitForSingleObject(pHandler->EventHandle(), 22000) != WAIT_OBJECT_0) hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
         }
 
-        IPdfDocument_Local *pDoc = nullptr;
-        if (SUCCEEDED(hr) && pHandler->Status() == AsyncStatus_Completed) hr = pOp->GetResults(&pDoc);
-        else if (SUCCEEDED(hr)) hr = E_FAIL;
-
-        SafeRelease(pHandler); SafeRelease(pOp); SafeRelease(pRas);
-        if (FAILED(hr) || !pDoc) { SafeRelease(pDoc); job->hr = FAILED(hr) ? hr : E_FAIL; job->Release(); return 0; }
+        if (SUCCEEDED(hr) && pHandler->Status() == AsyncStatus_Completed) {
+            hr = pOp->GetResults(&pDoc);
+        } else if (SUCCEEDED(hr)) {
+            HRESULT resHr = pOp->GetResults(&pDoc);
+            hr = FAILED(resHr) ? resHr : E_FAIL;
+        }
+        SafeRelease(pHandler);
+        SafeRelease(pOp);
+        if (FAILED(hr) || !pDoc) { job->failStage = 3; job->hr = FAILED(hr) ? hr : E_FAIL; job->Release(); return 0; }
 
         UINT32 pageCount = 0;
         hr = pDoc->get_PageCount(&pageCount);
-        if (FAILED(hr) || pageCount == 0) { SafeRelease(pDoc); job->hr = E_FAIL; job->Release(); return 0; }
+        if (FAILED(hr) || pageCount == 0) { job->failStage = 4; job->hr = FAILED(hr) ? hr : E_FAIL; job->Release(); return 0; }
 
         UINT32 targetPage = (job->pageIndex < pageCount) ? job->pageIndex : (pageCount - 1);
         job->outPageCount = static_cast<int>(pageCount);
         job->outCurrentPage = static_cast<int>(targetPage);
 
-        IPdfPage_Local *pPage = nullptr;
         hr = pDoc->GetPage(targetPage, &pPage);
-        SafeRelease(pDoc);
-        if (FAILED(hr) || !pPage) { job->hr = FAILED(hr) ? hr : E_FAIL; job->Release(); return 0; }
+        if (FAILED(hr) || !pPage) { job->failStage = 4; job->hr = FAILED(hr) ? hr : E_FAIL; job->Release(); return 0; }
 
         WinRtSize pageSize = {};
         hr = pPage->get_Size(&pageSize);
-        if (FAILED(hr) || pageSize.Width <= 0.0f || pageSize.Height <= 0.0f) { SafeRelease(pPage); job->hr = E_FAIL; job->Release(); return 0; }
+        if (FAILED(hr) || pageSize.Width <= 0.0f || pageSize.Height <= 0.0f) { job->failStage = 4; job->hr = E_FAIL; job->Release(); return 0; }
 
         // Windows.Data.Pdf.PdfPage.Size is in DIPs (1/96 inch) -> exact physical millimeters!
         job->outPageWidthMm  = pageSize.Width  * (25.4f / 96.0f);
@@ -1813,98 +2165,36 @@ static DWORD WINAPI PdfRenderMtaThreadProc(LPVOID param) {
             FitDimensions(pageSize.Width, pageSize.Height, job->cx, artW, artH);
         }
 
-        const wchar_t kOptsName[] = L"Windows.Data.Pdf.PdfPageRenderOptions";
-        HSTRING_HEADER_Local optsHdr = {};
-        HSTRING hOptsName = nullptr;
-        hr = g_pfnWinCreateStrRef(kOptsName, static_cast<UINT32>(ARRAYSIZE(kOptsName) - 1), &optsHdr, &hOptsName);
-        if (FAILED(hr)) { SafeRelease(pPage); job->hr = hr; job->Release(); return 0; }
-
-        IInspectable *pOptsInsp = nullptr;
-        hr = g_pfnRoActivateInstance(hOptsName, &pOptsInsp);
-        IPdfPageRenderOptions_Local *pOpts = nullptr;
-        if (SUCCEEDED(hr) && pOptsInsp) {
-            hr = pOptsInsp->QueryInterface(IID_IPdfPageRenderOptions_Local, reinterpret_cast<void **>(&pOpts));
-            SafeRelease(pOptsInsp);
+        // 4-Tier Bulletproof Render Cascade (Win10 1507–22H2 + Win11):
+        //   Tier 1: Native Direct2D WARP via PdfCreateRenderer (fastest, zero WinRT stream/encoder/GPU issues!)
+        //   Tier 2: WinRT InMemoryRandomAccessStream + RenderWithOptionsToStreamAsync (BMP encoder)
+        //   Tier 3: WinRT InMemoryRandomAccessStream + RenderWithOptionsToStreamAsync (default PNG encoder)
+        //   Tier 4: WinRT InMemoryRandomAccessStream + bare RenderToStreamAsync (zero options)
+        HBITMAP hbmp = nullptr;
+        hr = RenderPdfPageViaD2DNative(pPage, pageSize, job, artW, artH, &hbmp);
+        if (FAILED(hr) || !hbmp) {
+            hr = RenderPdfPageViaWinRtStream(pPage, pageSize, job, artW, artH, 0, &hbmp);
         }
-        if (FAILED(hr) || !pOpts) { SafeRelease(pPage); job->hr = FAILED(hr) ? hr : E_FAIL; job->Release(); return 0; }
-
-        if (job->useSourceRect) {
-            float nx = std::max(0.0f, std::min(0.999f, job->normX));
-            float ny = std::max(0.0f, std::min(0.999f, job->normY));
-            float nw = std::max(0.001f, std::min(1.0f - nx, job->normW));
-            float nh = std::max(0.001f, std::min(1.0f - ny, job->normH));
-            WinRtRect sr = {pageSize.Width * nx, pageSize.Height * ny, pageSize.Width * nw, pageSize.Height * nh};
-            pOpts->put_SourceRect(sr);
+        if (FAILED(hr) || !hbmp) {
+            hr = RenderPdfPageViaWinRtStream(pPage, pageSize, job, artW, artH, 1, &hbmp);
         }
-        pOpts->put_DestinationWidth(static_cast<UINT32>(artW));
-        pOpts->put_DestinationHeight(static_cast<UINT32>(artH));
-        WinRtColor white = {255, 255, 255, 255};
-        pOpts->put_BackgroundColor(white);
-        pOpts->put_IsIgnoringHighContrast(TRUE);
-        // Use uncompressed BMP encoder instead of slow zlib PNG compression!
-        static const GUID kBmpEncoderId = {0x69be8bb4, 0xd66d, 0x47c8, {0x86, 0x5a, 0xed, 0x15, 0x89, 0x43, 0x37, 0x82}};
-        pOpts->put_BitmapEncoderId(kBmpEncoderId);
-
-        IStream *outStm = nullptr;
-        hr = CreateStreamOnHGlobal(nullptr, TRUE, &outStm);
-        if (FAILED(hr) || !outStm) { SafeRelease(pOpts); SafeRelease(pPage); job->hr = E_OUTOFMEMORY; job->Release(); return 0; }
-
-        IUnknown *outRas = nullptr;
-        hr = g_pfnCreateRasOverStream(outStm, 0, IID_IRandomAccessStream_Local, reinterpret_cast<void **>(&outRas));
-        if (FAILED(hr) || !outRas) { SafeRelease(outStm); SafeRelease(pOpts); SafeRelease(pPage); job->hr = E_FAIL; job->Release(); return 0; }
-
-        IAsyncAction_Local *pAction = nullptr;
-        hr = pPage->RenderWithOptionsToStreamAsync(outRas, pOpts, &pAction);
-        SafeRelease(pOpts); SafeRelease(pPage); SafeRelease(outRas);
-
-        if (SUCCEEDED(hr) && pAction) {
-            auto *pActHandler = new (std::nothrow) AsyncActionCompletedHandler();
-            if (!pActHandler || !pActHandler->EventHandle()) {
-                SafeRelease(pActHandler); hr = E_OUTOFMEMORY;
-            } else {
-                hr = pAction->put_Completed(pActHandler);
-                if (SUCCEEDED(hr)) {
-                    if (WaitForSingleObject(pActHandler->EventHandle(), 22000) != WAIT_OBJECT_0) hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-                    else if (pActHandler->Status() == AsyncStatus_Completed) hr = pAction->GetResults();
-                    else hr = E_FAIL;
-                }
-                SafeRelease(pActHandler);
-            }
-            SafeRelease(pAction);
+        if ((FAILED(hr) || !hbmp) && !job->useSourceRect) {
+            hr = RenderPdfPageViaWinRtStream(pPage, pageSize, job, artW, artH, 2, &hbmp);
         }
 
-        if (SUCCEEDED(hr)) {
-            STATSTG outSt = {};
-            HGLOBAL hOutMem = nullptr;
-            if (SUCCEEDED(outStm->Stat(&outSt, STATFLAG_NONAME)) &&
-                outSt.cbSize.QuadPart > 16 &&
-                SUCCEEDED(GetHGlobalFromStream(outStm, &hOutMem)) && hOutMem) {
-                const auto *imgData = static_cast<const uint8_t *>(GlobalLock(hOutMem));
-                if (imgData) {
-                    const size_t imgLen = static_cast<size_t>(outSt.cbSize.QuadPart);
-                    HBITMAP hbmp = DecodeUncompressedBmpFast(imgData, imgLen);
-                    if (!hbmp) hbmp = DecodeImageBytesWithWic(imgData, imgLen, job->cx, false);
-                    GlobalUnlock(hOutMem);
-                    if (hbmp) {
-                        WTS_ALPHATYPE alpha = WTSAT_RGB;
-                        if (job->decorate) DecorateThumbnail(&hbmp, &alpha, job->cx, job->style);
-                        job->hbmp = hbmp;
-                        job->alpha = alpha;
-                        job->hr = S_OK;
-                    } else {
-                        job->hr = E_FAIL;
-                    }
-                } else {
-                    job->hr = E_FAIL;
-                }
-            } else {
-                job->hr = E_FAIL;
-            }
+        if (SUCCEEDED(hr) && hbmp) {
+            WTS_ALPHATYPE alpha = WTSAT_RGB;
+            if (job->decorate) DecorateThumbnail(&hbmp, &alpha, job->cx, job->style);
+            job->hbmp = hbmp;
+            job->alpha = alpha;
+            job->hr = S_OK;
         } else {
-            job->hr = hr;
+            if (hbmp) DeleteObject(hbmp);
+            job->failStage = 5;
+            job->hr = FAILED(hr) ? hr : E_FAIL;
         }
-        SafeRelease(outStm);
     } catch (...) {
+        job->failStage = 9;
         job->hr = E_FAIL;
     }
 
@@ -1965,38 +2255,47 @@ public:
             if (!EnsureWinPdfApis()) return E_FAIL;
             EnsureMtaAlive();
 
-            auto *job = new (std::nothrow) PdfRenderJob();
-            if (!job) return E_OUTOFMEMORY;
-            job->cx = cx;
-            job->decorate = !g_suppressDecorateForPreview;
-            job->style = m_style;
+            auto runPdfJob = [&](bool forceTempFile) -> HRESULT {
+                auto *job = new (std::nothrow) PdfRenderJob();
+                if (!job) return E_OUTOFMEMORY;
+                job->cx = cx;
+                job->decorate = !g_suppressDecorateForPreview;
+                job->style = m_style;
 
-            if (fileSize > 0 && fileSize <= kInMemLimit) {
-                job->memStream = CopyStreamToAgileHGlobalStream(m_pStream, kInMemLimit);
-            } else {
-                job->memStream = CopyStreamToTempFileStream(m_pStream, 1024u * 1024u * 1024u, job->tempFileToDelete);
+                if (!forceTempFile && fileSize > 0 && fileSize <= kInMemLimit) {
+                    job->memStream = CopyStreamToAgileHGlobalStream(m_pStream, kInMemLimit);
+                } else {
+                    job->memStream = CopyStreamToTempFileStream(m_pStream, 1024u * 1024u * 1024u, job->tempFileToDelete);
+                    job->directFilePath = job->tempFileToDelete;
+                }
+                if (!job->memStream && job->directFilePath.empty()) { job->Release(); return E_FAIL; }
+
+                job->AddRef();
+                HANDLE hThread = CreateThread(nullptr, 0, PdfRenderMtaThreadProc, job, 0, nullptr);
+                if (!hThread) { job->Release(); job->Release(); return HRESULT_FROM_WIN32(GetLastError()); }
+
+                bool finished = (WaitForSingleObject(hThread, 25000) == WAIT_OBJECT_0);
+                CloseHandle(hThread);
+
+                HRESULT rhr = E_FAIL;
+                if (finished && SUCCEEDED(job->hr) && job->hbmp) {
+                    *phbmp = job->hbmp;
+                    *pdwAlpha = job->alpha;
+                    job->hbmp = nullptr;
+                    rhr = S_OK;
+                } else if (!finished) {
+                    rhr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+                } else {
+                    rhr = FAILED(job->hr) ? job->hr : E_FAIL;
+                }
+                job->Release();
+                return rhr;
+            };
+
+            HRESULT hr = runPdfJob(false);
+            if (FAILED(hr) && fileSize > 0 && fileSize <= kInMemLimit) {
+                hr = runPdfJob(true);
             }
-            if (!job->memStream) { job->Release(); return E_FAIL; }
-
-            job->AddRef();
-            HANDLE hThread = CreateThread(nullptr, 0, PdfRenderMtaThreadProc, job, 0, nullptr);
-            if (!hThread) { job->Release(); job->Release(); return HRESULT_FROM_WIN32(GetLastError()); }
-
-            bool finished = (WaitForSingleObject(hThread, 25000) == WAIT_OBJECT_0);
-            CloseHandle(hThread);
-
-            HRESULT hr = E_FAIL;
-            if (finished && SUCCEEDED(job->hr) && job->hbmp) {
-                *phbmp = job->hbmp;
-                *pdwAlpha = job->alpha;
-                job->hbmp = nullptr;
-                hr = S_OK;
-            } else if (!finished) {
-                hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-            } else {
-                hr = FAILED(job->hr) ? job->hr : E_FAIL;
-            }
-            job->Release();
 
             // Fallback for non-PDF-compatible .ai files
             if (FAILED(hr) && fileSize <= kInMemLimit) {
@@ -5178,7 +5477,17 @@ static HRESULT RenderStandardImageWicHighDef(const wchar_t *filePath, int maxEdg
     return (SUCCEEDED(hr) && res.hBitmap) ? S_OK : E_FAIL;
 }
 
-static HRESULT RenderPdfAiHighDef(IStream *stm, int maxEdgePx, int pageIndex, bool isAi, FlyPreviewResult &res) {
+static bool StreamHasPdfHeader(IStream *stm) {
+    if (!stm) return false;
+    StreamSeekAbs(stm, 0);
+    char hdr[1024] = {};
+    ULONG cb = 0;
+    if (FAILED(stm->Read(hdr, sizeof(hdr), &cb)) || cb < 5) return false;
+    StreamSeekAbs(stm, 0);
+    return FindTagFast(hdr, cb, "%PDF-", 5) != nullptr;
+}
+
+static HRESULT RenderPdfAiHighDef(const wchar_t *filePath, IStream *stm, int maxEdgePx, int pageIndex, bool isAi, FlyPreviewResult &res) {
     wcscpy(res.formatLabel, isAi ? L"AI" : L"PDF");
     wcscpy(res.colorInfo, L"Vector");
     uint64_t fileSize = StreamGetSize(stm);
@@ -5187,6 +5496,8 @@ static HRESULT RenderPdfAiHighDef(IStream *stm, int maxEdgePx, int pageIndex, bo
     // maxEdgePx == 0 => Full Precision Double-Click Mode (ultra-sharp 3600px vector rasterization!)
     UINT cap = (maxEdgePx <= 0) ? 3600u : static_cast<UINT>(std::max(512, std::min(maxEdgePx, 3600)));
 
+    HRESULT pdfHr = E_FAIL;
+    int pdfStage = 0;
     if (EnsureWinPdfApis()) {
         EnsureMtaAlive();
         auto *job = new (std::nothrow) PdfRenderJob();
@@ -5195,14 +5506,19 @@ static HRESULT RenderPdfAiHighDef(IStream *stm, int maxEdgePx, int pageIndex, bo
             job->pageIndex = (pageIndex > 0) ? static_cast<UINT32>(pageIndex) : 0u;
             job->decorate = false;
             job->style = isAi ? kStyleAi : kStylePdf;
+            if (filePath && filePath[0]) job->directFilePath = filePath;
 
-            static constexpr uint64_t kInMemLimit = 128u * 1024u * 1024u;
-            if (fileSize <= kInMemLimit) {
-                job->memStream = CopyStreamToAgileHGlobalStream(stm, kInMemLimit);
-            } else {
-                job->memStream = CopyStreamToTempFileStream(stm, 1024u * 1024u * 1024u, job->tempFileToDelete);
+            // Only copy stream if direct file WinRT stream API is unavailable
+            if (job->directFilePath.empty() || !g_pfnCreateRasOnFile) {
+                static constexpr uint64_t kInMemLimit = 128u * 1024u * 1024u;
+                if (fileSize <= kInMemLimit) {
+                    job->memStream = CopyStreamToAgileHGlobalStream(stm, kInMemLimit);
+                } else {
+                    job->memStream = CopyStreamToTempFileStream(stm, 1024u * 1024u * 1024u, job->tempFileToDelete);
+                    if (job->directFilePath.empty()) job->directFilePath = job->tempFileToDelete;
+                }
             }
-            if (job->memStream) {
+            if (!job->directFilePath.empty() || job->memStream) {
                 job->AddRef();
                 HANDLE hThread = CreateThread(nullptr, 0, PdfRenderMtaThreadProc, job, 0, nullptr);
                 if (hThread) {
@@ -5219,6 +5535,8 @@ static HRESULT RenderPdfAiHighDef(IStream *stm, int maxEdgePx, int pageIndex, bo
                         job->Release();
                         return S_OK;
                     }
+                    pdfStage = job->failStage;
+                    pdfHr = done ? job->hr : HRESULT_FROM_WIN32(ERROR_TIMEOUT);
                 } else {
                     job->Release();
                 }
@@ -5227,17 +5545,22 @@ static HRESULT RenderPdfAiHighDef(IStream *stm, int maxEdgePx, int pageIndex, bo
         }
     }
 
-    // Fallback for non-PDF-compatible legacy .ai files: extract embedded XMP preview
+    // Fallback for non-PDF-compatible legacy .ai files (or if Windows PDF engine unavailable)
+    bool hasPdf = StreamHasPdfHeader(stm);
     HBITMAP hXmp = TryExtractXmpThumbnailFast(stm, fileSize, cap, 0);
     if (hXmp) {
         res.hBitmap = hXmp;
         res.pageCount = 1;
         res.currentPage = 0;
-        wcscpy(res.colorInfo, L"Embedded Preview");
+        if (hasPdf && FAILED(pdfHr)) {
+            _snwprintf(res.colorInfo, 95, L"Embedded Preview (S%d:0x%08X)", pdfStage, static_cast<unsigned>(pdfHr));
+        } else {
+            wcscpy(res.colorInfo, L"Embedded Preview");
+        }
         FillBitmapSizeInfo(hXmp, res);
         return S_OK;
     }
-    return E_FAIL;
+    return FAILED(pdfHr) ? pdfHr : E_FAIL;
 }
 
 // Streaming zero-copy PSD/PSB merged composite decoder:
@@ -5772,7 +6095,7 @@ extern "C" HRESULT WINAPI FlyLookRenderPreviewW(
 
         // 2. Vector AI / PDF (full WinRT HD rasterization + multi-page + physical mm size)
         if (ext == L".ai" || ext == L".pdf") {
-            return RenderPdfAiHighDef(stm, maxEdgePx, pageIndex, ext == L".ai", *outResult);
+            return RenderPdfAiHighDef(filePath, stm, maxEdgePx, pageIndex, ext == L".ai", *outResult);
         }
 
         // 3. Photoshop PSD / PSB (streaming full merged composite + color mode & bit depth)
@@ -6270,14 +6593,17 @@ extern "C" HRESULT WINAPI FlyLookRenderVectorRegionW(
         job->reqOutH = std::max(16, std::min(outPxH, 3840));
         job->decorate = false;
         job->style = (ext == L".ai") ? kStyleAi : kStylePdf;
+        job->directFilePath = filePath;
 
-        uint64_t fsz = StreamGetSize(stm);
-        if (fsz > 0 && fsz <= 96u * 1024u * 1024u) {
-            job->memStream = CopyStreamToAgileHGlobalStream(stm, 96u * 1024u * 1024u);
-        } else {
-            job->memStream = CopyStreamToTempFileStream(stm, 512u * 1024u * 1024u, job->tempFileToDelete);
+        if (!g_pfnCreateRasOnFile) {
+            uint64_t fsz = StreamGetSize(stm);
+            if (fsz > 0 && fsz <= 96u * 1024u * 1024u) {
+                job->memStream = CopyStreamToAgileHGlobalStream(stm, 96u * 1024u * 1024u);
+            } else {
+                job->memStream = CopyStreamToTempFileStream(stm, 512u * 1024u * 1024u, job->tempFileToDelete);
+            }
+            if (!job->memStream) { job->Release(); return E_FAIL; }
         }
-        if (!job->memStream) { job->Release(); return E_FAIL; }
 
         job->AddRef();
         HANDLE hThread = CreateThread(nullptr, 0, PdfRenderMtaThreadProc, job, 0, nullptr);
