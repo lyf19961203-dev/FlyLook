@@ -2,6 +2,13 @@
 
 All notable changes to **FlyLook** will be documented in this file.
 
+## [v1.7.0] - 2026-12-18
+
+### Added
+- **Zero-OS-Modification Stripped Win10 / LTSC Support (Dual-Layer PDF Engine)**:
+  - **Layer 1 (`DllGetActivationFactory` Direct Bypass)**: Directly invokes `Windows.Data.Pdf.dll!DllGetActivationFactory` when WinRT `RoGetActivationFactory` fails with `0x80040154` (`REGDB_E_CLASSNOTREG`).
+  - **Layer 2 (On-Demand Standalone Google PDFium Fallback)**: Dynamically loads Apache-2.0 `pdfium.dll` from `%LocalAppData%\FlyLook\` (keeping the main portable ZIP ~485 KB for standard Windows 10/11 PCs). When a stripped Windows 10 / LTSC lacks `Windows.Data.Pdf`, FlyLook automatically downloads `pdfium-win64.zip` (~3.8 MB) once in the background from the same-origin Pages CDN, installs it locally without UAC or OS changes, and immediately reloads the active `.ai`/`.pdf` in crisp vector quality — supporting Explorer thumbnails, multi-page sidebar/overview, CMYK ICC color correction, and 1600% lossless vector zoom.
+
 ## [v1.6.1] - 2026-12-18
 
 ### Added

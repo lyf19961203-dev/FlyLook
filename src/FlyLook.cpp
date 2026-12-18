@@ -242,6 +242,7 @@ typedef HRESULT (WINAPI *PFN_CreateRandomAccessStreamOverStream)(IStream *stream
 typedef HRESULT (WINAPI *PFN_CreateRandomAccessStreamOnFile)(PCWSTR filePath, DWORD accessMode, REFIID riid, void **ppv);
 typedef HRESULT (WINAPI *PFN_CreateStreamOverRandomAccessStream)(IUnknown *randomAccessStream, REFIID riid, void **ppv);
 typedef HRESULT (WINAPI *PFN_PdfCreateRenderer)(IDXGIDevice *pDevice, IPdfRendererNative_Local **ppRenderer);
+typedef HRESULT (WINAPI *PFN_DllGetActivationFactory)(HSTRING activatableClassId, IInspectable **factory);
 typedef HRESULT (WINAPI *PFN_RoInitialize)(int initType);
 typedef void    (WINAPI *PFN_RoUninitialize)(void);
 typedef HRESULT (WINAPI *PFN_RoGetActivationFactory)(HSTRING activatableClassId, REFIID iid, void **factory);
@@ -268,6 +269,7 @@ static PFN_CreateRandomAccessStreamOverStream g_pfnCreateRasOverStream = nullptr
 static PFN_CreateRandomAccessStreamOnFile g_pfnCreateRasOnFile = nullptr;
 static PFN_CreateStreamOverRandomAccessStream g_pfnCreateStreamOverRas = nullptr;
 static PFN_PdfCreateRenderer g_pfnPdfCreateRenderer = nullptr;
+static PFN_DllGetActivationFactory g_pfnWinPdfGetActivationFactory = nullptr;
 static PFN_RoInitialize g_pfnRoInitialize = nullptr;
 static PFN_RoUninitialize g_pfnRoUninitialize = nullptr;
 static PFN_RoGetActivationFactory g_pfnRoGetActivationFactory = nullptr;
@@ -406,6 +408,8 @@ static bool EnsureWinPdfApis() {
         if (g_hModWinPdf) {
             g_pfnPdfCreateRenderer = reinterpret_cast<PFN_PdfCreateRenderer>(
                 GetProcAddress(g_hModWinPdf, "PdfCreateRenderer"));
+            g_pfnWinPdfGetActivationFactory = reinterpret_cast<PFN_DllGetActivationFactory>(
+                GetProcAddress(g_hModWinPdf, "DllGetActivationFactory"));
         }
     }
     bool hasStreamApi = (g_pfnCreateRasOnFile != nullptr || g_pfnCreateRasOverStream != nullptr);
@@ -2111,6 +2115,15 @@ static DWORD WINAPI PdfRenderMtaThreadProc(LPVOID param) {
 
         IPdfDocumentStatics_Local *pStatics = nullptr;
         hr = g_pfnRoGetActivationFactory(hClassName, IID_IPdfDocumentStatics_Local, reinterpret_cast<void **>(&pStatics));
+        // Layer 1 bypass for stripped Windows 10 where WinRT registry was removed but Windows.Data.Pdf.dll still exists:
+        if ((FAILED(hr) || !pStatics) && g_pfnWinPdfGetActivationFactory) {
+            IInspectable *pFact = nullptr;
+            HRESULT hrDirect = g_pfnWinPdfGetActivationFactory(hClassName, &pFact);
+            if (SUCCEEDED(hrDirect) && pFact) {
+                hr = pFact->QueryInterface(IID_IPdfDocumentStatics_Local, reinterpret_cast<void **>(&pStatics));
+                SafeRelease(pFact);
+            }
+        }
         if (FAILED(hr) || !pStatics) { job->failStage = 2; job->hr = FAILED(hr) ? hr : E_FAIL; job->Release(); return 0; }
 
         IAsyncOpPdfDoc_Local *pOp = nullptr;
@@ -2203,6 +2216,224 @@ static DWORD WINAPI PdfRenderMtaThreadProc(LPVOID param) {
     return 0;
 }
 
+// ============================================================================
+// Layer 2 Standalone Vector Engine: Dynamic Google PDFium (pdfium.dll, Apache-2.0)
+// Zero-dependency on-demand fallback for stripped Windows 10 / LTSC editions where
+// Windows.Data.Pdf.dll was removed from the OS (0x80040154).
+// ============================================================================
+
+struct FPDF_FILEACCESS_Local {
+    unsigned long m_FileLen;
+    int (*m_GetBlock)(void *param, unsigned long position, unsigned char *pBuf, unsigned long size);
+    void *m_Param;
+};
+
+struct PdfiumBindings {
+    HMODULE hMod = nullptr;
+    bool initialized = false;
+    void (*InitLibrary)(void) = nullptr;
+    void *(*LoadCustomDocument)(FPDF_FILEACCESS_Local *pFileAccess, const char *password) = nullptr;
+    void (*CloseDocument)(void *doc) = nullptr;
+    int (*GetPageCount)(void *doc) = nullptr;
+    void *(*LoadPage)(void *doc, int pageIndex) = nullptr;
+    void (*ClosePage)(void *page) = nullptr;
+    float (*GetPageWidthF)(void *page) = nullptr;
+    float (*GetPageHeightF)(void *page) = nullptr;
+    void *(*BitmapCreateEx)(int width, int height, int format, void *firstScan, int stride) = nullptr;
+    void (*BitmapFillRect)(void *bitmap, int left, int top, int width, int height, unsigned long color) = nullptr;
+    void (*RenderPageBitmap)(void *bitmap, void *page, int startX, int startY, int sizeX, int sizeY, int rotate, int flags) = nullptr;
+    void (*BitmapDestroy)(void *bitmap) = nullptr;
+};
+
+static SRWLOCK g_pdfiumLock = SRWLOCK_INIT;
+static PdfiumBindings g_pdfium;
+
+static std::wstring GetSelfModuleDirW() {
+    HMODULE hSelf = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&GetSelfModuleDirW), &hSelf) || !hSelf) {
+        return L"";
+    }
+    wchar_t path[MAX_PATH * 2] = {};
+    DWORD n = GetModuleFileNameW(hSelf, path, ARRAYSIZE(path));
+    if (n == 0 || n >= ARRAYSIZE(path)) return L"";
+    std::wstring s(path, n);
+    size_t sl = s.find_last_of(L"\\/");
+    return (sl != std::wstring::npos) ? s.substr(0, sl) : L"";
+}
+
+// Lazy-loads pdfium.dll on demand (retries cleanly if previously absent so live background download works immediately!)
+static bool EnsurePdfiumLoadedLocked() {
+    if (g_pdfium.initialized && g_pdfium.hMod) return true;
+
+    std::vector<std::wstring> candidates;
+    std::wstring selfDir = GetSelfModuleDirW();
+    if (!selfDir.empty()) candidates.push_back(selfDir + L"\\pdfium.dll");
+    wchar_t localApp[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", localApp, MAX_PATH) > 0 && localApp[0] != 0) {
+        candidates.push_back(std::wstring(localApp) + L"\\FlyLook\\pdfium.dll");
+    }
+
+    HMODULE hm = nullptr;
+    for (const auto &p : candidates) {
+        DWORD attr = GetFileAttributesW(p.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            hm = LoadLibraryW(p.c_str());
+            if (hm) break;
+        }
+    }
+    if (!hm) return false;
+
+    PdfiumBindings b = {};
+    b.hMod = hm;
+    b.InitLibrary        = reinterpret_cast<decltype(b.InitLibrary)>(GetProcAddress(hm, "FPDF_InitLibrary"));
+    b.LoadCustomDocument = reinterpret_cast<decltype(b.LoadCustomDocument)>(GetProcAddress(hm, "FPDF_LoadCustomDocument"));
+    b.CloseDocument      = reinterpret_cast<decltype(b.CloseDocument)>(GetProcAddress(hm, "FPDF_CloseDocument"));
+    b.GetPageCount       = reinterpret_cast<decltype(b.GetPageCount)>(GetProcAddress(hm, "FPDF_GetPageCount"));
+    b.LoadPage           = reinterpret_cast<decltype(b.LoadPage)>(GetProcAddress(hm, "FPDF_LoadPage"));
+    b.ClosePage          = reinterpret_cast<decltype(b.ClosePage)>(GetProcAddress(hm, "FPDF_ClosePage"));
+    b.GetPageWidthF      = reinterpret_cast<decltype(b.GetPageWidthF)>(GetProcAddress(hm, "FPDF_GetPageWidthF"));
+    b.GetPageHeightF     = reinterpret_cast<decltype(b.GetPageHeightF)>(GetProcAddress(hm, "FPDF_GetPageHeightF"));
+    b.BitmapCreateEx     = reinterpret_cast<decltype(b.BitmapCreateEx)>(GetProcAddress(hm, "FPDFBitmap_CreateEx"));
+    b.BitmapFillRect     = reinterpret_cast<decltype(b.BitmapFillRect)>(GetProcAddress(hm, "FPDFBitmap_FillRect"));
+    b.RenderPageBitmap   = reinterpret_cast<decltype(b.RenderPageBitmap)>(GetProcAddress(hm, "FPDF_RenderPageBitmap"));
+    b.BitmapDestroy      = reinterpret_cast<decltype(b.BitmapDestroy)>(GetProcAddress(hm, "FPDFBitmap_Destroy"));
+
+    if (!b.InitLibrary || !b.LoadCustomDocument || !b.CloseDocument || !b.GetPageCount ||
+        !b.LoadPage || !b.ClosePage || !b.GetPageWidthF || !b.GetPageHeightF ||
+        !b.BitmapCreateEx || !b.BitmapFillRect || !b.RenderPageBitmap || !b.BitmapDestroy) {
+        FreeLibrary(hm);
+        return false;
+    }
+
+    b.InitLibrary();
+    b.initialized = true;
+    g_pdfium = b;
+    return true;
+}
+
+static int PdfiumStreamGetBlock(void *param, unsigned long position, unsigned char *pBuf, unsigned long size) {
+    auto *stm = static_cast<IStream *>(param);
+    if (!stm || !pBuf || size == 0) return 0;
+    if (!StreamSeekAbs(stm, position)) return 0;
+    return StreamReadExact(stm, pBuf, size) ? 1 : 0;
+}
+
+static bool ShouldForcePdfiumForTesting() {
+    wchar_t v[8] = {};
+    return (GetEnvironmentVariableW(L"FLYLOOK_FORCE_PDFIUM", v, 8) > 0 && v[0] == L'1');
+}
+
+static HRESULT RenderPdfStreamViaPdfium(IStream *stm, UINT cx, int pageIndex,
+                                        bool useSourceRect, float normX, float normY, float normW, float normH,
+                                        int reqOutW, int reqOutH,
+                                        HBITMAP *outBmp, int *outPageCount, int *outCurrentPage,
+                                        float *outWidthMm, float *outHeightMm) {
+    if (!stm || !outBmp) return E_INVALIDARG;
+    *outBmp = nullptr;
+
+    uint64_t fsz = StreamGetSize(stm);
+    if (fsz < 32 || fsz > 0x7FFFFFFFull) return E_FAIL;
+
+    struct PdfiumLockGuard {
+        PdfiumLockGuard() { AcquireSRWLockExclusive(&g_pdfiumLock); }
+        ~PdfiumLockGuard() { ReleaseSRWLockExclusive(&g_pdfiumLock); }
+    } lockGuard;
+
+    if (!EnsurePdfiumLoadedLocked()) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+
+    FPDF_FILEACCESS_Local fa = {};
+    fa.m_FileLen = static_cast<unsigned long>(fsz);
+    fa.m_GetBlock = PdfiumStreamGetBlock;
+    fa.m_Param = stm;
+
+    void *doc = g_pdfium.LoadCustomDocument(&fa, nullptr);
+    if (!doc) return E_FAIL;
+
+    int pageCount = g_pdfium.GetPageCount(doc);
+    if (pageCount <= 0) { g_pdfium.CloseDocument(doc); return E_FAIL; }
+
+    int targetPage = std::max(0, std::min(pageIndex, pageCount - 1));
+    void *page = g_pdfium.LoadPage(doc, targetPage);
+    if (!page) { g_pdfium.CloseDocument(doc); return E_FAIL; }
+
+    float ptW = g_pdfium.GetPageWidthF(page);
+    float ptH = g_pdfium.GetPageHeightF(page);
+    if (ptW <= 0.1f || ptH <= 0.1f) {
+        g_pdfium.ClosePage(page);
+        g_pdfium.CloseDocument(doc);
+        return E_FAIL;
+    }
+
+    if (outPageCount)   *outPageCount = pageCount;
+    if (outCurrentPage) *outCurrentPage = targetPage;
+    if (outWidthMm)     *outWidthMm  = ptW * (25.4f / 72.0f);
+    if (outHeightMm)    *outHeightMm = ptH * (25.4f / 72.0f);
+
+    int artW = 0, artH = 0;
+    if (useSourceRect && reqOutW > 0 && reqOutH > 0) {
+        artW = std::max(16, std::min(reqOutW, 3840));
+        artH = std::max(16, std::min(reqOutH, 3840));
+    } else {
+        FitDimensions(ptW, ptH, cx, artW, artH);
+    }
+
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = artW;
+    bmi.bmiHeader.biHeight = -artH;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void *pBits = nullptr;
+    HDC hdc = GetDC(nullptr);
+    HBITMAP hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &pBits, nullptr, 0);
+    if (hdc) ReleaseDC(nullptr, hdc);
+    if (!hbmp || !pBits) {
+        if (hbmp) DeleteObject(hbmp);
+        g_pdfium.ClosePage(page);
+        g_pdfium.CloseDocument(doc);
+        return E_OUTOFMEMORY;
+    }
+
+    void *fbmp = g_pdfium.BitmapCreateEx(artW, artH, 4 /* FPDFBitmap_BGRA */, pBits, artW * 4);
+    if (!fbmp) {
+        DeleteObject(hbmp);
+        g_pdfium.ClosePage(page);
+        g_pdfium.CloseDocument(doc);
+        return E_FAIL;
+    }
+
+    g_pdfium.BitmapFillRect(fbmp, 0, 0, artW, artH, 0xFFFFFFFFu);
+
+    if (useSourceRect) {
+        float nx = std::max(0.0f, std::min(0.999f, normX));
+        float ny = std::max(0.0f, std::min(0.999f, normY));
+        float nw = std::max(0.001f, std::min(1.0f - nx, normW));
+        float nh = std::max(0.001f, std::min(1.0f - ny, normH));
+        int fullW = std::max(artW, static_cast<int>(round(static_cast<double>(artW) / nw)));
+        int fullH = std::max(artH, static_cast<int>(round(static_cast<double>(artH) / nh)));
+        int startX = -static_cast<int>(round(static_cast<double>(nx) * fullW));
+        int startY = -static_cast<int>(round(static_cast<double>(ny) * fullH));
+        g_pdfium.RenderPageBitmap(fbmp, page, startX, startY, fullW, fullH, 0, 0x01 /* FPDF_ANNOT */);
+    } else {
+        g_pdfium.RenderPageBitmap(fbmp, page, 0, 0, artW, artH, 0, 0x01 /* FPDF_ANNOT */);
+    }
+
+    g_pdfium.BitmapDestroy(fbmp);
+    g_pdfium.ClosePage(page);
+    g_pdfium.CloseDocument(doc);
+
+    // Ensure opaque alpha across all pixels
+    auto *px = static_cast<uint32_t *>(pBits);
+    const size_t totalPx = static_cast<size_t>(artW) * static_cast<size_t>(artH);
+    for (size_t i = 0; i < totalPx; ++i) px[i] |= 0xFF000000u;
+
+    *outBmp = hbmp;
+    return S_OK;
+}
+
 class NativePdfAiThumbnailProvider final : public IThumbnailProvider, public IInitializeWithStream {
 public:
     explicit NativePdfAiThumbnailProvider(FormatBannerStyle style) : m_cRef(1), m_pStream(nullptr), m_style(style) { AddModuleRef(); }
@@ -2253,9 +2484,6 @@ public:
                 return S_OK;
             }
 
-            if (!EnsureWinPdfApis()) return E_FAIL;
-            EnsureMtaAlive();
-
             auto runPdfJob = [&](bool forceTempFile) -> HRESULT {
                 auto *job = new (std::nothrow) PdfRenderJob();
                 if (!job) return E_OUTOFMEMORY;
@@ -2293,9 +2521,26 @@ public:
                 return rhr;
             };
 
-            HRESULT hr = runPdfJob(false);
-            if (FAILED(hr) && fileSize > 0 && fileSize <= kInMemLimit) {
-                hr = runPdfJob(true);
+            HRESULT hr = E_FAIL;
+            if (!ShouldForcePdfiumForTesting() && EnsureWinPdfApis()) {
+                EnsureMtaAlive();
+                hr = runPdfJob(false);
+                if (FAILED(hr) && fileSize > 0 && fileSize <= kInMemLimit) {
+                    hr = runPdfJob(true);
+                }
+            }
+
+            // Layer 2 Fallback: Google PDFium (pdfium.dll) for stripped Windows 10 / LTSC Explorer thumbnails!
+            if (FAILED(hr)) {
+                HBITMAP hPdfium = nullptr;
+                if (SUCCEEDED(RenderPdfStreamViaPdfium(m_pStream, cx, 0, false, 0, 0, 1, 1, 0, 0,
+                                                       &hPdfium, nullptr, nullptr, nullptr, nullptr)) && hPdfium) {
+                    WTS_ALPHATYPE alpha = WTSAT_RGB;
+                    if (!g_suppressDecorateForPreview) DecorateThumbnail(&hPdfium, &alpha, cx, m_style);
+                    *phbmp = hPdfium;
+                    *pdwAlpha = alpha;
+                    return S_OK;
+                }
             }
 
             // Fallback for non-PDF-compatible .ai files
@@ -5589,7 +5834,18 @@ static HRESULT RenderPdfAiHighDef(const wchar_t *filePath, IStream *stm, int max
     HRESULT pdfHr = E_FAIL;
     int pdfStage = 0;
     bool appliedCmykIcc = false;
-    if (EnsureWinPdfApis()) {
+    std::wstring patchedTmpForCmyk;
+    if (!isAi) {
+        if (TryPrepareCmykColorPatchedPdf(stm, fileSize, (pageIndex > 0) ? pageIndex : 0, patchedTmpForCmyk)) {
+            appliedCmykIcc = true;
+        }
+    }
+    struct PatchedTmpGuard {
+        std::wstring path;
+        ~PatchedTmpGuard() { if (!path.empty()) DeleteFileW(path.c_str()); }
+    } patchedGuard{patchedTmpForCmyk};
+
+    if (!ShouldForcePdfiumForTesting() && EnsureWinPdfApis()) {
         EnsureMtaAlive();
         auto *job = new (std::nothrow) PdfRenderJob();
         if (job) {
@@ -5598,17 +5854,9 @@ static HRESULT RenderPdfAiHighDef(const wchar_t *filePath, IStream *stm, int max
             job->decorate = false;
             job->style = isAi ? kStyleAi : kStylePdf;
 
-            // For PDFs with untagged DeviceCMYK (`k`/`K`), apply real print CMYK ICC (JapanColor/SWOP/FOGRA39)
-            // in an ephemeral temp file so colors match Illustrator & Acrobat 100%!
-            if (!isAi) {
-                std::wstring patchedTmp;
-                if (TryPrepareCmykColorPatchedPdf(stm, fileSize, static_cast<int>(job->pageIndex), patchedTmp)) {
-                    job->directFilePath = patchedTmp;
-                    job->tempFileToDelete = patchedTmp;
-                    appliedCmykIcc = true;
-                }
+            if (!patchedTmpForCmyk.empty()) {
+                job->directFilePath = patchedTmpForCmyk;
             }
-
             if (job->directFilePath.empty() && filePath && filePath[0]) {
                 job->directFilePath = filePath;
             }
@@ -5648,6 +5896,34 @@ static HRESULT RenderPdfAiHighDef(const wchar_t *filePath, IStream *stm, int max
                 }
             }
             job->Release();
+        }
+    }
+
+    // Layer 2 Standalone Vector Engine Fallback: Google PDFium (pdfium.dll) for stripped Windows 10 / LTSC!
+    {
+        IStream *pdfiumStm = stm;
+        IStream *patchedStm = nullptr;
+        if (!patchedTmpForCmyk.empty() &&
+            SUCCEEDED(SHCreateStreamOnFileEx(patchedTmpForCmyk.c_str(), STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, nullptr, &patchedStm)) &&
+            patchedStm) {
+            pdfiumStm = patchedStm;
+        }
+        HBITMAP hPdfium = nullptr;
+        int pgCnt = 1, curPg = 0;
+        float wMm = 0.0f, hMm = 0.0f;
+        HRESULT hrP = RenderPdfStreamViaPdfium(pdfiumStm, cap, (pageIndex > 0) ? pageIndex : 0,
+                                               false, 0, 0, 1, 1, 0, 0,
+                                               &hPdfium, &pgCnt, &curPg, &wMm, &hMm);
+        SafeRelease(patchedStm);
+        if (SUCCEEDED(hrP) && hPdfium) {
+            res.hBitmap = hPdfium;
+            res.pageCount = std::max(1, pgCnt);
+            res.currentPage = curPg;
+            res.pageWidthMm = wMm;
+            res.pageHeightMm = hMm;
+            wcscpy(res.colorInfo, appliedCmykIcc ? L"Vector (PDFium · ICC)" : L"Vector (PDFium)");
+            FillBitmapSizeInfo(res.hBitmap, res);
+            return S_OK;
         }
     }
 
@@ -6683,56 +6959,71 @@ extern "C" HRESULT WINAPI FlyLookRenderVectorRegionW(
             return RenderDxfVectorRegionD2D(stm, outPxW, outPxH, normX, normY, normW, normH, false, 0, outBitmap);
         }
 
-        if (!EnsureWinPdfApis()) return E_FAIL;
-        EnsureMtaAlive();
-
-        auto *job = new (std::nothrow) PdfRenderJob();
-        if (!job) return E_OUTOFMEMORY;
-        job->cx = static_cast<UINT>(std::max(outPxW, outPxH));
-        job->pageIndex = static_cast<UINT32>(std::max(0, pageIndex));
-        job->useSourceRect = true;
-        job->normX = normX;
-        job->normY = normY;
-        job->normW = normW;
-        job->normH = normH;
-        job->reqOutW = std::max(16, std::min(outPxW, 3840));
-        job->reqOutH = std::max(16, std::min(outPxH, 3840));
-        job->decorate = false;
-        job->style = (ext == L".ai") ? kStyleAi : kStylePdf;
-
         uint64_t fsz = StreamGetSize(stm);
+        std::wstring patchedTmp;
         if (ext == L".pdf") {
-            std::wstring patchedTmp;
-            if (TryPrepareCmykColorPatchedPdf(stm, fsz, static_cast<int>(job->pageIndex), patchedTmp)) {
-                job->directFilePath = patchedTmp;
-                job->tempFileToDelete = patchedTmp;
+            TryPrepareCmykColorPatchedPdf(stm, fsz, std::max(0, pageIndex), patchedTmp);
+        }
+        struct PatchGuard2 { std::wstring p; ~PatchGuard2() { if (!p.empty()) DeleteFileW(p.c_str()); } } pg2{patchedTmp};
+
+        if (!ShouldForcePdfiumForTesting() && EnsureWinPdfApis()) {
+            EnsureMtaAlive();
+
+            auto *job = new (std::nothrow) PdfRenderJob();
+            if (job) {
+                job->cx = static_cast<UINT>(std::max(outPxW, outPxH));
+                job->pageIndex = static_cast<UINT32>(std::max(0, pageIndex));
+                job->useSourceRect = true;
+                job->normX = normX;
+                job->normY = normY;
+                job->normW = normW;
+                job->normH = normH;
+                job->reqOutW = std::max(16, std::min(outPxW, 3840));
+                job->reqOutH = std::max(16, std::min(outPxH, 3840));
+                job->decorate = false;
+                job->style = (ext == L".ai") ? kStyleAi : kStylePdf;
+
+                job->directFilePath = !patchedTmp.empty() ? patchedTmp : std::wstring(filePath);
+                if (!g_pfnCreateRasOnFile) {
+                    if (fsz > 0 && fsz <= 96u * 1024u * 1024u) {
+                        job->memStream = CopyStreamToAgileHGlobalStream(stm, 96u * 1024u * 1024u);
+                    } else {
+                        job->memStream = CopyStreamToTempFileStream(stm, 512u * 1024u * 1024u, job->tempFileToDelete);
+                    }
+                }
+                if (!job->directFilePath.empty() || job->memStream) {
+                    job->AddRef();
+                    HANDLE hThread = CreateThread(nullptr, 0, PdfRenderMtaThreadProc, job, 0, nullptr);
+                    if (hThread) {
+                        DWORD wr = WaitForSingleObject(hThread, 18000);
+                        CloseHandle(hThread);
+                        if (wr == WAIT_OBJECT_0 && SUCCEEDED(job->hr) && job->hbmp) {
+                            *outBitmap = job->hbmp;
+                            job->hbmp = nullptr;
+                            job->Release();
+                            return S_OK;
+                        }
+                    } else {
+                        job->Release();
+                    }
+                }
+                job->Release();
             }
         }
-        if (job->directFilePath.empty()) job->directFilePath = filePath;
 
-        if (!g_pfnCreateRasOnFile) {
-            if (fsz > 0 && fsz <= 96u * 1024u * 1024u) {
-                job->memStream = CopyStreamToAgileHGlobalStream(stm, 96u * 1024u * 1024u);
-            } else {
-                job->memStream = CopyStreamToTempFileStream(stm, 512u * 1024u * 1024u, job->tempFileToDelete);
-            }
-            if (!job->memStream) { job->Release(); return E_FAIL; }
+        // Layer 2 Fallback: Google PDFium lossless zoomed viewport tile!
+        IStream *pdfiumStm = stm;
+        IStream *patchedStm = nullptr;
+        if (!patchedTmp.empty() &&
+            SUCCEEDED(SHCreateStreamOnFileEx(patchedTmp.c_str(), STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, nullptr, &patchedStm)) &&
+            patchedStm) {
+            pdfiumStm = patchedStm;
         }
-
-        job->AddRef();
-        HANDLE hThread = CreateThread(nullptr, 0, PdfRenderMtaThreadProc, job, 0, nullptr);
-        if (!hThread) { job->Release(); job->Release(); return E_FAIL; }
-        DWORD wr = WaitForSingleObject(hThread, 18000);
-        CloseHandle(hThread);
-
-        if (wr == WAIT_OBJECT_0 && SUCCEEDED(job->hr) && job->hbmp) {
-            *outBitmap = job->hbmp;
-            job->hbmp = nullptr;
-            job->Release();
-            return S_OK;
-        }
-        job->Release();
-        return E_FAIL;
+        HRESULT hrP = RenderPdfStreamViaPdfium(pdfiumStm, static_cast<UINT>(std::max(outPxW, outPxH)),
+                                               std::max(0, pageIndex), true, normX, normY, normW, normH,
+                                               outPxW, outPxH, outBitmap, nullptr, nullptr, nullptr, nullptr);
+        SafeRelease(patchedStm);
+        return hrP;
     } catch (...) {
         return E_FAIL;
     }

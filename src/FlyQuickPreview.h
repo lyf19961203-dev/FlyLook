@@ -36,6 +36,11 @@ static std::wstring GetExeDir();
 static bool FileExists(const std::wstring &path);
 static void RefreshSystemThumbCache();
 
+namespace FlyUpdater {
+static bool StartDownloadPdfiumAsync(HWND notifyWnd, UINT doneMsg,
+                                     const std::wstring &installDir, const std::wstring &exeDir);
+}
+
 namespace FlyPreview {
 
 static const wchar_t *kTrayMutexName  = L"Local\\FlyLookQuickPreviewTrayMutex";
@@ -54,7 +59,8 @@ enum TrayMsg : UINT {
     WM_APP_SIBLINGS_READY    = WM_APP + 16,
     WM_APP_THEME_CHANGED     = WM_APP + 17,
     WM_APP_VECTOR_TILE_DONE  = WM_APP + 18,
-    WM_APP_PDF_PAGE_TILE     = WM_APP + 19
+    WM_APP_PDF_PAGE_TILE     = WM_APP + 19,
+    WM_APP_PDFIUM_READY      = WM_APP + 20
 };
 
 enum TrayMenuCmd : UINT {
@@ -3090,7 +3096,35 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 }
                 g_v.windowSizedOnce = true;
             }
+            // Auto-fetch on-demand standalone Google PDFium engine if Windows 10/LTSC lacks Windows.Data.Pdf (e.g. S2:0x80040154)!
+            if (!res->filePath.empty()) {
+                std::wstring ext = LowerExt(res->filePath);
+                bool isPdfOrAi = (ext == L".pdf" || ext == L".ai");
+                bool winPdfFailed = isPdfOrAi && (
+                    (res->kind == PreviewContentKind::Visual && wcsstr(res->visual.colorInfo, L"(S") != nullptr) ||
+                    (res->kind == PreviewContentKind::Error));
+                if (winPdfFailed) {
+                    static bool s_pdfiumTriedOnce = false;
+                    if (!s_pdfiumTriedOnce) {
+                        s_pdfiumTriedOnce = true;
+                        if (FlyUpdater::StartDownloadPdfiumAsync(hwnd, WM_APP_PDFIUM_READY, GetInstallDir(), GetExeDir())) {
+                            ShowViewerToast(hwnd, L"检测到精简版系统缺少 PDF 组件，正在自动获取内置独立矢量引擎（约 3.8 MB）…");
+                        }
+                    }
+                }
+            }
             InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_APP_PDFIUM_READY: {
+            if (wParam == 1) {
+                ShowViewerToast(hwnd, L"独立矢量引擎已就绪，正在自动切换超清矢量渲染…");
+                if (g_v.current && !g_v.current->filePath.empty()) {
+                    StartLoadFile(g_v.current->filePath, std::max(0, g_v.currentPage));
+                }
+            } else {
+                ShowViewerToast(hwnd, L"独立矢量引擎下载失败，请检查网络连接后重试");
+            }
             return 0;
         }
         case WM_APP_VECTOR_TILE_DONE: {

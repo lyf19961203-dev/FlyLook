@@ -463,4 +463,98 @@ static void StartApplyHotUpdateAsync(HWND targetWnd, const std::wstring &install
     else delete args;
 }
 
+// ============================================================================
+// On-Demand Standalone PDFium Engine Downloader (for stripped Windows 10 / LTSC)
+// Downloads Apache-2.0 pdfium.dll (~3.8 MB ZIP) into %LocalAppData%\FlyLook\
+// Zero UAC, zero OS modifications, survives all future FlyLook hot-updates!
+// ============================================================================
+
+struct PdfiumDlArgs {
+    HWND notifyWnd = nullptr;
+    UINT doneMsg = 0;
+    std::wstring installDir;
+    std::wstring exeDir;
+};
+
+static volatile LONG g_pdfiumDlBusy = 0;
+
+static DWORD WINAPI DownloadPdfiumThreadProc(LPVOID param) {
+    auto *args = static_cast<PdfiumDlArgs *>(param);
+    if (!args) return 0;
+
+    bool ok = false;
+    wchar_t tmpRoot[MAX_PATH] = {};
+    if (GetTempPathW(MAX_PATH, tmpRoot) > 0) {
+        std::wstring workDir = std::wstring(tmpRoot) + L"FlyLookPdfium_" + std::to_wstring(GetTickCount64());
+        std::wstring zipPath = workDir + L"\\pdfium-win64.zip";
+        std::wstring extDir  = workDir + L"\\ext";
+        CreateDirectoryW(workDir.c_str(), nullptr);
+        CreateDirectoryW(extDir.c_str(), nullptr);
+
+        const std::wstring urls[3] = {
+            L"https://lyf19961203-dev.github.io/FlyLook/downloads/pdfium-win64.zip",
+            L"https://raw.githubusercontent.com/lyf19961203-dev/FlyLook/main/docs/downloads/pdfium-win64.zip",
+            L"https://gh-proxy.com/https://raw.githubusercontent.com/lyf19961203-dev/FlyLook/main/docs/downloads/pdfium-win64.zip"
+        };
+        bool dlOk = false;
+        for (int i = 0; i < 3 && !dlOk; ++i) {
+            dlOk = HttpDownloadFileWithProgress(urls[i], zipPath, nullptr, 35000);
+        }
+
+        if (dlOk) {
+            wchar_t sysDir[MAX_PATH] = {};
+            GetSystemDirectoryW(sysDir, MAX_PATH);
+            std::wstring tarCmd = L"\"" + std::wstring(sysDir) + L"\\tar.exe\" -xf \"" + zipPath + L"\" -C \"" + extDir + L"\"";
+            STARTUPINFOW si = {}; si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi = {};
+            std::vector<wchar_t> cmdBuf(tarCmd.begin(), tarCmd.end()); cmdBuf.push_back(L'\0');
+            if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                WaitForSingleObject(pi.hProcess, 20000);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+
+            std::wstring srcDll = extDir + L"\\pdfium.dll";
+            if (GetFileAttributesW(srcDll.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                CreateDirectoryW(args->installDir.c_str(), nullptr);
+                std::wstring dst1 = args->installDir + L"\\pdfium.dll";
+                bool c1 = CopyWithSafeReplace(srcDll, dst1);
+                bool c2 = false;
+                if (!args->exeDir.empty() && _wcsicmp(args->exeDir.c_str(), args->installDir.c_str()) != 0) {
+                    c2 = CopyWithSafeReplace(srcDll, args->exeDir + L"\\pdfium.dll");
+                }
+                ok = (c1 || c2);
+            }
+        }
+        DeleteDirectoryRecursive(workDir);
+    }
+
+    HWND wnd = args->notifyWnd;
+    UINT msg = args->doneMsg;
+    delete args;
+    InterlockedExchange(&g_pdfiumDlBusy, 0);
+    if (wnd && IsWindow(wnd)) {
+        PostMessageW(wnd, msg, ok ? 1 : 0, 0);
+    }
+    return 0;
+}
+
+static bool StartDownloadPdfiumAsync(HWND notifyWnd, UINT doneMsg,
+                                     const std::wstring &installDir, const std::wstring &exeDir) {
+    if (InterlockedCompareExchange(&g_pdfiumDlBusy, 1, 0) != 0) return false;
+    auto *args = new PdfiumDlArgs();
+    args->notifyWnd = notifyWnd;
+    args->doneMsg = doneMsg;
+    args->installDir = installDir;
+    args->exeDir = exeDir;
+    HANDLE ht = CreateThread(nullptr, 0, DownloadPdfiumThreadProc, args, 0, nullptr);
+    if (ht) {
+        CloseHandle(ht);
+        return true;
+    }
+    delete args;
+    InterlockedExchange(&g_pdfiumDlBusy, 0);
+    return false;
+}
+
 } // namespace FlyUpdater
