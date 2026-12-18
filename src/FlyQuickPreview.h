@@ -968,6 +968,7 @@ struct ViewerState {
     IDWriteTextFormat *tfSmall = nullptr;
     IDWriteTextFormat *tfMono = nullptr;
     IDWriteTextFormat *tfLarge = nullptr;
+    IDWriteTextFormat *tfChevron = nullptr;
 
     ExplorerContext ctx;
     std::vector<NavHistoryEntry> backStack;
@@ -1022,6 +1023,7 @@ struct ViewerState {
     float sidebarThumbScale = 0.42f; // 0.0 (compact) .. 1.0 (large)
     float sidebarScrollY = 0.0f;
     float sidebarMaxScrollY = 0.0f;
+    bool sidebarPendingScrollToSel = false;
     bool sidebarSliderDragging = false;
     D2D1_RECT_F rcSidebar = {};
     D2D1_RECT_F rcSbSliderTrack = {};
@@ -1054,6 +1056,8 @@ struct ViewerState {
     double panX = 0.0;
     double panY = 0.0;
     bool isPanning = false;
+    bool clickedBlankStage = false;
+    D2D1_RECT_F lastArtRectDip = {};
     POINT panStartPt = {};
     double panStartX = 0.0;
     double panStartY = 0.0;
@@ -1064,7 +1068,8 @@ struct ViewerState {
     D2D1_RECT_F rcBtnBack = {};
     D2D1_RECT_F rcBtnFit = {};
     D2D1_RECT_F rcBtnViewAll = {};       // "总览" / "单页"
-    D2D1_RECT_F rcBtnSidebarToggle = {}; // Right-edge "‹ 页面" pill or sidebar "✕"
+    D2D1_RECT_F rcBtnSidebarToggle = {};     // Right-edge "‹ 页面" pill or sidebar header "✕"
+    D2D1_RECT_F rcBtnSidebarEdgeToggle = {}; // Left-edge collapse handle "›" on open sidebar
     D2D1_RECT_F rcBtnPdfOrg = {};        // "覆盖保存"
     D2D1_RECT_F rcBtnPdfSaveAs = {};     // "另存为"
     D2D1_RECT_F rcBtnPdfUndo = {};       // "撤销"
@@ -1089,6 +1094,7 @@ struct ViewerState {
 };
 
 static ViewerState g_v;
+static void ForceFocusViewerWindow(HWND hwnd);
 
 // Atomic visibility state read by zero-UI Keyboard Hook micro-thread
 static volatile LONG g_hookViewerVisible = 0;
@@ -1190,6 +1196,7 @@ static void EnsureViewerFactories() {
         mk(12.5f, DWRITE_FONT_WEIGHT_NORMAL,    L"Microsoft YaHei UI", &g_v.tfBody);
         mk(11.0f, DWRITE_FONT_WEIGHT_NORMAL,    L"Microsoft YaHei UI", &g_v.tfSmall);
         mk(16.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, L"Microsoft YaHei UI", &g_v.tfLarge);
+        mk(26.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, L"Segoe UI",           &g_v.tfChevron);
         g_v.dwFac->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
                                     DWRITE_FONT_STRETCH_NORMAL, 12.5f, L"en-US", &g_v.tfMono);
         if (g_v.tfMono) {
@@ -1518,6 +1525,9 @@ static void StartLoadFolderGrid(const std::wstring &dirPath) {
             else if (InterlockedDecrement(&pool->refCount) == 0) { delete pool; break; }
         }
     }
+    if (g_v.standaloneMode && g_v.hwnd) {
+        ForceFocusViewerWindow(g_v.hwnd);
+    }
     InvalidateRect(g_v.hwnd, nullptr, FALSE);
 }
 
@@ -1608,6 +1618,9 @@ static void StartLoadFile(const std::wstring &path, int pageIndex, bool forceTru
     if (ht) CloseHandle(ht);
     else delete args;
 
+    if (g_v.standaloneMode && g_v.hwnd) {
+        ForceFocusViewerWindow(g_v.hwnd);
+    }
     InvalidateRect(g_v.hwnd, nullptr, FALSE);
 }
 
@@ -1622,6 +1635,7 @@ static void EnsurePageDeckLoaded(const std::wstring &filePath, int pageCount) {
     g_v.pdfOrgOrigCount = pageCount;
     g_v.pdfCardsEditable = (LowerExt(filePath) == L".pdf");
     g_v.pdfSelectedCard = std::max(0, std::min(pageCount - 1, g_v.currentPage));
+    g_v.sidebarPendingScrollToSel = true;
     g_v.pdfCards.resize(static_cast<size_t>(pageCount));
     std::vector<PdfOrgThumbTask> tasks;
     tasks.reserve(static_cast<size_t>(pageCount));
@@ -1639,6 +1653,11 @@ static void EnsurePageDeckLoaded(const std::wstring &filePath, int pageCount) {
 static void SelectDeckCardAndLoad(int cardIdx) {
     if (cardIdx < 0 || cardIdx >= static_cast<int>(g_v.pdfCards.size())) return;
     g_v.pdfSelectedCard = cardIdx;
+    g_v.sidebarPendingScrollToSel = true;
+    if (g_v.pdfCards.size() > 1 && !g_v.sidebarUserClosed && g_v.hwnd) {
+        RECT rcW = {}; GetClientRect(g_v.hwnd, &rcW);
+        if (g_v.Dip(rcW.right) >= 720.0f) g_v.sidebarOpen = true;
+    }
     const auto &c = g_v.pdfCards[static_cast<size_t>(cardIdx)];
     std::wstring src = c.sourcePdfPath.empty() ? g_v.pdfOrgPath : c.sourcePdfPath;
     StartLoadFile(src, c.origPageIdx, false, true);
@@ -1670,6 +1689,9 @@ static void EnterPdfOrganizer(const std::wstring &filePath, int pageCount) {
     else if (ext == L".ai") wcscpy(g_v.current->visual.formatLabel, L"AI 画板");
     else wcscpy(g_v.current->visual.formatLabel, L"全部页面");
     FillCommonFileMeta(orgPath, *g_v.current);
+    if (g_v.standaloneMode && g_v.hwnd) {
+        ForceFocusViewerWindow(g_v.hwnd);
+    }
     InvalidateRect(g_v.hwnd, nullptr, FALSE);
 }
 
@@ -2294,6 +2316,7 @@ static void PaintRightSidebarD2D(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br
     g_v.rcSbSliderTrack = {};
     g_v.rcSbSave = g_v.rcSbSaveAs = g_v.rcSbUndo = {};
     g_v.rcBtnSidebarToggle = {};
+    g_v.rcBtnSidebarEdgeToggle = {};
 
     if (!g_v.current || g_v.current->kind != PreviewContentKind::Visual) return;
     bool hasDeck = (!g_v.pdfCards.empty() && (g_v.pdfCards.size() > 1 || g_v.pdfDirty));
@@ -2321,6 +2344,21 @@ static void PaintRightSidebarD2D(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br
     rt->FillRectangle(sb, br);
     br->SetColor(g_v.pal.viewerBorder);
     rt->FillRectangle(D2D1::RectF(sb.left, sb.top, sb.left + 1.0f, sb.bottom), br);
+
+    // Sleek Left-Edge Collapse Handle Tab ("›") vertically centered on the sidebar border!
+    {
+        float handleW = 18.0f, handleH = 60.0f;
+        float midY = sb.top + (sb.bottom - sb.top) * 0.5f;
+        g_v.rcBtnSidebarEdgeToggle = D2D1::RectF(sb.left - handleW, midY - handleH * 0.5f, sb.left + 1.0f, midY + handleH * 0.5f);
+        bool eHov = (g_v.hoverBtn == 26);
+        FillRoundRect(rt, br, g_v.rcBtnSidebarEdgeToggle, 7.0f, eHov ? g_v.pal.viewerBtnHover : g_v.pal.viewerChrome);
+        StrokeRoundRect(rt, br, g_v.rcBtnSidebarEdgeToggle, 7.0f, eHov ? g_v.pal.accent : g_v.pal.viewerBorder, 1.0f);
+        // Clean flush seam on right side touching sidebar
+        br->SetColor(eHov ? g_v.pal.viewerBtnHover : g_v.pal.viewerChrome);
+        rt->FillRectangle(D2D1::RectF(sb.left - 3.0f, midY - handleH * 0.5f + 1.0f, sb.left + 1.0f, midY + handleH * 0.5f - 1.0f), br);
+        DrawTextBox(rt, br, g_v.tfBold, L"›", g_v.rcBtnSidebarEdgeToggle,
+                    eHov ? g_v.pal.accent : g_v.pal.viewerSubText, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
 
     // 1. Sidebar Top Header (38 DIPs): "页面" + Thumbnail Size Slider + Collapse "✕"
     const float sbHdrH = 38.0f;
@@ -2375,6 +2413,14 @@ static void PaintRightSidebarD2D(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br
     int total = static_cast<int>(g_v.pdfCards.size());
     float contentH = topPad * 2.0f + total * itemH + std::max(0, total - 1) * cardGap;
     g_v.sidebarMaxScrollY = std::max(0.0f, contentH - listH);
+    if (g_v.sidebarPendingScrollToSel && total > 0) {
+        g_v.sidebarPendingScrollToSel = false;
+        int sel = std::max(0, std::min(total - 1, g_v.pdfSelectedCard));
+        float selTop = topPad + sel * (itemH + cardGap);
+        float selCenter = selTop + itemH * 0.5f;
+        float desired = selCenter - listH * 0.5f;
+        g_v.sidebarScrollY = std::max(0.0f, std::min(g_v.sidebarMaxScrollY, desired));
+    }
     g_v.sidebarScrollY = std::max(0.0f, std::min(g_v.sidebarScrollY, g_v.sidebarMaxScrollY));
 
     rt->PushAxisAlignedClip(listRc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -2531,6 +2577,7 @@ static void PaintViewerD2D(HWND hwnd) {
 
     rt->BeginDraw();
     rt->Clear(g_v.pal.viewerStage);
+    g_v.lastArtRectDip = {};
 
     // 1. Stage Content
     if (g_v.current) {
@@ -2560,6 +2607,11 @@ static void PaintViewerD2D(HWND hwnd) {
                 double artR = artL + drawW,     artB = artT + drawH;
 
                 int effRot = GetEffectiveViewRotateDeg();
+                double effBoxW = (effRot == 90 || effRot == 270) ? drawH : drawW;
+                double effBoxH = (effRot == 90 || effRot == 270) ? drawW : drawH;
+                g_v.lastArtRectDip = D2D1::RectF(
+                    static_cast<float>(cx - effBoxW * 0.5), static_cast<float>(cy - effBoxH * 0.5),
+                    static_cast<float>(cx + effBoxW * 0.5), static_cast<float>(cy + effBoxH * 0.5));
                 bool hasTransform = (effRot != 0 || g_v.viewFlipH || g_v.viewFlipV);
                 bool isVec = IsLosslessVectorExt(LowerExt(g_v.current->filePath));
                 D2D1_BITMAP_INTERPOLATION_MODE interp = (!isVec && z >= 4.0)
@@ -2688,33 +2740,37 @@ static void PaintViewerD2D(HWND hwnd) {
         }
     }
 
-    // 2. Auto-Hiding Translucent Prev/Next Chevrons (works in BOTH Single-Page AND Overview so user is never trapped!)
+    // 2. Auto-Hiding Larger Translucent Prev/Next Chevrons (positioned inward away from sidebar collapse tab!)
     g_v.rcBtnPrevFile = {};
     g_v.rcBtnNextFile = {};
     bool canStepChev = (g_v.current && g_v.current->kind != PreviewContentKind::FolderGrid &&
                         (g_v.ctx.siblings.size() > 1 ||
                          (g_v.current->kind == PreviewContentKind::Visual && (g_v.pdfCards.size() > 1 || g_v.current->visual.pageCount > 1))));
     if (canStepChev) {
-        float btnSz = 36.0f, midY = (rcStage.top + rcStage.bottom) * 0.5f;
-        bool inOv = (g_v.current->kind == PreviewContentKind::PdfOrganizer);
-        float rightEdge = rcStage.right - ((inOv || HasMultiPageSidebar()) ? 14.0f : ((!g_v.pdfCards.empty() && g_v.pdfCards.size() > 1) ? 40.0f : 14.0f));
+        float stageW = std::max(1.0f, rcStage.right - rcStage.left);
+        float btnSz = 48.0f, midY = (rcStage.top + rcStage.bottom) * 0.5f;
+        float leftInset  = std::max(32.0f, std::min(88.0f, stageW * 0.085f));
+        float rightInset = std::max(54.0f, std::min(104.0f, stageW * 0.095f));
         auto drawArrow = [&](D2D1_RECT_F r, const wchar_t *sym, bool hov) {
             D2D1_COLOR_F bg = hov ? g_v.pal.viewerBtnHover : g_v.pal.viewerBtnBg;
-            bg.a = hov ? 0.78f : 0.42f;
+            bg.a = hov ? 0.82f : 0.42f;
             D2D1_COLOR_F bd = g_v.pal.viewerBorder;
-            bd.a = hov ? 0.65f : 0.34f;
+            bd.a = hov ? 0.68f : 0.36f;
             D2D1_COLOR_F tc = hov ? g_v.pal.viewerText : g_v.pal.viewerSubText;
-            tc.a = hov ? 0.96f : 0.72f;
-            FillRoundRect(rt, br, r, 18.0f, bg);
-            StrokeRoundRect(rt, br, r, 18.0f, bd, 1.0f);
-            DrawTextBox(rt, br, g_v.tfLarge, sym, r, tc, DWRITE_TEXT_ALIGNMENT_CENTER);
+            tc.a = hov ? 0.96f : 0.76f;
+            FillRoundRect(rt, br, r, btnSz * 0.5f, bg);
+            StrokeRoundRect(rt, br, r, btnSz * 0.5f, bd, 1.0f);
+            D2D1_RECT_F rTxt = D2D1::RectF(r.left, r.top - 2.0f, r.right, r.bottom);
+            DrawTextBox(rt, br, g_v.tfChevron ? g_v.tfChevron : g_v.tfLarge, sym, rTxt, tc, DWRITE_TEXT_ALIGNMENT_CENTER);
         };
         if (g_v.chevLeftVis) {
-            g_v.rcBtnPrevFile = D2D1::RectF(14.0f, midY - btnSz * 0.5f, 14.0f + btnSz, midY + btnSz * 0.5f);
+            float x0 = rcStage.left + leftInset;
+            g_v.rcBtnPrevFile = D2D1::RectF(x0, midY - btnSz * 0.5f, x0 + btnSz, midY + btnSz * 0.5f);
             drawArrow(g_v.rcBtnPrevFile, L"‹", g_v.hoverBtn == 7);
         }
         if (g_v.chevRightVis) {
-            g_v.rcBtnNextFile = D2D1::RectF(rightEdge - btnSz, midY - btnSz * 0.5f, rightEdge, midY + btnSz * 0.5f);
+            float x1 = rcStage.right - rightInset;
+            g_v.rcBtnNextFile = D2D1::RectF(x1 - btnSz, midY - btnSz * 0.5f, x1, midY + btnSz * 0.5f);
             drawArrow(g_v.rcBtnNextFile, L"›", g_v.hoverBtn == 8);
         }
     }
@@ -3141,8 +3197,9 @@ static bool InRectF(D2D1_RECT_F r, float x, float y) {
 static int HitTestButtonsDip(float x, float y) {
     if (InRectF(g_v.rcBtnBack, x, y))          return 9;
     if (InRectF(g_v.rcBtnFit, x, y))           return 1;
-    if (InRectF(g_v.rcBtnViewAll, x, y))       return 15;
-    if (InRectF(g_v.rcBtnSidebarToggle, x, y)) return 16;
+    if (InRectF(g_v.rcBtnViewAll, x, y))           return 15;
+    if (InRectF(g_v.rcBtnSidebarToggle, x, y))     return 16;
+    if (InRectF(g_v.rcBtnSidebarEdgeToggle, x, y)) return 26;
     if (InRectF(g_v.rcBtnPdfOrg, x, y))        return 12;
     if (InRectF(g_v.rcBtnPdfSaveAs, x, y))     return 13;
     if (InRectF(g_v.rcBtnPdfUndo, x, y))       return 14;
@@ -3248,9 +3305,13 @@ static bool UpdateChevronVisibility(HWND hwnd) {
         g_v.chevRightVis = false;
     } else {
         D2D1_RECT_F st = GetCanvasRectDip(hwnd);
+        float stageW = std::max(1.0f, st.right - st.left);
+        float leftZone  = std::max(150.0f, std::min(260.0f, stageW * 0.22f));
+        float rightZone = std::max(165.0f, std::min(280.0f, stageW * 0.24f));
+        float rightMax  = HasMultiPageSidebar() ? (st.right - 22.0f) : st.right;
         bool inY = (g_v.mouseDipY >= st.top && g_v.mouseDipY <= st.bottom);
-        g_v.chevLeftVis  = inY && (g_v.mouseDipX >= st.left && g_v.mouseDipX <= st.left + 84.0f);
-        g_v.chevRightVis = inY && (g_v.mouseDipX >= st.right - 84.0f && g_v.mouseDipX <= st.right);
+        g_v.chevLeftVis  = inY && (g_v.mouseDipX >= st.left && g_v.mouseDipX <= st.left + leftZone);
+        g_v.chevRightVis = inY && (g_v.mouseDipX >= st.right - rightZone && g_v.mouseDipX <= rightMax);
     }
     return (g_v.chevLeftVis != oldL || g_v.chevRightVis != oldR);
 }
@@ -3506,6 +3567,7 @@ static void ShowViewerContextMenu(HWND hwnd, POINT clientPt) {
         case CMD_TOGGLE_SIDEBAR:
             g_v.sidebarOpen = !g_v.sidebarOpen;
             g_v.sidebarUserClosed = !g_v.sidebarOpen;
+            if (g_v.sidebarOpen) g_v.sidebarPendingScrollToSel = true;
             ClampPanToStage(hwnd);
             ScheduleVectorRefineIfNeeded(hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -3732,8 +3794,9 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     EnsurePageDeckLoaded(res->filePath, res->visual.pageCount);
                 }
                 RECT rcW = {}; GetClientRect(hwnd, &rcW);
-                if (ext == L".pdf" && !g_v.sidebarUserClosed && g_v.Dip(rcW.right) >= 720.0f) {
+                if (!g_v.sidebarUserClosed && g_v.Dip(rcW.right) >= 720.0f) {
                     g_v.sidebarOpen = true;
+                    g_v.sidebarPendingScrollToSel = true;
                 }
             }
             if (keepZoom && res->visual.renderedWidth > 0) {
@@ -3916,9 +3979,10 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 LaunchOrFocusSettingsWindow();
             } else if (btn == 15) {
                 ToggleAllPagesOverviewMode();
-            } else if (btn == 16) {
+            } else if (btn == 16 || btn == 26) {
                 g_v.sidebarOpen = !g_v.sidebarOpen;
                 g_v.sidebarUserClosed = !g_v.sidebarOpen;
+                if (g_v.sidebarOpen) g_v.sidebarPendingScrollToSel = true;
                 ClampPanToStage(hwnd);
                 ScheduleVectorRefineIfNeeded(hwnd);
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -4012,6 +4076,8 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     if (tileIdx >= 0) {
                         OpenFolderTile(tileIdx);
                     } else if (g_v.current && g_v.current->kind == PreviewContentKind::Visual && InRectF(GetCanvasRectDip(hwnd), dx, dy)) {
+                        g_v.clickedBlankStage = (g_v.lastArtRectDip.right > g_v.lastArtRectDip.left &&
+                                                 !InRectF(g_v.lastArtRectDip, dx, dy));
                         g_v.isPanning = true;
                         g_v.panStartPt = pt;
                         g_v.panStartX = g_v.panX;
@@ -4055,7 +4121,23 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
-            if (g_v.isPanning) { g_v.isPanning = false; ReleaseCapture(); }
+            if (g_v.isPanning) {
+                g_v.isPanning = false;
+                ReleaseCapture();
+                POINT upPt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                bool pureClick = (abs(upPt.x - g_v.panStartPt.x) < 5 && abs(upPt.y - g_v.panStartPt.y) < 5);
+                bool wasBlank = g_v.clickedBlankStage;
+                g_v.clickedBlankStage = false;
+                if (wasBlank && pureClick && g_v.current && g_v.current->kind == PreviewContentKind::Visual) {
+                    std::wstring ext = LowerExt(g_v.current->filePath);
+                    int knownPages = std::max(static_cast<int>(g_v.pdfCards.size()),
+                                              std::max(g_v.current->visual.pageCount, (ext == L".ai") ? g_v.aiKnownPageCount : 1));
+                    if (knownPages > 1) {
+                        ToggleAllPagesOverviewMode();
+                        EnsureSelectedOverviewCardVisible(hwnd);
+                    }
+                }
+            }
             return 0;
         }
         case WM_LBUTTONDBLCLK: {
@@ -4313,7 +4395,7 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             FreeFolderItems();
             FreePdfOrganizer();
             DiscardViewerGpuResources();
-            SafeRel(g_v.tfBold); SafeRel(g_v.tfBody); SafeRel(g_v.tfSmall); SafeRel(g_v.tfMono); SafeRel(g_v.tfLarge);
+            SafeRel(g_v.tfBold); SafeRel(g_v.tfBody); SafeRel(g_v.tfSmall); SafeRel(g_v.tfMono); SafeRel(g_v.tfLarge); SafeRel(g_v.tfChevron);
             SafeRel(g_v.dwFac); SafeRel(g_v.d2dFac);
             g_v.hwnd = nullptr;
             return 0;
@@ -4345,6 +4427,24 @@ static HWND EnsureViewerWindow(HINSTANCE hInst, bool standalone, bool fullPrecis
                            style, 100, 100, 960, 680, nullptr, nullptr, hInst, nullptr);
 }
 
+static void ForceFocusViewerWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    HWND fg = GetForegroundWindow();
+    DWORD curTid = GetCurrentThreadId();
+    DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    bool attached = false;
+    if (fg && fg != hwnd && fgTid != 0 && fgTid != curTid) {
+        attached = (AttachThreadInput(curTid, fgTid, TRUE) != FALSE);
+    }
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    SetActiveWindow(hwnd);
+    SetFocus(hwnd);
+    if (attached) {
+        AttachThreadInput(curTid, fgTid, FALSE);
+    }
+}
+
 static void OpenViewerForContext(HINSTANCE hInst, const ExplorerContext &ctx) {
     HWND hwnd = EnsureViewerWindow(hInst, false, false);
     if (!hwnd) return;
@@ -4358,8 +4458,7 @@ static void OpenViewerForContext(HINSTANCE hInst, const ExplorerContext &ctx) {
         PositionWindowSmart(hwnd, ctx.sourceHwnd, 0, 0, isDir);
     }
     ShowWindow(hwnd, SW_SHOW);
-    SetForegroundWindow(hwnd);
-    SetFocus(hwnd);
+    ForceFocusViewerWindow(hwnd);
     InterlockedExchange(&g_hookViewerVisible, 1);
 
     StartLoadFile(ctx.selectedPath, 0);
@@ -4453,8 +4552,10 @@ static void LaunchMultiWindowPreviewProcess(const std::wstring &targetPath) {
     cmdBuf.push_back(L'\0');
     STARTUPINFOW si = {}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
+    AllowSetForegroundWindow(ASFW_ANY);
     if (CreateProcessW(exe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
                        0, nullptr, nullptr, &si, &pi)) {
+        AllowSetForegroundWindow(pi.dwProcessId);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
@@ -4642,7 +4743,7 @@ static int RunStandaloneViewer(HINSTANCE hInstance, const std::wstring &targetPa
 
     PositionWindowSmart(hwnd, nullptr, 0, 0, isDir || openPdfOrg);
     ShowWindow(hwnd, SW_SHOW);
-    SetForegroundWindow(hwnd);
+    ForceFocusViewerWindow(hwnd);
     if (openPdfOrg && LowerExt(targetPath) == L".pdf" && EnsureRenderDllLoaded() && g_pfnRenderPreview) {
         FlyPreviewResult r = {};
         if (SUCCEEDED(g_pfnRenderPreview(targetPath.c_str(), 128, 0, &r))) {

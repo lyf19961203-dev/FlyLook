@@ -2,6 +2,17 @@
 
 All notable changes to **FlyLook** will be documented in this file.
 
+## [v1.9.1] - 2026-12-18
+
+### Added & Improved
+- **Auto-Scroll Right Page Sidebar to Active Page**: Navigating to any page (via arrow keys, bottom bar, or jumping from Overview) now automatically centers the active thumbnail in the right page sidebar.
+- **Default-Open Sidebar for All Multi-Page Formats + Left-Edge Collapse Handle**: Multi-artboard `.ai` and other multi-page files now open with the right page sidebar expanded by default, with a dedicated centered vertical collapse tab (`›`) on the sidebar's left border.
+- **Click Blank Canvas Area to Return to Overview (`总览`)**: Clicking empty stage space outside the artwork (without dragging) in single-page view of a multi-page file returns immediately to the Overview grid.
+- **Larger, Inward-Positioned, Wider-Trigger Prev/Next Chevrons**: Enlarged `<` / `>` buttons to `48 px`, shifted them cleanly inward to eliminate accidental clicks against the sidebar collapse handle, and expanded the hover reveal zone to ~22%–24% of stage width.
+
+### Fixed
+- **Multi-Window Spacebar Preview Keyboard Focus**: Granted foreground activation via `AllowSetForegroundWindow` + `AttachThreadInput` handoff when spawning secondary `--preview` windows so arrow keys immediately control the newly opened preview window instead of staying in Explorer.
+
 ## [v1.9.0] - 2026-12-18
 
 ### Added
