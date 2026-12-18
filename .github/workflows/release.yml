@@ -51,9 +51,22 @@ jobs:
           name: FlyLook-${{ steps.ver.outputs.version }}-win64-unsigned
           path: dist/FlyLook-${{ steps.ver.outputs.version }}-win64.zip
 
+      - name: Check if SignPath credentials are configured
+        id: check-signpath
+        shell: pwsh
+        env:
+          SP_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SP_ORG: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          if ($env:SP_TOKEN -and $env:SP_ORG) {
+            "enabled=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "enabled=false" >> $env:GITHUB_OUTPUT
+          }
+
       - name: Sign release ZIP via SignPath Foundation (when configured)
         id: signpath
-        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORGANIZATION_ID != '' }}
+        if: steps.check-signpath.outputs.enabled == 'true'
         uses: signpath/github-action-submit-signing-request@v3
         with:
           api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
