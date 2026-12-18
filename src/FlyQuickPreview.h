@@ -162,6 +162,20 @@ static std::wstring FormatFileSizeW(uint64_t bytes) {
     return buf;
 }
 
+// Exact trimmed decimal formatter (never loses precision via %.2g rounding: 1280 mm -> "1.28", 3058 mm -> "3.058")
+static std::wstring FormatExactDecimalW(double val, int maxDecimals) {
+    wchar_t fmt[16] = {};
+    _snwprintf(fmt, 15, L"%%.%df", maxDecimals);
+    wchar_t buf[64] = {};
+    _snwprintf(buf, 63, fmt, val);
+    std::wstring s(buf);
+    if (s.find(L'.') != std::wstring::npos) {
+        while (!s.empty() && s.back() == L'0') s.pop_back();
+        if (!s.empty() && s.back() == L'.') s.pop_back();
+    }
+    return s;
+}
+
 static void LaunchOrFocusSettingsWindow() {
     HWND existing = FindWindowW(L"FlyLookSettingsWindow", nullptr);
     if (existing && IsWindow(existing)) {
@@ -988,6 +1002,7 @@ struct ViewerState {
     int viewRotateDeg = 0; // 0, 90, 180, 270
     bool viewFlipH = false;
     bool viewFlipV = false;
+    bool windowSizedOnce = false; // Prevents jarring window resize jumps when switching pages / toggling sidebar!
 
     // Viewer Toast feedback
     std::wstring viewerToast;
@@ -1316,6 +1331,20 @@ static void TriggerVectorRegionRender(HWND hwnd) {
     else delete args;
 }
 
+static int CountOtherOpenViewerWindows(HWND selfHwnd) {
+    struct Ctx { HWND self; int count; } ctx{selfHwnd, 0};
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        auto *c = reinterpret_cast<Ctx *>(lp);
+        if (h == c->self || !IsWindowVisible(h) || IsIconic(h)) return TRUE;
+        wchar_t cls[64] = {};
+        if (GetClassNameW(h, cls, ARRAYSIZE(cls)) > 0 && _wcsicmp(cls, kViewerWndClass) == 0) {
+            c->count++;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.count;
+}
+
 static void PositionWindowSmart(HWND hwnd, HWND refHwnd, int artW = 0, int artH = 0, bool isGrid = false) {
     HMONITOR hMon = MonitorFromWindow(refHwnd ? refHwnd : hwnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = {sizeof(mi)};
@@ -1327,14 +1356,15 @@ static void PositionWindowSmart(HWND hwnd, HWND refHwnd, int artW = 0, int artH 
     double fracH = g_v.fullPrecisionMode ? 0.86 : 0.82;
     int maxW = static_cast<int>(monW * fracW);
     int maxH = static_cast<int>(monH * fracH);
-    int minW = std::min(maxW, g_v.Px(740));
-    int minH = std::min(maxH, g_v.Px(520));
+    int minW = std::min(maxW, g_v.Px(780));
+    int minH = std::min(maxH, g_v.Px(540));
 
-    int w = std::min(maxW, std::max(minW, static_cast<int>(monW * (isGrid ? 0.70 : 0.62))));
-    int h = std::min(maxH, std::max(minH, static_cast<int>(monH * (isGrid ? 0.76 : 0.72))));
+    int w = std::min(maxW, std::max(minW, static_cast<int>(monW * (isGrid ? 0.70 : 0.64))));
+    int h = std::min(maxH, std::max(minH, static_cast<int>(monH * (isGrid ? 0.76 : 0.74))));
 
     if (!isGrid && artW > 0 && artH > 0) {
-        int chromeW = g_v.Px(48);
+        int sbExtra = g_v.Px(GetSidebarWidthDip());
+        int chromeW = g_v.Px(48) + sbExtra;
         int chromeH = g_v.Px(44 + 36 + 48);
         double scale = std::min(1.0, std::min(static_cast<double>(maxW - chromeW) / artW,
                                               static_cast<double>(maxH - chromeH) / artH));
@@ -1342,8 +1372,12 @@ static void PositionWindowSmart(HWND hwnd, HWND refHwnd, int artW = 0, int artH 
         h = std::max(minH, std::min(maxH, static_cast<int>(artH * scale) + chromeH));
     }
 
-    int x = mi.rcWork.left + (monW - w) / 2;
-    int y = mi.rcWork.top + (monH - h) / 2;
+    int cascade = g_v.standaloneMode ? (CountOtherOpenViewerWindows(hwnd) % 6) : 0;
+    int x = mi.rcWork.left + (monW - w) / 2 + g_v.Px(static_cast<float>(cascade * 32));
+    int y = mi.rcWork.top  + (monH - h) / 2 + g_v.Px(static_cast<float>(cascade * 26));
+    if (x + w > mi.rcWork.right - 12)  x = std::max<int>(mi.rcWork.left + 12, mi.rcWork.right - w - 12);
+    if (y + h > mi.rcWork.bottom - 12) y = std::max<int>(mi.rcWork.top + 12,  mi.rcWork.bottom - h - 12);
+
     SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
     SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
@@ -2463,10 +2497,10 @@ static void PaintViewerD2D(HWND hwnd) {
     g_v.rcBtnBack = {};
     bool inPdfOrg = (g_v.current && g_v.current->kind == PreviewContentKind::PdfOrganizer);
     if (!g_v.backStack.empty() || inPdfOrg) {
-        g_v.rcBtnBack = D2D1::RectF(lx, 9.0f, lx + (inPdfOrg ? 72.0f : 60.0f), hdrH - 9.0f);
+        g_v.rcBtnBack = D2D1::RectF(lx, 9.0f, lx + (inPdfOrg ? 68.0f : 60.0f), hdrH - 9.0f);
         FillRoundRect(rt, br, g_v.rcBtnBack, 7.0f, (g_v.hoverBtn == 9) ? g_v.pal.viewerBtnHover : g_v.pal.viewerBtnBg);
         StrokeRoundRect(rt, br, g_v.rcBtnBack, 7.0f, g_v.pal.viewerBorder, 1.0f);
-        DrawTextBox(rt, br, g_v.tfSmall, inPdfOrg ? L"← 返回预览" : L"← 返回", g_v.rcBtnBack, g_v.pal.viewerText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        DrawTextBox(rt, br, g_v.tfSmall, inPdfOrg ? L"← 返回单页" : L"← 返回", g_v.rcBtnBack, g_v.pal.viewerText, DWRITE_TEXT_ALIGNMENT_CENTER);
         lx = g_v.rcBtnBack.right + 8.0f;
     }
 
@@ -2500,7 +2534,7 @@ static void PaintViewerD2D(HWND hwnd) {
     g_v.rcBtnViewAll = g_v.rcBtnAiPasteboard = {};
     placeTopBtn(g_v.rcBtnClose, 30.0f, L"✕", 4, true);
     placeTopBtn(g_v.rcBtnMax,   30.0f, IsZoomed(hwnd) ? L"❐" : L"□", 3, false);
-    if (g_v.fullPrecisionMode) placeTopBtn(g_v.rcBtnMin, 30.0f, L"—", 10, false);
+    placeTopBtn(g_v.rcBtnMin,   30.0f, L"—", 10, false);
     placeTopBtn(g_v.rcBtnSettings, 48.0f, L"设置", 11, false);
 
     if (inPdfOrg) {
@@ -2511,28 +2545,21 @@ static void PaintViewerD2D(HWND hwnd) {
                 placeTopBtn(g_v.rcBtnPdfUndo, 46.0f, L"撤销", 14, false);
             }
         }
-        placeTopBtn(g_v.rcBtnViewAll, 68.0f, L"单页视图", 15, false);
+        placeTopBtn(g_v.rcBtnViewAll, 52.0f, L"单页", 15, false);
     } else if (g_v.current) {
         std::wstring ext = LowerExt(g_v.current->filePath);
         if (g_v.current->kind == PreviewContentKind::FolderGrid) {
             placeTopBtn(g_v.rcBtnOpen, 68.0f, L"打开目录", 2, false);
         } else if (IsStandardRasterExt(ext)) {
-            // For JPG/PNG/WebP/GIF opened in FlyLook: reveal file location in Explorer!
-            placeTopBtn(g_v.rcBtnOpen, 48.0f, L"定位", 2, false);
+            placeTopBtn(g_v.rcBtnOpen, 64.0f, L"定位文件", 2, false);
         } else {
-            // For AI/PSD/PDF/CDR/DWG source files: launch native design editor!
-            placeTopBtn(g_v.rcBtnOpen, 48.0f, L"编辑", 2, false);
+            placeTopBtn(g_v.rcBtnOpen, 64.0f, L"外部打开", 2, false);
         }
 
-        // Multi-page files (.pdf / .ai / .cdr / .tif / .gif): one-click "全部页面" overview toggle!
+        // Multi-page / Multi-artboard files (.pdf / .ai / .cdr / .tif / .gif): unified crisp "总览" toggle!
         int knownPages = std::max(g_v.current->visual.pageCount, (ext == L".ai") ? g_v.aiKnownPageCount : 1);
         if (g_v.current->kind == PreviewContentKind::Visual && knownPages > 1) {
-            placeTopBtn(g_v.rcBtnViewAll, 68.0f, L"全部页面", 15, false, ext == L".pdf");
-        }
-        // AI files: one-click "画板外" toggle to view off-artboard pasteboard content!
-        if (g_v.current->kind == PreviewContentKind::Visual && ext == L".ai") {
-            placeTopBtn(g_v.rcBtnAiPasteboard, g_v.aiPasteboardMode ? 64.0f : 56.0f,
-                        g_v.aiPasteboardMode ? L"画板外 ✓" : L"画板外", 17, false, g_v.aiPasteboardMode);
+            placeTopBtn(g_v.rcBtnViewAll, 52.0f, L"总览", 15, false, ext == L".pdf");
         }
         if (g_v.current->kind == PreviewContentKind::Visual) {
             placeTopBtn(g_v.rcBtnFit, 46.0f, g_v.fitMode ? L"1:1" : L"适应", 1, false);
@@ -2582,11 +2609,15 @@ static void PaintViewerD2D(HWND hwnd) {
             const auto &v = g_v.current->visual;
             wchar_t tmp[128] = {};
             if (v.pageWidthMm > 0.5f && v.pageHeightMm > 0.5f) {
+                std::wstring mmW = FormatExactDecimalW(v.pageWidthMm, 1);
+                std::wstring mmH = FormatExactDecimalW(v.pageHeightMm, 1);
                 if (v.pageWidthMm >= 1000.0f || v.pageHeightMm >= 1000.0f) {
-                    _snwprintf(tmp, 127, L"%.0f × %.0f mm (%.2g × %.2g m)",
-                               v.pageWidthMm, v.pageHeightMm, v.pageWidthMm / 1000.0f, v.pageHeightMm / 1000.0f);
+                    std::wstring mW = FormatExactDecimalW(static_cast<double>(v.pageWidthMm) / 1000.0, 3);
+                    std::wstring mH = FormatExactDecimalW(static_cast<double>(v.pageHeightMm) / 1000.0, 3);
+                    _snwprintf(tmp, 127, L"%ls × %ls mm (%ls × %ls m)",
+                               mmW.c_str(), mmH.c_str(), mW.c_str(), mH.c_str());
                 } else {
-                    _snwprintf(tmp, 127, L"%.1f × %.1f mm", v.pageWidthMm, v.pageHeightMm);
+                    _snwprintf(tmp, 127, L"%ls × %ls mm", mmW.c_str(), mmH.c_str());
                 }
                 appendSep(tmp);
             }
@@ -2702,6 +2733,7 @@ static void CloseViewer(HWND hwnd) {
     KillTimer(hwnd, kTimerViewerToastId);
     g_v.upgradingToHd = false;
     g_v.requestedFull1to1 = false;
+    g_v.windowSizedOnce = false;
     g_v.backStack.clear();
     ShowWindow(hwnd, SW_HIDE);
     FreeRenderResult(g_v.current);
@@ -3037,15 +3069,7 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             FreeRenderResult(g_v.current);
             g_v.current = res;
 
-            if (keepZoom && res->visual.renderedWidth > 0) {
-                g_v.zoom = prevZoom * (static_cast<double>(prevW) / static_cast<double>(res->visual.renderedWidth));
-            } else {
-                g_v.fitMode = true; g_v.panX = 0.0; g_v.panY = 0.0;
-                if (res->kind == PreviewContentKind::Visual && !IsZoomed(hwnd) && !hadFast && !res->isFullNative1to1) {
-                    PositionWindowSmart(hwnd, g_v.ctx.sourceHwnd, res->visual.renderedWidth, res->visual.renderedHeight, false);
-                }
-            }
-            // Auto-populate Multi-Page Deck for sidebar & overview on multi-page PDF / AI / CDR / TIF!
+            // Auto-populate Multi-Page Deck BEFORE initial sizing so sidebar width is respected cleanly!
             if (res->kind == PreviewContentKind::Visual && !g_v.aiPasteboardMode && res->visual.pageCount > 1) {
                 std::wstring ext = LowerExt(res->filePath);
                 if (ext == L".ai") g_v.aiKnownPageCount = res->visual.pageCount;
@@ -3054,6 +3078,17 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 if (ext == L".pdf" && !g_v.sidebarUserClosed && g_v.Dip(rcW.right) >= 720.0f) {
                     g_v.sidebarOpen = true;
                 }
+            }
+            if (keepZoom && res->visual.renderedWidth > 0) {
+                g_v.zoom = prevZoom * (static_cast<double>(prevW) / static_cast<double>(res->visual.renderedWidth));
+            } else {
+                g_v.fitMode = true; g_v.panX = 0.0; g_v.panY = 0.0;
+                // Only auto-size the window ONCE on initial open; never jump/resize when flipping pages or toggling sidebar!
+                if (!g_v.windowSizedOnce && res->kind == PreviewContentKind::Visual &&
+                    !IsZoomed(hwnd) && !hadFast && !res->isFullNative1to1) {
+                    PositionWindowSmart(hwnd, g_v.ctx.sourceHwnd, res->visual.renderedWidth, res->visual.renderedHeight, false);
+                }
+                g_v.windowSizedOnce = true;
             }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -3430,9 +3465,6 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         InvalidateRect(hwnd, nullptr, FALSE);
                     }
                     return 0;
-                case 'P':
-                    ToggleAiPasteboardMode();
-                    return 0;
                 case 'G':
                     ToggleAllPagesOverviewMode();
                     return 0;
@@ -3566,7 +3598,10 @@ static void OpenViewerForContext(HINSTANCE hInst, const ExplorerContext &ctx) {
 
     DWORD attr = GetFileAttributesW(ctx.selectedPath.c_str());
     bool isDir = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
-    if (!IsWindowVisible(hwnd)) PositionWindowSmart(hwnd, ctx.sourceHwnd, 0, 0, isDir);
+    if (!IsWindowVisible(hwnd)) {
+        g_v.windowSizedOnce = false;
+        PositionWindowSmart(hwnd, ctx.sourceHwnd, 0, 0, isDir);
+    }
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
     SetFocus(hwnd);
@@ -3654,6 +3689,22 @@ static DWORD WINAPI KeyboardHookThreadProc(LPVOID param) {
     return 0;
 }
 
+static void LaunchMultiWindowPreviewProcess(const std::wstring &targetPath) {
+    if (targetPath.empty()) return;
+    std::wstring exe = GetExePath();
+    if (!FileExists(exe)) exe = GetInstallDir() + L"\\FlyLook.exe";
+    std::wstring cmd = L"\"" + exe + L"\" --preview \"" + targetPath + L"\"";
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(L'\0');
+    STARTUPINFOW si = {}; si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    if (CreateProcessW(exe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
+                       0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
 static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     static UINT wmTaskbarCreated = 0;
     if (msg == WM_CREATE) { wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated"); return 0; }
@@ -3671,11 +3722,26 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             HWND fg = reinterpret_cast<HWND>(lParam);
             ExplorerContext ctx;
             if (QueryExplorerSelectionFast(fg, ctx) && !ctx.selectedPath.empty()) {
-                if (g_v.hwnd && IsWindowVisible(g_v.hwnd) && g_v.backStack.empty() &&
-                    _wcsicmp(g_v.ctx.selectedPath.c_str(), ctx.selectedPath.c_str()) == 0) {
-                    CloseViewer(g_v.hwnd);
-                } else {
+                bool trayWinOpen = (g_v.hwnd && IsWindowVisible(g_v.hwnd));
+                if (!trayWinOpen) {
+                    // No preview window open yet -> instant open in warm tray viewer!
                     OpenViewerForContext(GetModuleHandleW(nullptr), ctx);
+                } else {
+                    bool sameFile = (g_v.backStack.empty() &&
+                                     _wcsicmp(g_v.ctx.selectedPath.c_str(), ctx.selectedPath.c_str()) == 0);
+                    if (sameFile) {
+                        if (IsIconic(g_v.hwnd)) {
+                            // Minimized preview of same file -> restore it cleanly!
+                            ShowWindow(g_v.hwnd, SW_RESTORE);
+                            SetForegroundWindow(g_v.hwnd);
+                        } else {
+                            // Active preview of same file -> Spacebar toggle close!
+                            CloseViewer(g_v.hwnd);
+                        }
+                    } else {
+                        // Another file is already open or minimized -> spawn independent multi-window preview!
+                        LaunchMultiWindowPreviewProcess(ctx.selectedPath);
+                    }
                 }
             }
             return 0;
@@ -3734,7 +3800,18 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 }
 
 static bool IsTrayDaemonRunning() { return FindWindowW(kTrayWndClass, nullptr) != nullptr; }
-static void NotifyTrayThemeChanged() { HWND h = FindWindowW(kTrayWndClass, nullptr); if (h) PostMessageW(h, WM_APP_THEME_CHANGED, 0, 0); }
+static void NotifyTrayThemeChanged() {
+    HWND h = FindWindowW(kTrayWndClass, nullptr);
+    if (h) PostMessageW(h, WM_APP_THEME_CHANGED, 0, 0);
+    // Sync theme across ALL open multi-window preview instances!
+    EnumWindows([](HWND w, LPARAM) -> BOOL {
+        wchar_t cls[64] = {};
+        if (GetClassNameW(w, cls, ARRAYSIZE(cls)) > 0 && _wcsicmp(cls, kViewerWndClass) == 0) {
+            PostMessageW(w, WM_APP_THEME_CHANGED, 0, 0);
+        }
+        return TRUE;
+    }, 0);
+}
 
 static void StopTrayDaemon() {
     const wchar_t *classes[] = {kTrayWndClass, L"FlyPictureTrayHostWindow"};

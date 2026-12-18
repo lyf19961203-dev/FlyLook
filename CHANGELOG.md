@@ -2,6 +2,16 @@
 
 All notable changes to **FlyLook** will be documented in this file.
 
+## [v1.6.1] - 2026-12-18
+
+### Added
+- **True Multi-Window Spacebar Preview**: Added minimize button (`—`) to all preview windows; pressing Space on another file in Explorer while an existing preview window is open or minimized now spawns an independent staggered preview window (`--preview`) instead of replacing the previous file, with live theme broadcast across all open preview windows.
+
+### Fixed
+- **Exact Physical Dimension Display (No Rounding)**: Replaced `%.2g` meter formatting with exact trimmed decimals (e.g. `1280 × 100 mm (1.28 × 0.1 m)` instead of `1.3 × 0.1 m`).
+- **Eliminated Window Resize Jumping on Page Switch**: Locked initial smart window sizing to first open (`windowSizedOnce`), preventing window dimensions from jumping when switching pages in the sidebar or toggling views.
+- **Refined Top Bar Labels & Unified AI/PDF Overview**: Renamed `"全部页面"` → `"总览"` and `"编辑"` → `"外部打开"` (`"定位文件"` for standard images), and removed the redundant low-resolution `"画板外"` button on `.ai` files in favor of crisp vector `"总览"`.
+
 ## [v1.6.0] - 2026-12-18
 
 ### Added
