@@ -1,12 +1,12 @@
 <div align="center">
   <img src="assets/logo.png" alt="FlyLook Logo" width="104" height="104" />
   <h1>FlyLook</h1>
-  <p><b>Ultra-fast, zero-dependency Windows Explorer thumbnail engine, Lossless Vector GPU Viewer, PDF Page Organizer & CAD Preview (~439 KB).</b></p>
+  <p><b>Ultra-fast, zero-dependency Windows Explorer thumbnail engine, Lossless Vector GPU Viewer, Multi-PDF Merger & CAD Preview (~510 KB).</b></p>
   <p>
+    <a href="https://lyf19961203-dev.github.io/FlyLook/">Official Site &amp; Demo</a> ·
     <a href="README.md">简体中文</a> ·
     <a href="#quick-start">Quick Start</a> ·
-    <a href="#supported-formats">Supported Formats</a> ·
-    <a href="#benchmarks">Benchmarks</a> ·
+    <a href="#highlights">Highlights</a> ·
     <a href="#build-from-source">Build from Source</a> ·
     <a href="CHANGELOG.md">Changelog</a>
   </p>
@@ -20,36 +20,46 @@
 
 ---
 
-## Highlights
+## 15-Second Demo & Visual Showcase
 
-**FlyLook** is a lightweight, native C++17 / Direct2D Windows Shell thumbnail engine and macOS-inspired Spacebar HD Quick Preview suite crafted for graphic, UI, print, and 3D designers:
-
-- **Lossless Infinite Vector Zoom & 1600% Zero-Black-Screen Viewer**: Viewport source-rect cropping fixes high-zoom black screens up to `1600%`, while `.ai`, `.pdf`, `.svg`, and `.dxf` re-render mathematically sharp vector tiles for any zoomed viewport.
-- **Multi-Page PDF Drag-to-Reorder & Delete Organizer**: Drag page cards to reorder, hover to delete, undo with `Ctrl+Z`, and save losslessly via ISO 32000-1 incremental updates (`Save As` or `Overwrite`).
-- **Native CAD Preview (`.dwg` / `.dxf` / `.dwf`)**: Zero-dependency AutoCAD DWG embedded preview parser + pure C++ Direct2D ASCII DXF vector renderer + DWF support, totaling **26 formats**.
-- **Resizable Fluid Multi-Theme UI & In-App Hot-Updater**: Free-resize responsive settings window with 3 curated themes (`Atelier`, `Apple Light`, `Studio Dark`) + `Auto`, one-click in-app WinHTTP hot-updates, and a direct `Settings` button right inside the viewer bar.
-- **Decoupled Hook Micro-Thread + 4-Thread Parallel GPU Gallery**: `< 0.05 ms` Spacebar hook thread + `~2 MB` idle tray footprint + zero external dependencies (`FlyLook.exe` + `FlyLook.dll`, ~439 KB zipped).
+> 🎬 **15s Demo Video (BGM + UI SFX)**: [**Watch Online on Official Page**](https://lyf19961203-dev.github.io/FlyLook/#demo) · or view [`FlyLook_Demo_BGM_1080p.mp4`](docs/assets/FlyLook_Demo_BGM_1080p.mp4)
 
 <div align="center">
-  <img src="assets/themes-preview.png" alt="FlyLook Themes: Atelier, Apple Light, Studio Dark" width="840" />
+  <img src="assets/01_hero_spacebar_preview.png" alt="Spacebar 0.1s HD Vector Preview across 26 formats" width="840" />
   <br /><br />
-  <img src="assets/pdf-organizer-preview.png" alt="FlyLook PDF Page Organizer" width="760" />
+  <img src="assets/02_folder_gallery_psd.png" alt="4-Thread Parallel Folder Gallery & ICC Color Management" width="840" />
   <br /><br />
-  <img src="assets/folder-preview.png" alt="FlyLook Folder Grid Quick Preview" width="760" />
+  <img src="assets/03_pdf_organizer.png" alt="Lossless Multi-PDF Merge, Drag-to-Reorder & Page Deletion" width="840" />
+  <br /><br />
+  <img src="assets/04_themes_lightweight.png" alt="Three Designer Themes & ~510 KB Lightweight Control Panel" width="840" />
 </div>
+
+---
+
+## Highlights
+
+**FlyLook** is a lightweight, native C++17 / Direct2D Windows Shell thumbnail engine and macOS-inspired Spacebar HD Quick Preview suite crafted for graphic, UI, print, and CAD designers:
+
+- **Illustrator Freeform Gradients (`/ShadingType 4–7`) & True Transparent Canvas**: Promotes Apache-2.0 **Google PDFium** (`pdfium.dll`, fetched once on-demand) to primary rendering engine, faithfully preserving Illustrator freeform gradients and transparent canvas checkerboards while supporting stripped Windows 10 / LTSC builds.
+- **Lossless Infinite Vector Zoom (`1600%`)**: Viewport source-rect cropping eliminates high-zoom black screens up to `1600%`, while `.ai`, `.pdf`, `.svg`, and `.dxf` re-render mathematically sharp vector tiles for any zoomed viewport.
+- **Lossless Multi-PDF Merge, Drag-Reorder & Unsaved Edit Guard**: Right-click or drag-and-drop additional `.pdf` files directly into the viewer to merge, reorder across documents, rotate, delete, undo (`Ctrl+Z`), and save losslessly with an unsaved-changes guard before closing or leaving.
+- **Multi-Artboard Overview, Auto-Synced Sidebar & Smart Navigation**: Multi-artboard `.ai` files open directly in Overview (`Ctrl`/Arrow/Numpad selectable); single-page view opens the auto-scrolling right page sidebar with a left-edge collapse handle; clicking blank stage space returns to Overview.
+- **Native CAD Preview (`.dwg` / `.dxf` / `.dwf`) & 26 Formats**: Zero-dependency AutoCAD DWG embedded preview parser + pure C++ Direct2D ASCII DXF vector renderer + PSD/PSB ICC color management + `Ctrl+C` high-res image copy + full native right-click menu.
+- **Multi-Theme UI & In-App Hot-Updater**: Free-resize responsive settings window with 3 curated themes (`Atelier`, `Apple Light`, `Studio Dark`) + `Auto`, multi-window spacebar preview, and one-click in-app WinHTTP hot-updates.
 
 ---
 
 ## Quick Start
 
-1. Download the latest `FlyLook-vX.Y.Z-win64.zip` from [Releases](../../releases) and extract it.
-2. Double-click **`FlyLook.exe`** and click **Install / Apply**.
+1. Download the latest `FlyLook-v1.9.1-win64.zip` from the [Official Download Page](https://lyf19961203-dev.github.io/FlyLook/) or [Releases](../../releases/latest) and extract it.
+2. Double-click **`FlyLook.exe`** and click **Save & Apply** (no administrator privileges required).
 
 Headless CLI flags:
 ```powershell
 .\FlyLook.exe --install
 .\FlyLook.exe --refresh
 .\FlyLook.exe --preview "poster.ai"
+.\FlyLook.exe --organize "deck.pdf"
 .\FlyLook.exe --uninstall
 ```
 
