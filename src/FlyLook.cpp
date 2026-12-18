@@ -37,6 +37,7 @@
 #include <shlwapi.h>
 #include <shcore.h>
 #include "FlyLookApi.h"
+#include "FlyPdfEditor.h"
 
 #include <wincodec.h>
 #include <d3d11.h>
@@ -5487,6 +5488,76 @@ static bool StreamHasPdfHeader(IStream *stm) {
     return FindTagFast(hdr, cb, "%PDF-", 5) != nullptr;
 }
 
+static bool ParseAiPasteboardBBoxMm(IStream *stm, float &outWmm, float &outHmm) {
+    if (!stm) return false;
+    StreamSeekAbs(stm, 0);
+    std::vector<char> buf(64u * 1024u);
+    ULONG cb = 0;
+    if (FAILED(stm->Read(buf.data(), static_cast<ULONG>(buf.size()), &cb)) || cb < 32) {
+        StreamSeekAbs(stm, 0);
+        return false;
+    }
+    StreamSeekAbs(stm, 0);
+    std::string head(buf.data(), cb);
+    size_t pos = head.find("%%HiResBoundingBox:");
+    if (pos != std::string::npos) pos += 19;
+    else {
+        pos = head.find("%%BoundingBox:");
+        if (pos != std::string::npos) pos += 14;
+    }
+    if (pos == std::string::npos) return false;
+    double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    if (sscanf(head.c_str() + pos, "%lf %lf %lf %lf", &x0, &y0, &x1, &y1) == 4 && x1 > x0 && y1 > y0) {
+        outWmm = static_cast<float>((x1 - x0) * (25.4 / 72.0));
+        outHmm = static_cast<float>((y1 - y0) * (25.4 / 72.0));
+        return true;
+    }
+    return false;
+}
+
+static bool WriteBytesToTempPdfPath(const std::vector<uint8_t> &bytes, std::wstring &outTmpPath) {
+    outTmpPath.clear();
+    if (bytes.empty()) return false;
+    wchar_t tempDir[MAX_PATH] = {};
+    if (GetTempPathW(MAX_PATH, tempDir) == 0) return false;
+    LONG seq = InterlockedIncrement(&g_tempSeq);
+    wchar_t tmpPath[MAX_PATH] = {};
+    _snwprintf(tmpPath, MAX_PATH - 1, L"%lsfl_icc_%lu_%ld.pdf", tempDir, GetCurrentProcessId(), seq);
+    HANDLE hf = CreateFileW(tmpPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    size_t writtenTotal = 0;
+    bool ok = true;
+    while (writtenTotal < bytes.size()) {
+        DWORD chunk = static_cast<DWORD>(std::min<size_t>(bytes.size() - writtenTotal, 4u << 20));
+        DWORD wr = 0;
+        if (!WriteFile(hf, bytes.data() + writtenTotal, chunk, &wr, nullptr) || wr != chunk) { ok = false; break; }
+        writtenTotal += wr;
+    }
+    CloseHandle(hf);
+    if (!ok) { DeleteFileW(tmpPath); return false; }
+    outTmpPath = tmpPath;
+    return true;
+}
+
+static bool TryPrepareCmykColorPatchedPdf(IStream *stm, uint64_t fileSize, int pageIndex,
+                                         std::wstring &outTempPath) {
+    outTempPath.clear();
+    if (!stm || fileSize < 64 || fileSize > 48u * 1024u * 1024u) return false;
+    std::vector<uint8_t> raw;
+    StreamSeekAbs(stm, 0);
+    if (!ReadStreamToVector(stm, 48u * 1024u * 1024u, raw) || raw.size() < 64) {
+        StreamSeekAbs(stm, 0);
+        return false;
+    }
+    StreamSeekAbs(stm, 0);
+
+    std::vector<uint8_t> patched;
+    if (!FlyPdfEditor::TryPatchUntaggedCmykPdfPage(raw.data(), raw.size(), pageIndex, patched)) {
+        return false;
+    }
+    return WriteBytesToTempPdfPath(patched, outTempPath);
+}
+
 static HRESULT RenderPdfAiHighDef(const wchar_t *filePath, IStream *stm, int maxEdgePx, int pageIndex, bool isAi, FlyPreviewResult &res) {
     wcscpy(res.formatLabel, isAi ? L"AI" : L"PDF");
     wcscpy(res.colorInfo, L"Vector");
@@ -5496,8 +5567,28 @@ static HRESULT RenderPdfAiHighDef(const wchar_t *filePath, IStream *stm, int max
     // maxEdgePx == 0 => Full Precision Double-Click Mode (ultra-sharp 3600px vector rasterization!)
     UINT cap = (maxEdgePx <= 0) ? 3600u : static_cast<UINT>(std::max(512, std::min(maxEdgePx, 3600)));
 
+    // Special Pasteboard Mode (pageIndex == -2 for .ai): show full pasteboard including off-artboard elements!
+    if (isAi && pageIndex == -2) {
+        float pbW = 0.0f, pbH = 0.0f;
+        ParseAiPasteboardBBoxMm(stm, pbW, pbH);
+        HBITMAP hXmp = TryExtractXmpThumbnailFast(stm, fileSize, cap, 0);
+        if (hXmp) {
+            res.hBitmap = hXmp;
+            res.pageCount = 1;
+            res.currentPage = 0;
+            res.pageWidthMm = pbW;
+            res.pageHeightMm = pbH;
+            wcscpy(res.colorInfo, L"画板外全貌 · 全画布预览");
+            FillBitmapSizeInfo(hXmp, res);
+            return S_OK;
+        }
+        // Fallback to normal page 0 if no embedded pasteboard thumbnail exists
+        pageIndex = 0;
+    }
+
     HRESULT pdfHr = E_FAIL;
     int pdfStage = 0;
+    bool appliedCmykIcc = false;
     if (EnsureWinPdfApis()) {
         EnsureMtaAlive();
         auto *job = new (std::nothrow) PdfRenderJob();
@@ -5506,7 +5597,21 @@ static HRESULT RenderPdfAiHighDef(const wchar_t *filePath, IStream *stm, int max
             job->pageIndex = (pageIndex > 0) ? static_cast<UINT32>(pageIndex) : 0u;
             job->decorate = false;
             job->style = isAi ? kStyleAi : kStylePdf;
-            if (filePath && filePath[0]) job->directFilePath = filePath;
+
+            // For PDFs with untagged DeviceCMYK (`k`/`K`), apply real print CMYK ICC (JapanColor/SWOP/FOGRA39)
+            // in an ephemeral temp file so colors match Illustrator & Acrobat 100%!
+            if (!isAi) {
+                std::wstring patchedTmp;
+                if (TryPrepareCmykColorPatchedPdf(stm, fileSize, static_cast<int>(job->pageIndex), patchedTmp)) {
+                    job->directFilePath = patchedTmp;
+                    job->tempFileToDelete = patchedTmp;
+                    appliedCmykIcc = true;
+                }
+            }
+
+            if (job->directFilePath.empty() && filePath && filePath[0]) {
+                job->directFilePath = filePath;
+            }
 
             // Only copy stream if direct file WinRT stream API is unavailable
             if (job->directFilePath.empty() || !g_pfnCreateRasOnFile) {
@@ -5531,6 +5636,7 @@ static HRESULT RenderPdfAiHighDef(const wchar_t *filePath, IStream *stm, int max
                         res.currentPage = job->outCurrentPage;
                         res.pageWidthMm = job->outPageWidthMm;
                         res.pageHeightMm = job->outPageHeightMm;
+                        if (appliedCmykIcc) wcscpy(res.colorInfo, L"Vector (ICC)");
                         FillBitmapSizeInfo(res.hBitmap, res);
                         job->Release();
                         return S_OK;
@@ -6593,10 +6699,18 @@ extern "C" HRESULT WINAPI FlyLookRenderVectorRegionW(
         job->reqOutH = std::max(16, std::min(outPxH, 3840));
         job->decorate = false;
         job->style = (ext == L".ai") ? kStyleAi : kStylePdf;
-        job->directFilePath = filePath;
+
+        uint64_t fsz = StreamGetSize(stm);
+        if (ext == L".pdf") {
+            std::wstring patchedTmp;
+            if (TryPrepareCmykColorPatchedPdf(stm, fsz, static_cast<int>(job->pageIndex), patchedTmp)) {
+                job->directFilePath = patchedTmp;
+                job->tempFileToDelete = patchedTmp;
+            }
+        }
+        if (job->directFilePath.empty()) job->directFilePath = filePath;
 
         if (!g_pfnCreateRasOnFile) {
-            uint64_t fsz = StreamGetSize(stm);
             if (fsz > 0 && fsz <= 96u * 1024u * 1024u) {
                 job->memStream = CopyStreamToAgileHGlobalStream(stm, 96u * 1024u * 1024u);
             } else {

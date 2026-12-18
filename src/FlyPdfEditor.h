@@ -667,15 +667,41 @@ static std::string ReplaceParentRefInDict(const std::string &dict, int newParent
     return dict;
 }
 
+static std::string ApplyRotateDeltaInDict(const std::string &dict, int rotDeltaDeg) {
+    int delta = ((rotDeltaDeg % 360) + 360) % 360;
+    if (delta == 0) return dict;
+
+    size_t valPos = 0;
+    if (FindTopLevelKey(dict, "/Rotate", valPos)) {
+        long long origRot = 0;
+        int cons = 0;
+        if (sscanf(dict.c_str() + valPos, "%lld%n", &origRot, &cons) == 1 && cons > 0) {
+            int newRot = static_cast<int>((((origRot + delta) % 360) + 360) % 360);
+            char rep[32] = {};
+            _snprintf(rep, sizeof(rep) - 1, "%d", newRot);
+            return dict.substr(0, valPos) + rep + dict.substr(valPos + static_cast<size_t>(cons));
+        }
+    }
+    size_t closePos = dict.rfind(">>");
+    if (closePos != std::string::npos) {
+        char ins[32] = {};
+        _snprintf(ins, sizeof(ins) - 1, " /Rotate %d ", delta);
+        return dict.substr(0, closePos) + ins + dict.substr(closePos);
+    }
+    return dict;
+}
+
 // ============================================================================
-// Public Entry Point: Lossless Save PDF with Reordered / Deleted Page Indices
+// Public Entry Point: Lossless Save PDF with Reordered / Rotated / Deleted Pages
 // newPageIndices: 0-based indices into original pages (e.g. {2, 0, 1} or {0, 2})
+// pageRotDeltas: optional parallel array of CW rotation deltas (0, 90, 180, 270)
 // ============================================================================
 
 static bool SaveReorderedPdfLossless(const std::wstring &srcPath,
                                      const std::wstring &dstPath,
                                      const std::vector<int> &newPageIndices,
-                                     std::wstring &outErr) {
+                                     std::wstring &outErr,
+                                     const std::vector<int> *pageRotDeltas = nullptr) {
     outErr.clear();
     if (newPageIndices.empty()) {
         outErr = L"至少需要保留 1 个页面，无法保存空 PDF。";
@@ -767,13 +793,19 @@ static bool SaveReorderedPdfLossless(const std::wstring &srcPath,
         patch += " ] >>\nendobj\n";
     }
 
-    // If original PDF had a nested /Pages tree, update /Parent on kept leaf pages to point to root /Pages
+    // Update kept leaf pages that either need /Parent fixed (nested /Pages) or /Rotate updated
     std::unordered_set<int> emittedLeaf;
-    for (int lid : targetLeafIds) {
-        if (needsParentFix.count(lid) && emittedLeaf.insert(lid).second) {
+    for (size_t i = 0; i < targetLeafIds.size(); ++i) {
+        int lid = targetLeafIds[i];
+        int rotDelta = (pageRotDeltas && i < pageRotDeltas->size())
+                           ? ((((*pageRotDeltas)[i] % 360) + 360) % 360)
+                           : 0;
+        bool needParent = (needsParentFix.count(lid) > 0);
+        if ((needParent || rotDelta != 0) && emittedLeaf.insert(lid).second) {
             std::string leafDict;
             if (LoadObjectDict(idx, lid, leafDict)) {
-                std::string fixedDict = ReplaceParentRefInDict(leafDict, pagesObjId);
+                std::string fixedDict = needParent ? ReplaceParentRefInDict(leafDict, pagesObjId) : leafDict;
+                if (rotDelta != 0) fixedDict = ApplyRotateDeltaInDict(fixedDict, rotDelta);
                 updatedOffsets[lid] = baseOff + patch.size();
                 char hdr[48] = {};
                 _snprintf(hdr, sizeof(hdr) - 1, "%d 0 obj\n", lid);
@@ -873,6 +905,461 @@ static bool SaveReorderedPdfLossless(const std::wstring &srcPath,
         outErr = L"覆盖目标 PDF 失败（文件可能正在被 Adobe Acrobat 或其他软件打开占用，建议点击「另存为」）。";
         return false;
     }
+    return true;
+}
+
+// ============================================================================
+// In-Memory Untagged DeviceCMYK PDF Color-Accuracy Patcher
+// Fixes Windows.Data.Pdf washed-out DeviceCMYK rendering (RSWOP.icm mismatch):
+//   - If a standard print CMYK ICC profile (JapanColor2001Coated / USWebCoatedSWOP /
+//     CoatedFOGRA39) is installed on Windows, rewrites raw `k`/`K` to `/FLCMYK cs ... scn`
+//     referencing that real /ICCBased profile in an in-memory incremental update.
+//   - Otherwise (clean Win10/11 PC without print ICC profiles), rewrites raw `k`/`K` to
+//     calibrated sRGB `rg`/`RG` via 16-primary Neugebauer ink-mixing model.
+// Never modifies the file on disk!
+// ============================================================================
+
+static bool LoadPreferredPrintCmykIcc(std::vector<uint8_t> &outIcc) {
+    static SRWLOCK s_iccLock = SRWLOCK_INIT;
+    static bool s_loaded = false;
+    static std::vector<uint8_t> s_cachedIcc;
+
+    AcquireSRWLockShared(&s_iccLock);
+    if (s_loaded) {
+        outIcc = s_cachedIcc;
+        ReleaseSRWLockShared(&s_iccLock);
+        return !outIcc.empty();
+    }
+    ReleaseSRWLockShared(&s_iccLock);
+
+    AcquireSRWLockExclusive(&s_iccLock);
+    if (!s_loaded) {
+        wchar_t sysDir[MAX_PATH] = {};
+        GetSystemDirectoryW(sysDir, MAX_PATH);
+        std::wstring colorDir = std::wstring(sysDir) + L"\\spool\\drivers\\color\\";
+        wchar_t commonProg[MAX_PATH] = {};
+        GetEnvironmentVariableW(L"CommonProgramFiles", commonProg, MAX_PATH);
+        std::wstring adobeDir = (commonProg[0] != 0)
+            ? (std::wstring(commonProg) + L"\\Adobe\\Color\\Profiles\\Recommended\\")
+            : L"";
+
+        const std::wstring candidates[] = {
+            colorDir + L"JapanColor2001Coated.icc",
+            adobeDir + L"JapanColor2001Coated.icc",
+            colorDir + L"USWebCoatedSWOP.icc",
+            adobeDir + L"USWebCoatedSWOP.icc",
+            colorDir + L"CoatedFOGRA39.icc",
+            adobeDir + L"CoatedFOGRA39.icc"
+        };
+        for (const auto &p : candidates) {
+            if (p.size() < 12) continue;
+            HANDLE hf = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf == INVALID_HANDLE_VALUE) continue;
+            LARGE_INTEGER sz = {};
+            if (GetFileSizeEx(hf, &sz) && sz.QuadPart >= 256 && sz.QuadPart <= 8ll * 1024ll * 1024ll) {
+                std::vector<uint8_t> buf(static_cast<size_t>(sz.QuadPart));
+                DWORD rd = 0;
+                if (ReadFile(hf, buf.data(), static_cast<DWORD>(buf.size()), &rd, nullptr) && rd == buf.size()) {
+                    s_cachedIcc.swap(buf);
+                    CloseHandle(hf);
+                    break;
+                }
+            }
+            CloseHandle(hf);
+        }
+        s_loaded = true;
+    }
+    outIcc = s_cachedIcc;
+    ReleaseSRWLockExclusive(&s_iccLock);
+    return !outIcc.empty();
+}
+
+static void NeugebauerCmykToSrgb(double c, double m, double y, double k, double &r, double &g, double &b) {
+    c = std::max(0.0, std::min(1.0, c));
+    m = std::max(0.0, std::min(1.0, m));
+    y = std::max(0.0, std::min(1.0, y));
+    k = std::max(0.0, std::min(1.0, k));
+    // Japan Color 2001 Coated / ISO 12647-2 16 Neugebauer halftone primaries
+    static const double kPrim[16][3] = {
+        {1.000, 1.000, 1.000}, // 0000 Paper
+        {0.000, 0.627, 0.914}, // 1000 C
+        {0.894, 0.000, 0.498}, // 0100 M
+        {0.114, 0.125, 0.533}, // 1100 CM
+        {1.000, 0.945, 0.000}, // 0010 Y
+        {0.000, 0.600, 0.267}, // 1010 CY
+        {0.902, 0.000, 0.071}, // 0110 MY
+        {0.251, 0.129, 0.059}, // 1110 CMY
+        {0.137, 0.094, 0.082}, // 0001 K
+        {0.000, 0.157, 0.255}, // 1001 CK
+        {0.259, 0.039, 0.118}, // 0101 MK
+        {0.055, 0.051, 0.157}, // 1101 CMK
+        {0.220, 0.165, 0.035}, // 0011 YK
+        {0.024, 0.145, 0.075}, // 1011 CYK
+        {0.259, 0.043, 0.035}, // 0111 MYK
+        {0.039, 0.024, 0.024}  // 1111 CMYK
+    };
+    const double wc[2] = {1.0 - c, c};
+    const double wm[2] = {1.0 - m, m};
+    const double wy[2] = {1.0 - y, y};
+    const double wk[2] = {1.0 - k, k};
+    r = g = b = 0.0;
+    for (int idx = 0; idx < 16; ++idx) {
+        double w = wc[idx & 1] * wm[(idx >> 1) & 1] * wy[(idx >> 2) & 1] * wk[(idx >> 3) & 1];
+        r += w * kPrim[idx][0];
+        g += w * kPrim[idx][1];
+        b += w * kPrim[idx][2];
+    }
+    r = std::max(0.0, std::min(1.0, r));
+    g = std::max(0.0, std::min(1.0, g));
+    b = std::max(0.0, std::min(1.0, b));
+}
+
+static bool IsPdfNumToken(const char *s, size_t n, double &val) {
+    if (n == 0 || n > 32) return false;
+    bool hasDigit = false, hasDot = false;
+    size_t i = 0;
+    if (s[0] == '+' || s[0] == '-') i = 1;
+    for (; i < n; ++i) {
+        char ch = s[i];
+        if (ch >= '0' && ch <= '9') hasDigit = true;
+        else if (ch == '.' && !hasDot) hasDot = true;
+        else return false;
+    }
+    if (!hasDigit) return false;
+    char tmp[40] = {};
+    memcpy(tmp, s, n);
+    val = atof(tmp);
+    return true;
+}
+
+static bool RewriteDeviceCmykContentStream(const std::string &in, bool useIccSpace, std::string &out) {
+    struct Tok { size_t pos; size_t len; bool isNum; double val; };
+    std::vector<Tok> stack;
+    stack.reserve(16);
+
+    out.clear();
+    out.reserve(in.size() + 256);
+    size_t emitCursor = 0;
+    bool modified = false;
+
+    const char *s = in.data();
+    const size_t n = in.size();
+    size_t i = 0;
+
+    auto isDelim = [](char c) -> bool {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\0' ||
+               c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' ||
+               c == '{' || c == '}' || c == '/' || c == '%';
+    };
+
+    while (i < n) {
+        char c = s[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\0') {
+            ++i;
+            continue;
+        }
+        if (c == '%') {
+            while (i < n && s[i] != '\n' && s[i] != '\r') ++i;
+            continue;
+        }
+        if (c == '(') {
+            int depth = 1;
+            ++i;
+            while (i < n && depth > 0) {
+                if (s[i] == '\\' && i + 1 < n) { i += 2; continue; }
+                if (s[i] == '(') ++depth;
+                else if (s[i] == ')') --depth;
+                ++i;
+            }
+            stack.clear();
+            continue;
+        }
+        if (c == '<') {
+            if (i + 1 < n && s[i + 1] == '<') { i += 2; stack.clear(); continue; }
+            ++i;
+            while (i < n && s[i] != '>') ++i;
+            if (i < n) ++i;
+            stack.clear();
+            continue;
+        }
+        if (c == '>' && i + 1 < n && s[i + 1] == '>') { i += 2; stack.clear(); continue; }
+        if (c == '[' || c == ']' || c == '{' || c == '}') { ++i; stack.clear(); continue; }
+        if (c == '/') {
+            ++i;
+            while (i < n && !isDelim(s[i])) ++i;
+            stack.clear();
+            continue;
+        }
+
+        size_t start = i;
+        while (i < n && !isDelim(s[i])) ++i;
+        size_t len = i - start;
+
+        // Inline image safety: skip BI ... ID ... EI
+        if (len == 2 && s[start] == 'I' && s[start + 1] == 'D') {
+            // Abort stream rewrite safely on inline image streams
+            return false;
+        }
+
+        double numVal = 0.0;
+        if (IsPdfNumToken(s + start, len, numVal)) {
+            stack.push_back({start, len, true, numVal});
+            if (stack.size() > 8) stack.erase(stack.begin());
+            continue;
+        }
+
+        if (len == 1 && (s[start] == 'k' || s[start] == 'K') && stack.size() >= 4) {
+            const Tok &t0 = stack[stack.size() - 4];
+            const Tok &t1 = stack[stack.size() - 3];
+            const Tok &t2 = stack[stack.size() - 2];
+            const Tok &t3 = stack[stack.size() - 1];
+            if (t0.isNum && t1.isNum && t2.isNum && t3.isNum && t0.pos >= emitCursor) {
+                bool isStroke = (s[start] == 'K');
+                out.append(s + emitCursor, t0.pos - emitCursor);
+                char rep[128] = {};
+                if (useIccSpace) {
+                    _snprintf(rep, sizeof(rep) - 1, "%s %.4g %.4g %.4g %.4g %s",
+                              isStroke ? "/FLCMYK CS" : "/FLCMYK cs",
+                              t0.val, t1.val, t2.val, t3.val,
+                              isStroke ? "SCN" : "scn");
+                } else {
+                    double r = 0, g = 0, b = 0;
+                    NeugebauerCmykToSrgb(t0.val, t1.val, t2.val, t3.val, r, g, b);
+                    _snprintf(rep, sizeof(rep) - 1, "%.4f %.4f %.4f %s",
+                              r, g, b, isStroke ? "RG" : "rg");
+                }
+                out += rep;
+                emitCursor = start + len;
+                modified = true;
+            }
+        }
+        stack.clear();
+    }
+
+    if (!modified) return false;
+    if (emitCursor < n) out.append(s + emitCursor, n - emitCursor);
+    return true;
+}
+
+static std::string InjectColorSpaceInResDict(const std::string &resDict, int csArrayObjId) {
+    char csEntry[64] = {};
+    _snprintf(csEntry, sizeof(csEntry) - 1, "/FLCMYK %d 0 R", csArrayObjId);
+
+    size_t csValPos = 0;
+    if (FindTopLevelKey(resDict, "/ColorSpace", csValPos)) {
+        // Inline /ColorSpace << ... >>
+        if (csValPos + 1 < resDict.size() && resDict[csValPos] == '<' && resDict[csValPos + 1] == '<') {
+            return resDict.substr(0, csValPos + 2) + csEntry + " " + resDict.substr(csValPos + 2);
+        }
+        // Indirect /ColorSpace N 0 R — handled by caller if needed; skip inline rewrite
+        return "";
+    }
+    size_t closePos = resDict.rfind(">>");
+    if (closePos == std::string::npos) return "";
+    return resDict.substr(0, closePos) + " /ColorSpace<<" + csEntry + ">> " + resDict.substr(closePos);
+}
+
+static bool TryPatchUntaggedCmykPdfPage(const uint8_t *pdfBytes, size_t pdfLen,
+                                        int targetPageIndex,
+                                        std::vector<uint8_t> &outPatchedPdf) {
+    outPatchedPdf.clear();
+    if (!pdfBytes || pdfLen < 64 || pdfLen > 64u * 1024u * 1024u) return false;
+    if (memcmp(pdfBytes, "%PDF-", 5) != 0) return false;
+
+    PdfDocumentIndex idx;
+    idx.data.assign(pdfBytes, pdfBytes + pdfLen);
+
+    size_t tailSz = std::min<size_t>(pdfLen, 2048u);
+    std::string tail(reinterpret_cast<const char *>(pdfBytes + pdfLen - tailSz), tailSz);
+    size_t sxPos = tail.rfind("startxref");
+    if (sxPos == std::string::npos) return false;
+    unsigned long long startXrefOff = 0;
+    if (sscanf(tail.c_str() + sxPos + 9, "%llu", &startXrefOff) != 1 || startXrefOff >= pdfLen) return false;
+    idx.lastStartXref = startXrefOff;
+    if (!ParseXRefAt(idx, startXrefOff) || idx.rootObj <= 0) return false;
+
+    std::string rootDict;
+    if (!LoadObjectDict(idx, idx.rootObj, rootDict)) return false;
+    int pagesObjId = -1;
+    if (!ReadDictRef(rootDict, "/Pages", pagesObjId) || pagesObjId <= 0) return false;
+
+    std::vector<int> leafPages;
+    std::unordered_set<int> needsParentFix;
+    std::unordered_set<int> visited;
+    CollectLeafPages(idx, pagesObjId, pagesObjId, leafPages, needsParentFix, visited);
+    if (leafPages.empty()) return false;
+
+    int pageIdx = std::max(0, std::min(targetPageIndex, static_cast<int>(leafPages.size()) - 1));
+    int pageObjId = leafPages[static_cast<size_t>(pageIdx)];
+    std::string pageDict;
+    if (!LoadObjectDict(idx, pageObjId, pageDict)) return false;
+
+    // Collect /Contents indirect object IDs (single ref or array of refs)
+    std::vector<int> contentIds;
+    int singleContentId = -1;
+    if (ReadDictRef(pageDict, "/Contents", singleContentId) && singleContentId > 0) {
+        contentIds.push_back(singleContentId);
+    } else {
+        ReadDictRefArray(pageDict, "/Contents", contentIds);
+    }
+    if (contentIds.empty() || contentIds.size() > 16) return false;
+
+    std::vector<uint8_t> iccBytes;
+    bool useIccSpace = LoadPreferredPrintCmykIcc(iccBytes);
+
+    // Check if we can inject /FLCMYK into /Resources if useIccSpace
+    int resRefId = -1;
+    std::string resInlineDict;
+    size_t resValPos = 0, resDictEnd = 0;
+    bool hasInlineRes = false;
+    if (useIccSpace) {
+        if (ReadDictRef(pageDict, "/Resources", resRefId) && resRefId > 0) {
+            if (!LoadObjectDict(idx, resRefId, resInlineDict)) useIccSpace = false;
+        } else if (FindTopLevelKey(pageDict, "/Resources", resValPos) &&
+                   ExtractDictAt(pageDict.data(), pageDict.size(), resValPos, resInlineDict, resDictEnd)) {
+            hasInlineRes = true;
+        } else {
+            useIccSpace = false;
+        }
+        if (useIccSpace) {
+            // If /ColorSpace inside /Resources is an indirect ref (not inline <<>>), fall back cleanly to Neugebauer RGB
+            size_t csPos = 0;
+            if (FindTopLevelKey(resInlineDict, "/ColorSpace", csPos) &&
+                !(csPos + 1 < resInlineDict.size() && resInlineDict[csPos] == '<' && resInlineDict[csPos + 1] == '<')) {
+                useIccSpace = false;
+            }
+        }
+    }
+
+    // Decompress & rewrite any content stream that contains raw DeviceCMYK `k`/`K`
+    std::map<int, std::string> rewrittenStreams;
+    for (int cid : contentIds) {
+        auto it = idx.xref.find(cid);
+        if (it == idx.xref.end() || it->second.type != 1 || it->second.field2 >= idx.data.size()) continue;
+        std::string stmDict;
+        size_t stmDictEnd = 0;
+        if (!ExtractDictAt(reinterpret_cast<const char *>(idx.data.data()), idx.data.size(),
+                           static_cast<size_t>(it->second.field2), stmDict, stmDictEnd)) continue;
+        std::vector<uint8_t> rawBytes;
+        if (!ExtractObjectStreamBytes(idx, stmDictEnd, stmDict, rawBytes) || rawBytes.empty()) continue;
+        if (rawBytes.size() > 8u * 1024u * 1024u) continue;
+        std::string inText(reinterpret_cast<const char *>(rawBytes.data()), rawBytes.size());
+        std::string outText;
+        if (RewriteDeviceCmykContentStream(inText, useIccSpace, outText)) {
+            rewrittenStreams[cid] = std::move(outText);
+        }
+    }
+    if (rewrittenStreams.empty()) return false;
+
+    // Build ISO 32000-1 incremental update in memory!
+    int nextObjId = std::max(idx.sizeVal, 1);
+    for (const auto &kv : idx.xref) nextObjId = std::max(nextObjId, kv.first + 1);
+
+    std::string patch = "\n";
+    std::map<int, uint64_t> updatedOffsets;
+    const uint64_t baseOff = static_cast<uint64_t>(idx.data.size());
+
+    if (useIccSpace) {
+        int iccStmObj = nextObjId++;
+        int iccArrObj = nextObjId++;
+
+        updatedOffsets[iccStmObj] = baseOff + patch.size();
+        char ihdr[96] = {};
+        _snprintf(ihdr, sizeof(ihdr) - 1, "%d 0 obj\n<</N 4/Length %zu>>\nstream\n", iccStmObj, iccBytes.size());
+        patch += ihdr;
+        patch.append(reinterpret_cast<const char *>(iccBytes.data()), iccBytes.size());
+        patch += "\nendstream\nendobj\n";
+
+        updatedOffsets[iccArrObj] = baseOff + patch.size();
+        char ahdr[96] = {};
+        _snprintf(ahdr, sizeof(ahdr) - 1, "%d 0 obj\n[/ICCBased %d 0 R]\nendobj\n", iccArrObj, iccStmObj);
+        patch += ahdr;
+
+        std::string newRes = InjectColorSpaceInResDict(resInlineDict, iccArrObj);
+        if (newRes.empty()) return false;
+
+        if (hasInlineRes) {
+            std::string newPageDict = pageDict.substr(0, resValPos) + newRes + pageDict.substr(resDictEnd);
+            updatedOffsets[pageObjId] = baseOff + patch.size();
+            char phdr[48] = {};
+            _snprintf(phdr, sizeof(phdr) - 1, "%d 0 obj\n", pageObjId);
+            patch += phdr;
+            patch += newPageDict;
+            patch += "\nendobj\n";
+        } else {
+            updatedOffsets[resRefId] = baseOff + patch.size();
+            char rhdr[48] = {};
+            _snprintf(rhdr, sizeof(rhdr) - 1, "%d 0 obj\n", resRefId);
+            patch += rhdr;
+            patch += newRes;
+            patch += "\nendobj\n";
+        }
+    }
+
+    for (const auto &kv : rewrittenStreams) {
+        updatedOffsets[kv.first] = baseOff + patch.size();
+        char chdr[96] = {};
+        _snprintf(chdr, sizeof(chdr) - 1, "%d 0 obj\n<</Length %zu>>\nstream\n", kv.first, kv.second.size());
+        patch += chdr;
+        patch += kv.second;
+        patch += "\nendstream\nendobj\n";
+    }
+
+    int maxObjId = nextObjId;
+    for (const auto &kv : updatedOffsets) maxObjId = std::max(maxObjId, kv.first + 1);
+    uint64_t newXrefOff = baseOff + patch.size();
+
+    if (!idx.usesXRefStream) {
+        patch += "xref\n";
+        for (const auto &kv : updatedOffsets) {
+            char line[64] = {};
+            _snprintf(line, sizeof(line) - 1, "%d 1\n%010llu 00000 n \n",
+                      kv.first, static_cast<unsigned long long>(kv.second));
+            patch += line;
+        }
+        char trBuf[256] = {};
+        _snprintf(trBuf, sizeof(trBuf) - 1,
+                  "trailer\n<< /Size %d /Root %d 0 R /Prev %llu >>\nstartxref\n%llu\n%%%%EOF\n",
+                  maxObjId, idx.rootObj,
+                  static_cast<unsigned long long>(idx.lastStartXref),
+                  static_cast<unsigned long long>(newXrefOff));
+        patch += trBuf;
+    } else {
+        int xrefObjId = maxObjId;
+        updatedOffsets[xrefObjId] = newXrefOff;
+        int newSize = xrefObjId + 1;
+        std::string indexStr;
+        std::vector<uint8_t> xbin;
+        for (const auto &kv : updatedOffsets) {
+            char ib[32] = {};
+            _snprintf(ib, sizeof(ib) - 1, " %d 1", kv.first);
+            indexStr += ib;
+            uint32_t off32 = static_cast<uint32_t>(kv.second);
+            xbin.push_back(1);
+            xbin.push_back(static_cast<uint8_t>((off32 >> 24) & 0xFFu));
+            xbin.push_back(static_cast<uint8_t>((off32 >> 16) & 0xFFu));
+            xbin.push_back(static_cast<uint8_t>((off32 >> 8) & 0xFFu));
+            xbin.push_back(static_cast<uint8_t>(off32 & 0xFFu));
+            xbin.push_back(0);
+            xbin.push_back(0);
+        }
+        char xhdr[320] = {};
+        _snprintf(xhdr, sizeof(xhdr) - 1,
+                  "%d 0 obj\n<< /Type /XRef /Size %d /Root %d 0 R /Prev %llu /W [1 4 2] /Index [%s ] /Length %zu >>\nstream\n",
+                  xrefObjId, newSize, idx.rootObj,
+                  static_cast<unsigned long long>(idx.lastStartXref),
+                  indexStr.c_str(), xbin.size());
+        patch += xhdr;
+        patch.append(reinterpret_cast<const char *>(xbin.data()), xbin.size());
+        char xend[128] = {};
+        _snprintf(xend, sizeof(xend) - 1, "\nendstream\nendobj\nstartxref\n%llu\n%%%%EOF\n",
+                  static_cast<unsigned long long>(newXrefOff));
+        patch += xend;
+    }
+
+    outPatchedPdf.resize(idx.data.size() + patch.size());
+    memcpy(outPatchedPdf.data(), idx.data.data(), idx.data.size());
+    memcpy(outPatchedPdf.data() + idx.data.size(), patch.data(), patch.size());
     return true;
 }
 

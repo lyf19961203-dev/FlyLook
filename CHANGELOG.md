@@ -2,6 +2,17 @@
 
 All notable changes to **FlyLook** will be documented in this file.
 
+## [v1.6.0] - 2026-12-18
+
+### Added
+- **Collapsible Acrobat-Style Right Page Sidebar**: Multi-page PDFs open with a sleek collapsible right thumbnail sidebar featuring an interactive thumbnail size slider, drag-and-drop page reordering, hover floating action pills (rotate CW 90° / rotate CCW 90° / delete), `Ctrl+Z` undo, and sticky bottom lossless save controls (updating `/Kids`, `/Count`, and `/Rotate` via ISO 32000-1 incremental updates in `FlyPdfEditor.h`).
+- **All-Pages / All-Artboards Overview Mode (`全部页面` / `G`)**: One-click toggle between Single-Page HD View and a responsive multi-column contact sheet showing all pages/artboards simultaneously for `.pdf`, `.ai`, `.cdr`, `.tif`, and `.gif` (with `Ctrl+Wheel` card scaling and double-click drill-in).
+- **AI Off-Artboard Pasteboard Toggle (`画板外` / `P`)**: Adds a one-click top-bar toggle when previewing `.ai` files to view off-artboard pasteboard content alongside the lossless vector artboard view.
+- **Image Viewer Rotate & Mirror Controls**: Adds 0 ms GPU-accelerated Rotate Left (`↺` / `L`), Rotate Right (`↻` / `R`), Flip Horizontal (`⇄` / `H`), and Flip Vertical (`⇅` / `V`) buttons to the viewer bottom HUD bar.
+
+### Fixed
+- **Untagged `DeviceCMYK` PDF Color Shift**: Automatically detects PDF pages using unprofiled `DeviceCMYK` (`k`/`K` operators) and applies an ephemeral in-memory print ICC patch (`JapanColor2001Coated` / `USWebCoatedSWOP` / `CoatedFOGRA39`, with a zero-dependency 16-primary Neugebauer CMYK→sRGB fallback on clean Windows 10/11 PCs), matching Adobe Illustrator & Acrobat colors without ever modifying the source file on disk.
+
 ## [v1.5.1] - 2026-12-18
 
 ### Fixed
