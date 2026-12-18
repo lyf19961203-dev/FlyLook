@@ -6,7 +6,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "v1.7.0",
+    [string]$Version = "v1.8.0",
     [string]$ZigPath = ""
 )
 

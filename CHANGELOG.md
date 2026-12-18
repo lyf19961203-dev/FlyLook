@@ -2,6 +2,19 @@
 
 All notable changes to **FlyLook** will be documented in this file.
 
+## [v1.8.0] - 2026-12-18
+
+### Added
+- **True Transparent Canvas Checkerboard for `.ai` Files**: Renders `.ai` artboards onto a transparent alpha surface (while keeping `.pdf` pages on crisp white paper), displaying an authentic transparency checkerboard across single-page HD view, 1600% lossless vector zoom tiles, multi-artboard overview cards, and right sidebar thumbnails.
+- **Multi-Artboard `.ai` Auto-Opens in Overview (`总览`)**: Opening a multi-artboard `.ai` file now enters the crisp vector multi-artboard grid directly by default; double-click any artboard to inspect in single-page HD mode.
+- **Full Native Right-Click Context Menu & `Ctrl+C` Image Copy**: Added a context-aware Win32 right-click menu on canvas and sidebar/overview cards (Copy Image to Clipboard, Fit / 1:1, Rotate / Flip, Overview / Sidebar toggles, per-page PDF Rotate / Delete / Undo / Lossless Save As & Overwrite, Open Externally, Locate in Explorer, Copy File Path, Open Settings) plus `Ctrl+C` instant clipboard copy.
+- **100% China-Direct Networking (Zero VPN Required)**: Added `docs/version.json` manifest and prioritized same-origin GitHub Pages CDN for update checks, in-app hot-updates, on-demand PDFium downloads, and the official download landing page.
+
+### Changed & Fixed
+- **Fixed Missing Illustrator Freeform Gradient Colors (`/ShadingType 4/5/6/7`)**: Promoted Apache-2.0 Google PDFium (`pdfium.dll`) to primary rendering engine when installed and enabled one-time silent background download on any Windows 10/11 PC opening `.ai`/`.pdf` files, eliminating white gradient center blowouts in `Windows.Data.Pdf`.
+- **Auto-Hiding Translucent Prev/Next Chevrons**: Left/right file navigation chevrons (`‹` / `›`) now remain completely hidden until the pointer approaches the left/right canvas edges and render at subtle low opacity (`42%` / `78%` hover) so artwork edges are never obstructed.
+- **Ultra-Clean Top Bar on Standard Images**: Removed redundant top-bar `定位文件` button on raster images (moved to the right-click context menu).
+
 ## [v1.7.0] - 2026-12-18
 
 ### Added

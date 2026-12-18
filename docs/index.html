@@ -111,7 +111,7 @@
       <a class="brand" href="https://github.com/lyf19961203-dev/FlyLook">
         <img src="./assets/logo.png" alt="FlyLook" />
         <span>FlyLook</span>
-        <span class="ver-pill" id="verBadge">v1.7.0</span>
+        <span class="ver-pill" id="verBadge">v1.8.0</span>
       </a>
       <nav>
         <a href="#features">核心特性</a>
@@ -128,15 +128,15 @@
         无需安装 Ghostscript 或庞大运行库，整包仅约 420 KB。支持 AI、PSD、PDF、SVG、EPS、CDR、CAD (DWG/DXF) 与常见图片，按空格秒看高清与子文件夹画廊，内置软件内一键热升级。
       </p>
       <div class="cta-row">
-        <a id="dlPrimary" class="btn btn-primary" href="./downloads/FlyLook-v1.7.0-win64.zip" download="FlyLook-v1.7.0-win64.zip">
-          立即免费下载（高速直链）
+        <a id="dlPrimary" class="btn btn-primary" href="./downloads/FlyLook-v1.8.0-win64.zip" download="FlyLook-v1.8.0-win64.zip">
+          立即免费下载（国内直连高速）
         </a>
-        <a id="dlGithub" class="btn btn-secondary" href="https://github.com/lyf19961203-dev/FlyLook/releases/download/v1.7.0/FlyLook-v1.7.0-win64.zip">
+        <a id="dlGithub" class="btn btn-secondary" href="https://github.com/lyf19961203-dev/FlyLook/releases/download/v1.8.0/FlyLook-v1.8.0-win64.zip">
           GitHub 官方发布下载
         </a>
       </div>
       <div class="meta-note" id="metaNote">
-        最新版 <strong id="verText">v1.7.0</strong> · 绿色便携 ZIP（解压双击 FlyLook.exe 一键生效，免管理员权限）
+        最新版 <strong id="verText">v1.8.0</strong> · 绿色便携 ZIP（解压双击 FlyLook.exe 一键生效，免管理员权限 · 升级与组件下载均支持国内直连）
       </div>
     </section>
 
@@ -193,30 +193,35 @@
   </div>
 
   <script>
-    fetch('https://api.github.com/repos/lyf19961203-dev/FlyLook/releases/latest')
-      .then(r => r.ok ? r.json() : null)
-      .then(d => {
-        if (!d || !d.tag_name) return;
-        const tag = d.tag_name;
-        const asset = (d.assets || []).find(a => a.name.endsWith('-win64.zip'));
-        const url = asset ? asset.browser_download_url : `https://github.com/lyf19961203-dev/FlyLook/releases/download/${tag}/FlyLook-${tag}-win64.zip`;
+    (function () {
+      function applyMeta(tag, primaryHref, githubHref) {
+        if (!tag) return;
         document.getElementById('verBadge').textContent = tag;
         document.getElementById('verText').textContent = tag;
-        document.getElementById('dlGithub').href = url;
-        // Same-origin GitHub Pages CDN download (guaranteed 100% reachable whenever this page loads!)
         const primary = document.getElementById('dlPrimary');
-        if (tag === 'v1.7.0') {
-          primary.href = './downloads/FlyLook-v1.7.0-win64.zip';
-          primary.setAttribute('download', 'FlyLook-v1.7.0-win64.zip');
-        } else {
-          primary.href = './downloads/FlyLook-latest-win64.zip';
-          primary.setAttribute('download', `FlyLook-${tag}-win64.zip`);
-        }
-        if (asset && asset.size) {
-          const kb = (asset.size / 1024).toFixed(1);
-          document.getElementById('metaNote').innerHTML = `最新版 <strong>${tag}</strong>（${kb} KB）· 绿色便携 ZIP（解压双击 FlyLook.exe 一键生效，免管理员权限）`;
-        }
-      }).catch(() => {});
+        primary.href = primaryHref || `./downloads/FlyLook-${tag}-win64.zip`;
+        primary.setAttribute('download', `FlyLook-${tag}-win64.zip`);
+        document.getElementById('dlGithub').href = githubHref || `https://github.com/lyf19961203-dev/FlyLook/releases/download/${tag}/FlyLook-${tag}-win64.zip`;
+      }
+      // Primary: same-origin version.json (100% China-direct, zero VPN needed)
+      fetch('./version.json?t=' + Math.floor(Date.now() / 60000))
+        .then(r => r.ok ? r.json() : null)
+        .then(d => {
+          if (d && d.version) {
+            applyMeta(d.version, `./downloads/FlyLook-${d.version}-win64.zip`, d.github_url);
+            return;
+          }
+          return fetch('https://api.github.com/repos/lyf19961203-dev/FlyLook/releases/latest')
+            .then(r => r.ok ? r.json() : null)
+            .then(g => {
+              if (g && g.tag_name) {
+                applyMeta(g.tag_name, './downloads/FlyLook-latest-win64.zip',
+                  `https://github.com/lyf19961203-dev/FlyLook/releases/download/${g.tag_name}/FlyLook-${g.tag_name}-win64.zip`);
+              }
+            });
+        })
+        .catch(() => {});
+    })();
   </script>
 </body>
 </html>

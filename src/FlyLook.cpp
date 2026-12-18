@@ -1727,9 +1727,11 @@ struct PdfRenderJob {
     float normX = 0.0f, normY = 0.0f, normW = 1.0f, normH = 1.0f;
     int reqOutW = 0, reqOutH = 0;
     bool decorate = true;
+    bool transparentBg = false;
     FormatBannerStyle style = kStyleAi;
     HBITMAP hbmp = nullptr;
     WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+    BOOL outHasTransparency = FALSE;
     int outPageCount = 0;
     int outCurrentPage = 0;
     float outPageWidthMm = 0.0f;
@@ -1878,7 +1880,8 @@ static HRESULT RenderPdfPageViaD2DNative(IPdfPage_Local *pPage, const WinRtSize 
     }
     params.DestinationWidth = static_cast<UINT>(artW);
     params.DestinationHeight = static_cast<UINT>(artH);
-    params.BackgroundColor = {1.0f, 1.0f, 1.0f, 1.0f};
+    params.BackgroundColor = job->transparentBg ? D2D1_COLOR_F{0.0f, 0.0f, 0.0f, 0.0f}
+                                                : D2D1_COLOR_F{1.0f, 1.0f, 1.0f, 1.0f};
     params.IgnoreHighContrast = TRUE;
 
     d2d.d2dCtx1->SetTarget(targetBmp);
@@ -1886,7 +1889,8 @@ static HRESULT RenderPdfPageViaD2DNative(IPdfPage_Local *pPage, const WinRtSize 
     d2d.d2dCtx1->SetDpi(96.0f, 96.0f);
     d2d.d2dCtx1->SetTransform(D2D1::Matrix3x2F::Identity());
     d2d.d2dCtx1->BeginDraw();
-    d2d.d2dCtx1->Clear(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+    d2d.d2dCtx1->Clear(job->transparentBg ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f)
+                                          : D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
     HRESULT hrRender = d2d.pdfRenderer->RenderPageToDeviceContext(pPage, d2d.d2dCtx1, &params);
     HRESULT hrEnd = d2d.d2dCtx1->EndDraw();
     d2d.d2dCtx1->SetTarget(nullptr);
@@ -1898,7 +1902,7 @@ static HRESULT RenderPdfPageViaD2DNative(IPdfPage_Local *pPage, const WinRtSize 
         return FAILED(hrRender) ? hrRender : hrEnd;
     }
 
-    hr = d2d.ReadBackToHBitmap(targetBmp, artW, artH, true, outBmp);
+    hr = d2d.ReadBackToHBitmap(targetBmp, artW, artH, !job->transparentBg, outBmp);
     SafeRelease(targetBmp);
     return hr;
 }
@@ -2197,10 +2201,22 @@ static DWORD WINAPI PdfRenderMtaThreadProc(LPVOID param) {
         }
 
         if (SUCCEEDED(hr) && hbmp) {
-            WTS_ALPHATYPE alpha = WTSAT_RGB;
+            BOOL hasTrans = FALSE;
+            if (job->transparentBg && !job->decorate) {
+                DIBSECTION ds = {};
+                if (GetObjectW(hbmp, sizeof(ds), &ds) == sizeof(ds) && ds.dsBm.bmBits && ds.dsBm.bmBitsPixel == 32) {
+                    const auto *px = static_cast<const uint32_t *>(ds.dsBm.bmBits);
+                    size_t n = static_cast<size_t>(ds.dsBm.bmWidth) * static_cast<size_t>(std::abs(ds.dsBm.bmHeight));
+                    for (size_t i = 0; i < n; i += 4) {
+                        if ((px[i] >> 24) < 250u) { hasTrans = TRUE; break; }
+                    }
+                }
+            }
+            WTS_ALPHATYPE alpha = hasTrans ? WTSAT_ARGB : WTSAT_RGB;
             if (job->decorate) DecorateThumbnail(&hbmp, &alpha, job->cx, job->style);
             job->hbmp = hbmp;
             job->alpha = alpha;
+            job->outHasTransparency = hasTrans;
             job->hr = S_OK;
         } else {
             if (hbmp) DeleteObject(hbmp);
@@ -2326,11 +2342,12 @@ static bool ShouldForcePdfiumForTesting() {
 
 static HRESULT RenderPdfStreamViaPdfium(IStream *stm, UINT cx, int pageIndex,
                                         bool useSourceRect, float normX, float normY, float normW, float normH,
-                                        int reqOutW, int reqOutH,
-                                        HBITMAP *outBmp, int *outPageCount, int *outCurrentPage,
+                                        int reqOutW, int reqOutH, bool transparentBg,
+                                        HBITMAP *outBmp, BOOL *outHasTransparency, int *outPageCount, int *outCurrentPage,
                                         float *outWidthMm, float *outHeightMm) {
     if (!stm || !outBmp) return E_INVALIDARG;
     *outBmp = nullptr;
+    if (outHasTransparency) *outHasTransparency = FALSE;
 
     uint64_t fsz = StreamGetSize(stm);
     if (fsz < 32 || fsz > 0x7FFFFFFFull) return E_FAIL;
@@ -2405,7 +2422,7 @@ static HRESULT RenderPdfStreamViaPdfium(IStream *stm, UINT cx, int pageIndex,
         return E_FAIL;
     }
 
-    g_pdfium.BitmapFillRect(fbmp, 0, 0, artW, artH, 0xFFFFFFFFu);
+    g_pdfium.BitmapFillRect(fbmp, 0, 0, artW, artH, transparentBg ? 0x00000000u : 0xFFFFFFFFu);
 
     if (useSourceRect) {
         float nx = std::max(0.0f, std::min(0.999f, normX));
@@ -2425,10 +2442,28 @@ static HRESULT RenderPdfStreamViaPdfium(IStream *stm, UINT cx, int pageIndex,
     g_pdfium.ClosePage(page);
     g_pdfium.CloseDocument(doc);
 
-    // Ensure opaque alpha across all pixels
     auto *px = static_cast<uint32_t *>(pBits);
     const size_t totalPx = static_cast<size_t>(artW) * static_cast<size_t>(artH);
-    for (size_t i = 0; i < totalPx; ++i) px[i] |= 0xFF000000u;
+    if (transparentBg) {
+        bool hasTrans = false;
+        for (size_t i = 0; i < totalPx; ++i) {
+            uint32_t v = px[i];
+            uint32_t a = (v >> 24) & 0xFFu;
+            if (a < 250u) hasTrans = true;
+            if (a == 0u) {
+                px[i] = 0u;
+            } else if (a < 255u) {
+                // Convert straight BGRA from PDFium to premultiplied BGRA for Direct2D
+                uint32_t r = (((v >> 16) & 0xFFu) * a + 127u) / 255u;
+                uint32_t g = (((v >> 8)  & 0xFFu) * a + 127u) / 255u;
+                uint32_t b = ((v & 0xFFu) * a + 127u) / 255u;
+                px[i] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+        if (outHasTransparency) *outHasTransparency = hasTrans ? TRUE : FALSE;
+    } else {
+        for (size_t i = 0; i < totalPx; ++i) px[i] |= 0xFF000000u;
+    }
 
     *outBmp = hbmp;
     return S_OK;
@@ -2533,8 +2568,8 @@ public:
             // Layer 2 Fallback: Google PDFium (pdfium.dll) for stripped Windows 10 / LTSC Explorer thumbnails!
             if (FAILED(hr)) {
                 HBITMAP hPdfium = nullptr;
-                if (SUCCEEDED(RenderPdfStreamViaPdfium(m_pStream, cx, 0, false, 0, 0, 1, 1, 0, 0,
-                                                       &hPdfium, nullptr, nullptr, nullptr, nullptr)) && hPdfium) {
+                if (SUCCEEDED(RenderPdfStreamViaPdfium(m_pStream, cx, 0, false, 0, 0, 1, 1, 0, 0, false,
+                                                       &hPdfium, nullptr, nullptr, nullptr, nullptr, nullptr)) && hPdfium) {
                     WTS_ALPHATYPE alpha = WTSAT_RGB;
                     if (!g_suppressDecorateForPreview) DecorateThumbnail(&hPdfium, &alpha, cx, m_style);
                     *phbmp = hPdfium;
@@ -5845,6 +5880,37 @@ static HRESULT RenderPdfAiHighDef(const wchar_t *filePath, IStream *stm, int max
         ~PatchedTmpGuard() { if (!path.empty()) DeleteFileW(path.c_str()); }
     } patchedGuard{patchedTmpForCmyk};
 
+    // PRIMARY ENGINE: Prefer standalone Google PDFium whenever pdfium.dll is installed!
+    // Renders Illustrator Freeform Gradients (/ShadingType 4/5/6/7), Soft Masks, CMYK ICC & Transparent AI canvases 100% faithfully!
+    {
+        IStream *pdfiumStm = stm;
+        IStream *patchedStm = nullptr;
+        if (!patchedTmpForCmyk.empty() &&
+            SUCCEEDED(SHCreateStreamOnFileEx(patchedTmpForCmyk.c_str(), STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, nullptr, &patchedStm)) &&
+            patchedStm) {
+            pdfiumStm = patchedStm;
+        }
+        HBITMAP hPdfium = nullptr;
+        BOOL hasTrans = FALSE;
+        int pgCnt = 1, curPg = 0;
+        float wMm = 0.0f, hMm = 0.0f;
+        HRESULT hrP = RenderPdfStreamViaPdfium(pdfiumStm, cap, (pageIndex > 0) ? pageIndex : 0,
+                                               false, 0, 0, 1, 1, 0, 0, isAi,
+                                               &hPdfium, &hasTrans, &pgCnt, &curPg, &wMm, &hMm);
+        SafeRelease(patchedStm);
+        if (SUCCEEDED(hrP) && hPdfium) {
+            res.hBitmap = hPdfium;
+            res.hasTransparency = hasTrans;
+            res.pageCount = std::max(1, pgCnt);
+            res.currentPage = curPg;
+            res.pageWidthMm = wMm;
+            res.pageHeightMm = hMm;
+            wcscpy(res.colorInfo, appliedCmykIcc ? L"Vector (PDFium · ICC)" : L"Vector (PDFium)");
+            FillBitmapSizeInfo(res.hBitmap, res);
+            return S_OK;
+        }
+    }
+
     if (!ShouldForcePdfiumForTesting() && EnsureWinPdfApis()) {
         EnsureMtaAlive();
         auto *job = new (std::nothrow) PdfRenderJob();
@@ -5852,6 +5918,7 @@ static HRESULT RenderPdfAiHighDef(const wchar_t *filePath, IStream *stm, int max
             job->cx = cap;
             job->pageIndex = (pageIndex > 0) ? static_cast<UINT32>(pageIndex) : 0u;
             job->decorate = false;
+            job->transparentBg = isAi;
             job->style = isAi ? kStyleAi : kStylePdf;
 
             if (!patchedTmpForCmyk.empty()) {
@@ -5880,6 +5947,7 @@ static HRESULT RenderPdfAiHighDef(const wchar_t *filePath, IStream *stm, int max
                     if (done && SUCCEEDED(job->hr) && job->hbmp) {
                         res.hBitmap = job->hbmp;
                         job->hbmp = nullptr;
+                        res.hasTransparency = job->outHasTransparency;
                         res.pageCount = std::max(1, job->outPageCount);
                         res.currentPage = job->outCurrentPage;
                         res.pageWidthMm = job->outPageWidthMm;
@@ -5896,34 +5964,6 @@ static HRESULT RenderPdfAiHighDef(const wchar_t *filePath, IStream *stm, int max
                 }
             }
             job->Release();
-        }
-    }
-
-    // Layer 2 Standalone Vector Engine Fallback: Google PDFium (pdfium.dll) for stripped Windows 10 / LTSC!
-    {
-        IStream *pdfiumStm = stm;
-        IStream *patchedStm = nullptr;
-        if (!patchedTmpForCmyk.empty() &&
-            SUCCEEDED(SHCreateStreamOnFileEx(patchedTmpForCmyk.c_str(), STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, nullptr, &patchedStm)) &&
-            patchedStm) {
-            pdfiumStm = patchedStm;
-        }
-        HBITMAP hPdfium = nullptr;
-        int pgCnt = 1, curPg = 0;
-        float wMm = 0.0f, hMm = 0.0f;
-        HRESULT hrP = RenderPdfStreamViaPdfium(pdfiumStm, cap, (pageIndex > 0) ? pageIndex : 0,
-                                               false, 0, 0, 1, 1, 0, 0,
-                                               &hPdfium, &pgCnt, &curPg, &wMm, &hMm);
-        SafeRelease(patchedStm);
-        if (SUCCEEDED(hrP) && hPdfium) {
-            res.hBitmap = hPdfium;
-            res.pageCount = std::max(1, pgCnt);
-            res.currentPage = curPg;
-            res.pageWidthMm = wMm;
-            res.pageHeightMm = hMm;
-            wcscpy(res.colorInfo, appliedCmykIcc ? L"Vector (PDFium · ICC)" : L"Vector (PDFium)");
-            FillBitmapSizeInfo(res.hBitmap, res);
-            return S_OK;
         }
     }
 
@@ -6960,11 +7000,28 @@ extern "C" HRESULT WINAPI FlyLookRenderVectorRegionW(
         }
 
         uint64_t fsz = StreamGetSize(stm);
+        bool isAi = (ext == L".ai");
         std::wstring patchedTmp;
         if (ext == L".pdf") {
             TryPrepareCmykColorPatchedPdf(stm, fsz, std::max(0, pageIndex), patchedTmp);
         }
         struct PatchGuard2 { std::wstring p; ~PatchGuard2() { if (!p.empty()) DeleteFileW(p.c_str()); } } pg2{patchedTmp};
+
+        // PRIMARY ENGINE: Try Google PDFium lossless zoomed viewport tile first!
+        {
+            IStream *pdfiumStm = stm;
+            IStream *patchedStm = nullptr;
+            if (!patchedTmp.empty() &&
+                SUCCEEDED(SHCreateStreamOnFileEx(patchedTmp.c_str(), STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, nullptr, &patchedStm)) &&
+                patchedStm) {
+                pdfiumStm = patchedStm;
+            }
+            HRESULT hrP = RenderPdfStreamViaPdfium(pdfiumStm, static_cast<UINT>(std::max(outPxW, outPxH)),
+                                                   std::max(0, pageIndex), true, normX, normY, normW, normH,
+                                                   outPxW, outPxH, isAi, outBitmap, nullptr, nullptr, nullptr, nullptr, nullptr);
+            SafeRelease(patchedStm);
+            if (SUCCEEDED(hrP) && *outBitmap) return S_OK;
+        }
 
         if (!ShouldForcePdfiumForTesting() && EnsureWinPdfApis()) {
             EnsureMtaAlive();
@@ -6981,7 +7038,8 @@ extern "C" HRESULT WINAPI FlyLookRenderVectorRegionW(
                 job->reqOutW = std::max(16, std::min(outPxW, 3840));
                 job->reqOutH = std::max(16, std::min(outPxH, 3840));
                 job->decorate = false;
-                job->style = (ext == L".ai") ? kStyleAi : kStylePdf;
+                job->transparentBg = isAi;
+                job->style = isAi ? kStyleAi : kStylePdf;
 
                 job->directFilePath = !patchedTmp.empty() ? patchedTmp : std::wstring(filePath);
                 if (!g_pfnCreateRasOnFile) {
@@ -7010,20 +7068,7 @@ extern "C" HRESULT WINAPI FlyLookRenderVectorRegionW(
                 job->Release();
             }
         }
-
-        // Layer 2 Fallback: Google PDFium lossless zoomed viewport tile!
-        IStream *pdfiumStm = stm;
-        IStream *patchedStm = nullptr;
-        if (!patchedTmp.empty() &&
-            SUCCEEDED(SHCreateStreamOnFileEx(patchedTmp.c_str(), STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, nullptr, &patchedStm)) &&
-            patchedStm) {
-            pdfiumStm = patchedStm;
-        }
-        HRESULT hrP = RenderPdfStreamViaPdfium(pdfiumStm, static_cast<UINT>(std::max(outPxW, outPxH)),
-                                               std::max(0, pageIndex), true, normX, normY, normW, normH,
-                                               outPxW, outPxH, outBitmap, nullptr, nullptr, nullptr, nullptr);
-        SafeRelease(patchedStm);
-        return hrP;
+        return E_FAIL;
     } catch (...) {
         return E_FAIL;
     }

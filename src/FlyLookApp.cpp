@@ -38,7 +38,7 @@
 #include <vector>
 
 static const wchar_t *kAppName       = L"FlyLook";
-static const wchar_t *kAppVersion    = L"v1.7.0";
+static const wchar_t *kAppVersion    = L"v1.8.0";
 static const wchar_t *kCfgRegKey     = L"Software\\FlyLook";
 static const wchar_t *kThumbIid      = L"{e357fccd-a995-4576-b01f-234630154e96}";
 static const wchar_t *kWinPhotoClsid = L"{C7657C4A-9F68-40fa-A4DF-96BC08EB3551}";

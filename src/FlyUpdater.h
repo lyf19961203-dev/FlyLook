@@ -131,7 +131,7 @@ static bool HttpGetText(const std::wstring &url, std::string &outBody, DWORD &ou
                                         WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
     if (!hReq) { WinHttpCloseHandle(hConn); WinHttpCloseHandle(hSess); return false; }
 
-    WinHttpAddRequestHeaders(hReq, L"Accept: application/vnd.github+json\r\n", static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD);
+    WinHttpAddRequestHeaders(hReq, L"Accept: application/json, application/vnd.github+json, */*\r\nCache-Control: no-cache\r\n", static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD);
 
     bool ok = false;
     if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
@@ -297,36 +297,43 @@ static DWORD WINAPI CheckUpdateThreadProc(LPVOID param) {
     auto *res = new UpdateCheckResult();
     std::string body;
     DWORD status = 0;
-    if (HttpGetText(L"https://api.github.com/repos/lyf19961203-dev/FlyLook/releases/latest", body, status, 8000)) {
-        std::string tagUtf8, dlUtf8;
-        if (ExtractJsonStringField(body, "tag_name", tagUtf8)) {
-            res->latestTag = Utf8ToWide(tagUtf8);
-            // Find the FlyLook-*-win64.zip asset download URL
-            size_t zp = body.find("-win64.zip\"");
-            if (zp != std::string::npos) {
-                size_t bp = body.rfind("\"browser_download_url\"", zp);
-                if (bp != std::string::npos) {
-                    ExtractJsonStringField(body.substr(bp), "browser_download_url", dlUtf8);
-                }
-            }
-            if (!dlUtf8.empty()) {
+
+    // 1. Primary (100% China-direct, zero VPN): GitHub Pages version.json manifest
+    std::wstring manifestUrl = L"https://lyf19961203-dev.github.io/FlyLook/version.json?t=" + std::to_wstring(GetTickCount64() / 60000ull);
+    if (HttpGetText(manifestUrl, body, status, 6500)) {
+        std::string verUtf8, dlUtf8;
+        if (ExtractJsonStringField(body, "version", verUtf8)) {
+            res->latestTag = Utf8ToWide(verUtf8);
+            if (ExtractJsonStringField(body, "download_url", dlUtf8) && !dlUtf8.empty()) {
                 res->downloadUrl = Utf8ToWide(dlUtf8);
             } else {
-                res->downloadUrl = L"https://github.com/lyf19961203-dev/FlyLook/releases/download/" +
-                                   res->latestTag + L"/FlyLook-" + res->latestTag + L"-win64.zip";
+                res->downloadUrl = L"https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-" +
+                                   res->latestTag + L"-win64.zip";
             }
             res->ok = true;
             res->hasUpdate = (CompareSemVer(args->currentVersion, res->latestTag) < 0);
         }
     }
 
-    // Fallback: GitHub web redirect (no API rate limit!)
+    // 2. Fallback: GitHub API
+    if (!res->ok && HttpGetText(L"https://api.github.com/repos/lyf19961203-dev/FlyLook/releases/latest", body, status, 7000)) {
+        std::string tagUtf8, dlUtf8;
+        if (ExtractJsonStringField(body, "tag_name", tagUtf8)) {
+            res->latestTag = Utf8ToWide(tagUtf8);
+            res->downloadUrl = L"https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-" +
+                               res->latestTag + L"-win64.zip";
+            res->ok = true;
+            res->hasUpdate = (CompareSemVer(args->currentVersion, res->latestTag) < 0);
+        }
+    }
+
+    // 3. Fallback: GitHub web redirect (no API rate limit)
     if (!res->ok) {
         std::wstring tag;
         if (FetchLatestTagViaRedirect(tag)) {
             res->latestTag = tag;
-            res->downloadUrl = L"https://github.com/lyf19961203-dev/FlyLook/releases/download/" +
-                               tag + L"/FlyLook-" + tag + L"-win64.zip";
+            res->downloadUrl = L"https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-" +
+                               tag + L"-win64.zip";
             res->ok = true;
             res->hasUpdate = (CompareSemVer(args->currentVersion, res->latestTag) < 0);
         } else {
@@ -388,14 +395,23 @@ static DWORD WINAPI ApplyHotUpdateThreadProc(LPVOID param) {
     CreateDirectoryW(updDir.c_str(), nullptr);
     CreateDirectoryW(extDir.c_str(), nullptr);
 
-    // 1. Download ZIP (direct GitHub first, same-origin GitHub Pages CDN & mirror as fallback)
-    std::wstring urls[3] = {
-        args->downloadUrl,
-        L"https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-latest-win64.zip",
-        L"https://gh-proxy.com/" + args->downloadUrl
+    // 1. Download ZIP (China-direct GitHub Pages CDN first, China proxy second, GitHub Releases fallback)
+    std::wstring ghDirect = L"https://github.com/lyf19961203-dev/FlyLook/releases/download/" +
+                            args->newTag + L"/FlyLook-" + args->newTag + L"-win64.zip";
+    std::vector<std::wstring> urls;
+    auto pushUnique = [&](const std::wstring &u) {
+        if (u.empty()) return;
+        for (const auto &e : urls) if (e == u) return;
+        urls.push_back(u);
     };
+    pushUnique(args->downloadUrl);
+    pushUnique(L"https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-" + args->newTag + L"-win64.zip");
+    pushUnique(L"https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-latest-win64.zip");
+    pushUnique(L"https://gh-proxy.com/" + ghDirect);
+    pushUnique(ghDirect);
+
     bool dlOk = false;
-    for (int i = 0; i < 3 && !dlOk; ++i) {
+    for (size_t i = 0; i < urls.size() && !dlOk; ++i) {
         dlOk = HttpDownloadFileWithProgress(urls[i], zipPath, args->targetWnd, 15000);
     }
 
@@ -493,8 +509,8 @@ static DWORD WINAPI DownloadPdfiumThreadProc(LPVOID param) {
 
         const std::wstring urls[3] = {
             L"https://lyf19961203-dev.github.io/FlyLook/downloads/pdfium-win64.zip",
-            L"https://raw.githubusercontent.com/lyf19961203-dev/FlyLook/main/docs/downloads/pdfium-win64.zip",
-            L"https://gh-proxy.com/https://raw.githubusercontent.com/lyf19961203-dev/FlyLook/main/docs/downloads/pdfium-win64.zip"
+            L"https://gh-proxy.com/https://raw.githubusercontent.com/lyf19961203-dev/FlyLook/main/docs/downloads/pdfium-win64.zip",
+            L"https://raw.githubusercontent.com/lyf19961203-dev/FlyLook/main/docs/downloads/pdfium-win64.zip"
         };
         bool dlOk = false;
         for (int i = 0; i < 3 && !dlOk; ++i) {
