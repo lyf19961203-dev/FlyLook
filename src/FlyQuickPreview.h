@@ -532,7 +532,9 @@ struct FolderTileUpdate {
 };
 
 struct PdfPageCard {
-    int origPageIdx = 0;          // 0-based index in original file
+    int cardUid = 0;              // Unique card ID (supports merging even duplicate PDFs cleanly!)
+    std::wstring sourcePdfPath;   // Source file path for this page (enables multi-PDF merge!)
+    int origPageIdx = 0;          // 0-based index in sourcePdfPath
     int rotateDeg = 0;            // 0, 90, 180, 270 CW delta (live GPU preview + lossless PDF save)
     HBITMAP hThumb = nullptr;
     ID2D1Bitmap *d2dBmp = nullptr;
@@ -545,8 +547,17 @@ struct PdfPageCard {
     D2D1_RECT_F rcDel = {};
 };
 
+struct PdfUndoItem {
+    int cardUid = 0;
+    std::wstring sourcePdfPath;
+    int origPageIdx = 0;
+    int rotateDeg = 0;
+};
+
 struct PdfPageTileUpdate {
     LONG generation = 0;
+    int cardUid = 0;
+    std::wstring sourcePdfPath;
     int origPageIdx = 0;
     HBITMAP hThumb = nullptr;
     int thumbW = 0;
@@ -872,14 +883,19 @@ static DWORD WINAPI FolderThumbWorkerProc(LPVOID param) {
     return 0;
 }
 
-// 4-Thread Parallel PDF Page Thumbnail Pool (for PDF Drag-Reorder & Delete Organizer)
+// 4-Thread Parallel PDF Page Thumbnail Pool (supports single & multi-PDF merged decks!)
+struct PdfOrgThumbTask {
+    int cardUid = 0;
+    std::wstring pdfPath;
+    int origPageIdx = 0;
+};
+
 struct PdfOrgThumbPool {
     HWND targetWnd = nullptr;
     volatile LONG *pLiveGen = nullptr;
     LONG generation = 0;
-    std::wstring pdfPath;
-    int totalPages = 0;
-    volatile LONG nextPage = 0;
+    std::vector<PdfOrgThumbTask> tasks;
+    volatile LONG nextTask = 0;
     volatile LONG refCount = 0;
 };
 
@@ -889,20 +905,24 @@ static DWORD WINAPI PdfOrgWorkerProc(LPVOID param) {
 
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool dllOk = EnsureRenderDllLoaded();
+    const LONG totalTasks = static_cast<LONG>(pool->tasks.size());
 
     for (;;) {
         if (!pool->targetWnd || !IsWindow(pool->targetWnd)) break;
         if (pool->pLiveGen && InterlockedCompareExchange(const_cast<LONG *>(pool->pLiveGen), 0, 0) != pool->generation) break;
 
-        LONG pg = InterlockedIncrement(&pool->nextPage) - 1;
-        if (pg >= pool->totalPages) break;
+        LONG ti = InterlockedIncrement(&pool->nextTask) - 1;
+        if (ti >= totalTasks) break;
+        const auto &task = pool->tasks[static_cast<size_t>(ti)];
 
         if (dllOk && g_pfnRenderPreview) {
             FlyPreviewResult r = {};
-            if (SUCCEEDED(g_pfnRenderPreview(pool->pdfPath.c_str(), 340, static_cast<int>(pg), &r)) && r.hBitmap) {
+            if (SUCCEEDED(g_pfnRenderPreview(task.pdfPath.c_str(), 340, task.origPageIdx, &r)) && r.hBitmap) {
                 auto *upd = new PdfPageTileUpdate();
                 upd->generation = pool->generation;
-                upd->origPageIdx = static_cast<int>(pg);
+                upd->cardUid = task.cardUid;
+                upd->sourcePdfPath = task.pdfPath;
+                upd->origPageIdx = task.origPageIdx;
                 upd->hThumb = r.hBitmap;
                 upd->thumbW = r.renderedWidth;
                 upd->thumbH = r.renderedHeight;
@@ -973,14 +993,18 @@ struct ViewerState {
     float folderMaxScrollY = 0.0f;
     int hoverTileIdx = -1;
 
-    // Unified Multi-Page Deck (drives BOTH Acrobat-style Right Sidebar AND All-Pages Overview!)
+    // Unified Multi-Page Deck (drives BOTH Acrobat-style Right Sidebar AND All-Pages Overview + Multi-PDF Merge!)
     volatile LONG pageDeckGen = 0;
+    int nextCardUid = 1;
     std::wstring pdfOrgPath;
     int pdfOrgOrigCount = 0;
-    bool pdfCardsEditable = false; // true for .pdf (drag reorder / rotate / delete / lossless save)
+    bool pdfCardsEditable = false; // true for .pdf (merge / drag reorder / rotate / delete / lossless save)
     std::vector<PdfPageCard> pdfCards;
-    std::vector<std::vector<std::pair<int, int>>> pdfUndoStack; // snapshots of {origPageIdx, rotateDeg}
+    std::vector<std::vector<PdfUndoItem>> pdfUndoStack;
     bool pdfDirty = false;
+    int pdfSelectedCard = 0;       // Active selected card index in pdfCards (keyboard + mouse synced!)
+    int pdfOrgCols = 4;            // Last painted overview grid column count (for Up/Down arrow navigation!)
+    float pdfOrgCardH = 210.0f;    // Last painted overview card height (for auto-scrolling selected card!)
     float pdfScrollY = 0.0f;
     float pdfMaxScrollY = 0.0f;
     int pdfHoverCard = -1;
@@ -1044,6 +1068,7 @@ struct ViewerState {
     D2D1_RECT_F rcBtnPdfOrg = {};        // "覆盖保存"
     D2D1_RECT_F rcBtnPdfSaveAs = {};     // "另存为"
     D2D1_RECT_F rcBtnPdfUndo = {};       // "撤销"
+    D2D1_RECT_F rcBtnPdfMerge = {};      // "+ 合并PDF" in Overview top bar
     D2D1_RECT_F rcBtnOpen = {};          // Context-smart: "编辑" / "定位" / "打开目录"
     D2D1_RECT_F rcBtnSettings = {};      // Direct "设置" button!
     D2D1_RECT_F rcBtnMin = {};
@@ -1112,6 +1137,7 @@ static void FreePdfOrganizer() {
     g_v.pdfOrgOrigCount = 0;
     g_v.pdfCardsEditable = false;
     g_v.pdfDirty = false;
+    g_v.pdfSelectedCard = 0;
     g_v.pdfScrollY = g_v.pdfMaxScrollY = 0.0f;
     g_v.sidebarScrollY = g_v.sidebarMaxScrollY = 0.0f;
     g_v.sidebarOpen = false;
@@ -1220,13 +1246,11 @@ static float GetSidebarWidthDip() {
 static int GetEffectiveViewRotateDeg() {
     int r = g_v.viewRotateDeg;
     if (g_v.current && g_v.current->kind == PreviewContentKind::Visual &&
-        !g_v.pdfCards.empty() &&
-        _wcsicmp(g_v.pdfOrgPath.c_str(), g_v.current->filePath.c_str()) == 0) {
-        for (const auto &c : g_v.pdfCards) {
-            if (c.origPageIdx == g_v.currentPage) {
-                r += c.rotateDeg;
-                break;
-            }
+        !g_v.pdfCards.empty() && g_v.pdfSelectedCard >= 0 &&
+        g_v.pdfSelectedCard < static_cast<int>(g_v.pdfCards.size())) {
+        const auto &c = g_v.pdfCards[static_cast<size_t>(g_v.pdfSelectedCard)];
+        if (_wcsicmp(c.sourcePdfPath.c_str(), g_v.current->filePath.c_str()) == 0 && c.origPageIdx == g_v.currentPage) {
+            r += c.rotateDeg;
         }
     }
     return ((r % 360) + 360) % 360;
@@ -1497,14 +1521,33 @@ static void StartLoadFolderGrid(const std::wstring &dirPath) {
     InvalidateRect(g_v.hwnd, nullptr, FALSE);
 }
 
-static void StartLoadFile(const std::wstring &path, int pageIndex, bool forceTrue1to1 = false) {
+static bool IsPdfiumInstalled();
+
+static void LaunchThumbPoolForTasks(HWND hwnd, LONG deckGen, const std::vector<PdfOrgThumbTask> &tasks) {
+    if (tasks.empty()) return;
+    int workers = std::max(1, std::min(4, static_cast<int>(tasks.size())));
+    auto *pool = new PdfOrgThumbPool();
+    pool->targetWnd = hwnd;
+    pool->pLiveGen = &g_v.pageDeckGen;
+    pool->generation = deckGen;
+    pool->tasks = tasks;
+    pool->nextTask = 0;
+    pool->refCount = workers;
+    for (int w = 0; w < workers; ++w) {
+        HANDLE ht = CreateThread(nullptr, 0, PdfOrgWorkerProc, pool, 0, nullptr);
+        if (ht) CloseHandle(ht);
+        else if (InterlockedDecrement(&pool->refCount) == 0) { delete pool; break; }
+    }
+}
+
+static void StartLoadFile(const std::wstring &path, int pageIndex, bool forceTrue1to1 = false, bool keepPdfDeck = false) {
     DWORD attr = GetFileAttributesW(path.c_str());
     if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
         StartLoadFolderGrid(path);
         return;
     }
 
-    bool sameFile = (!g_v.pdfOrgPath.empty() && _wcsicmp(g_v.pdfOrgPath.c_str(), path.c_str()) == 0);
+    bool sameFile = keepPdfDeck || (!g_v.pdfOrgPath.empty() && _wcsicmp(g_v.pdfOrgPath.c_str(), path.c_str()) == 0);
     bool sameCurrent = (g_v.current && _wcsicmp(g_v.current->filePath.c_str(), path.c_str()) == 0);
 
     LONG gen = InterlockedIncrement(&g_v.generation);
@@ -1578,26 +1621,27 @@ static void EnsurePageDeckLoaded(const std::wstring &filePath, int pageCount) {
     g_v.pdfOrgPath = filePath;
     g_v.pdfOrgOrigCount = pageCount;
     g_v.pdfCardsEditable = (LowerExt(filePath) == L".pdf");
+    g_v.pdfSelectedCard = std::max(0, std::min(pageCount - 1, g_v.currentPage));
     g_v.pdfCards.resize(static_cast<size_t>(pageCount));
+    std::vector<PdfOrgThumbTask> tasks;
+    tasks.reserve(static_cast<size_t>(pageCount));
     for (int i = 0; i < pageCount; ++i) {
-        g_v.pdfCards[static_cast<size_t>(i)].origPageIdx = i;
-        g_v.pdfCards[static_cast<size_t>(i)].rotateDeg = 0;
+        auto &c = g_v.pdfCards[static_cast<size_t>(i)];
+        c.cardUid = g_v.nextCardUid++;
+        c.sourcePdfPath = filePath;
+        c.origPageIdx = i;
+        c.rotateDeg = 0;
+        tasks.push_back({c.cardUid, filePath, i});
     }
+    LaunchThumbPoolForTasks(g_v.hwnd, deckGen, tasks);
+}
 
-    int workers = std::max(1, std::min(4, pageCount));
-    auto *pool = new PdfOrgThumbPool();
-    pool->targetWnd = g_v.hwnd;
-    pool->pLiveGen = &g_v.pageDeckGen;
-    pool->generation = deckGen;
-    pool->pdfPath = filePath;
-    pool->totalPages = pageCount;
-    pool->nextPage = 0;
-    pool->refCount = workers;
-    for (int w = 0; w < workers; ++w) {
-        HANDLE ht = CreateThread(nullptr, 0, PdfOrgWorkerProc, pool, 0, nullptr);
-        if (ht) CloseHandle(ht);
-        else if (InterlockedDecrement(&pool->refCount) == 0) { delete pool; break; }
-    }
+static void SelectDeckCardAndLoad(int cardIdx) {
+    if (cardIdx < 0 || cardIdx >= static_cast<int>(g_v.pdfCards.size())) return;
+    g_v.pdfSelectedCard = cardIdx;
+    const auto &c = g_v.pdfCards[static_cast<size_t>(cardIdx)];
+    std::wstring src = c.sourcePdfPath.empty() ? g_v.pdfOrgPath : c.sourcePdfPath;
+    StartLoadFile(src, c.origPageIdx, false, true);
 }
 
 static void EnterPdfOrganizer(const std::wstring &filePath, int pageCount) {
@@ -1610,27 +1654,132 @@ static void EnterPdfOrganizer(const std::wstring &filePath, int pageCount) {
     FreeRenderResult(g_v.current);
     FreeFolderItems();
 
-    EnsurePageDeckLoaded(filePath, pageCount);
+    std::wstring orgPath = !g_v.pdfOrgPath.empty() ? g_v.pdfOrgPath : filePath;
+    EnsurePageDeckLoaded(orgPath, pageCount);
+    if (!g_v.pdfCards.empty()) {
+        g_v.pdfSelectedCard = std::max(0, std::min(static_cast<int>(g_v.pdfCards.size()) - 1, g_v.pdfSelectedCard));
+    }
 
-    std::wstring ext = LowerExt(filePath);
+    std::wstring ext = LowerExt(orgPath);
     g_v.current = new RenderWorkerResult();
     g_v.current->generation = gen;
-    g_v.current->filePath = filePath;
+    g_v.current->filePath = orgPath;
     g_v.current->kind = PreviewContentKind::PdfOrganizer;
-    g_v.current->visual.pageCount = pageCount;
+    g_v.current->visual.pageCount = static_cast<int>(g_v.pdfCards.size());
     if (ext == L".pdf") wcscpy(g_v.current->visual.formatLabel, L"PDF 全览");
     else if (ext == L".ai") wcscpy(g_v.current->visual.formatLabel, L"AI 画板");
     else wcscpy(g_v.current->visual.formatLabel, L"全部页面");
-    FillCommonFileMeta(filePath, *g_v.current);
+    FillCommonFileMeta(orgPath, *g_v.current);
     InvalidateRect(g_v.hwnd, nullptr, FALSE);
 }
 
 static void PushPdfUndoSnapshot() {
-    std::vector<std::pair<int, int>> snap;
+    std::vector<PdfUndoItem> snap;
     snap.reserve(g_v.pdfCards.size());
-    for (const auto &c : g_v.pdfCards) snap.emplace_back(c.origPageIdx, c.rotateDeg);
+    for (const auto &c : g_v.pdfCards) {
+        snap.push_back({c.cardUid, c.sourcePdfPath, c.origPageIdx, c.rotateDeg});
+    }
     g_v.pdfUndoStack.push_back(std::move(snap));
     if (g_v.pdfUndoStack.size() > 32) g_v.pdfUndoStack.erase(g_v.pdfUndoStack.begin());
+}
+
+static void AppendPdfsToCurrentDeck(HWND hwnd, const std::vector<std::wstring> &pdfPaths) {
+    if (pdfPaths.empty() || !g_v.current) return;
+    std::wstring basePath = !g_v.pdfOrgPath.empty() ? g_v.pdfOrgPath : g_v.current->filePath;
+    if (LowerExt(basePath) != L".pdf") {
+        ShowViewerToast(hwnd, L"请先打开一个 PDF 文件再执行合并");
+        return;
+    }
+    if (!EnsureRenderDllLoaded() || !g_pfnRenderPreview) return;
+
+    // Ensure current PDF (even a 1-page PDF!) has its page deck initialized first
+    if (g_v.pdfCards.empty()) {
+        int basePages = std::max(1, g_v.current->visual.pageCount);
+        EnsurePageDeckLoaded(basePath, basePages);
+    }
+
+    // Ensure PDFium is ready in background if missing (needed for multi-PDF lossless merge!)
+    if (!IsPdfiumInstalled()) {
+        FlyUpdater::StartDownloadPdfiumAsync(hwnd, WM_APP_PDFIUM_READY, GetInstallDir(), GetExeDir());
+    }
+
+    PushPdfUndoSnapshot();
+    std::vector<PdfOrgThumbTask> newTasks;
+    int addedFiles = 0;
+    int addedPages = 0;
+
+    for (const auto &p : pdfPaths) {
+        if (LowerExt(p) != L".pdf" || !FileExists(p)) continue;
+        FlyPreviewResult probe = {};
+        if (FAILED(g_pfnRenderPreview(p.c_str(), 64, 0, &probe))) continue;
+        if (probe.hBitmap) DeleteObject(probe.hBitmap);
+        int pc = std::max(1, probe.pageCount);
+        ++addedFiles;
+        addedPages += pc;
+        for (int i = 0; i < pc; ++i) {
+            PdfPageCard nc;
+            nc.cardUid = g_v.nextCardUid++;
+            nc.sourcePdfPath = p;
+            nc.origPageIdx = i;
+            nc.rotateDeg = 0;
+            newTasks.push_back({nc.cardUid, p, i});
+            g_v.pdfCards.push_back(std::move(nc));
+        }
+    }
+
+    if (addedPages <= 0) {
+        if (!g_v.pdfUndoStack.empty()) g_v.pdfUndoStack.pop_back();
+        ShowViewerToast(hwnd, L"未能读取要合并的 PDF 文件（请检查文件是否损坏）");
+        return;
+    }
+
+    g_v.pdfDirty = true;
+    g_v.pdfCardsEditable = true;
+    if (g_v.current && g_v.current->kind == PreviewContentKind::Visual) {
+        g_v.sidebarOpen = true;
+        g_v.sidebarUserClosed = false;
+    } else if (g_v.current && g_v.current->kind == PreviewContentKind::PdfOrganizer) {
+        g_v.current->visual.pageCount = static_cast<int>(g_v.pdfCards.size());
+    }
+
+    LaunchThumbPoolForTasks(hwnd, g_v.pageDeckGen, newTasks);
+
+    wchar_t msg[160] = {};
+    _snwprintf(msg, 159, L"已合并 %d 个 PDF（新增 %d 页，共 %zu 页）· 拖拽可调换顺序，按 Ctrl+Z 可撤销",
+               addedFiles, addedPages, g_v.pdfCards.size());
+    ShowViewerToast(hwnd, msg);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static void PickAndMergePdfsDialog(HWND hwnd) {
+    std::vector<wchar_t> buf(32768, L'\0');
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"PDF 文档 (*.pdf)\0*.pdf\0\0";
+    ofn.lpstrTitle = L"选择要合并进来的 PDF 文件（可多选）";
+    ofn.lpstrFile = buf.data();
+    ofn.nMaxFile = static_cast<DWORD>(buf.size());
+    ofn.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    std::vector<std::wstring> picked;
+    const wchar_t *p = buf.data();
+    std::wstring first(p);
+    p += first.size() + 1;
+    if (*p == L'\0') {
+        picked.push_back(first);
+    } else {
+        while (*p != L'\0') {
+            std::wstring name(p);
+            picked.push_back(first + L"\\" + name);
+            p += name.size() + 1;
+        }
+        std::sort(picked.begin(), picked.end(), [](const std::wstring &a, const std::wstring &b) {
+            return StrCmpLogicalW(a.c_str(), b.c_str()) < 0;
+        });
+    }
+    AppendPdfsToCurrentDeck(hwnd, picked);
 }
 
 static void RotatePdfCardAt(HWND hwnd, int cardIdx, int deltaDeg) {
@@ -1639,7 +1788,7 @@ static void RotatePdfCardAt(HWND hwnd, int cardIdx, int deltaDeg) {
     auto &c = g_v.pdfCards[static_cast<size_t>(cardIdx)];
     c.rotateDeg = ((c.rotateDeg + deltaDeg) % 360 + 360) % 360;
     g_v.pdfDirty = true;
-    if (g_v.current && g_v.current->kind == PreviewContentKind::Visual && c.origPageIdx == g_v.currentPage) {
+    if (g_v.current && g_v.current->kind == PreviewContentKind::Visual && cardIdx == g_v.pdfSelectedCard) {
         g_v.fitMode = true;
         g_v.panX = g_v.panY = 0.0;
         ClearVectorTile();
@@ -1650,7 +1799,6 @@ static void RotatePdfCardAt(HWND hwnd, int cardIdx, int deltaDeg) {
 static void DeletePdfCardAt(HWND hwnd, int cardIdx) {
     if (!g_v.pdfCardsEditable || g_v.pdfCards.size() <= 1 || cardIdx < 0 || cardIdx >= static_cast<int>(g_v.pdfCards.size())) return;
     PushPdfUndoSnapshot();
-    int removedOrig = g_v.pdfCards[static_cast<size_t>(cardIdx)].origPageIdx;
     auto &c = g_v.pdfCards[static_cast<size_t>(cardIdx)];
     SafeRel(c.d2dBmp);
     if (c.hThumb) DeleteObject(c.hThumb);
@@ -1659,10 +1807,15 @@ static void DeletePdfCardAt(HWND hwnd, int cardIdx) {
     g_v.pdfHoverCard = -1;
     g_v.pdfHoverAction = 0;
 
-    // If user deleted the currently displayed page in single-page mode, jump cleanly to neighboring page!
-    if (g_v.current && g_v.current->kind == PreviewContentKind::Visual && removedOrig == g_v.currentPage && !g_v.pdfCards.empty()) {
-        int nextIdx = std::min(cardIdx, static_cast<int>(g_v.pdfCards.size()) - 1);
-        StartLoadFile(g_v.pdfOrgPath, g_v.pdfCards[static_cast<size_t>(nextIdx)].origPageIdx);
+    bool wasCur = (cardIdx == g_v.pdfSelectedCard);
+    if (cardIdx < g_v.pdfSelectedCard) {
+        g_v.pdfSelectedCard--;
+    } else if (g_v.pdfSelectedCard >= static_cast<int>(g_v.pdfCards.size())) {
+        g_v.pdfSelectedCard = static_cast<int>(g_v.pdfCards.size()) - 1;
+    }
+
+    if (g_v.current && g_v.current->kind == PreviewContentKind::Visual && wasCur && !g_v.pdfCards.empty()) {
+        SelectDeckCardAndLoad(g_v.pdfSelectedCard);
     }
     ShowViewerToast(hwnd, L"已移除该页（按 Ctrl+Z 可撤销，点击保存生效）");
     InvalidateRect(hwnd, nullptr, FALSE);
@@ -1673,27 +1826,27 @@ static void UndoPdfOrgAction(HWND hwnd) {
     auto prevSnap = std::move(g_v.pdfUndoStack.back());
     g_v.pdfUndoStack.pop_back();
 
-    // Reuse already-rendered bitmaps by origPageIdx!
+    // Reuse already-rendered bitmaps by cardUid!
     std::unordered_map<int, PdfPageCard> existing;
-    for (auto &c : g_v.pdfCards) existing[c.origPageIdx] = c;
+    for (auto &c : g_v.pdfCards) existing[c.cardUid] = c;
 
     std::vector<PdfPageCard> restored;
     restored.reserve(prevSnap.size());
-    std::vector<int> missingPages;
-    for (const auto &pr : prevSnap) {
-        int pidx = pr.first;
-        int rot  = pr.second;
-        auto it = existing.find(pidx);
+    std::vector<PdfOrgThumbTask> missingTasks;
+    for (const auto &itSnap : prevSnap) {
+        auto it = existing.find(itSnap.cardUid);
         if (it != existing.end()) {
-            it->second.rotateDeg = rot;
+            it->second.rotateDeg = itSnap.rotateDeg;
             restored.push_back(it->second);
             existing.erase(it);
         } else {
             PdfPageCard nc;
-            nc.origPageIdx = pidx;
-            nc.rotateDeg = rot;
+            nc.cardUid = itSnap.cardUid;
+            nc.sourcePdfPath = itSnap.sourcePdfPath;
+            nc.origPageIdx = itSnap.origPageIdx;
+            nc.rotateDeg = itSnap.rotateDeg;
             restored.push_back(nc);
-            missingPages.push_back(pidx);
+            missingTasks.push_back({nc.cardUid, nc.sourcePdfPath, nc.origPageIdx});
         }
     }
     for (auto &kv : existing) {
@@ -1702,37 +1855,25 @@ static void UndoPdfOrgAction(HWND hwnd) {
     }
     g_v.pdfCards = std::move(restored);
     g_v.pdfDirty = !g_v.pdfUndoStack.empty();
-
-    // Re-render any restored deleted page thumbnails asynchronously
-    if (!missingPages.empty()) {
-        LONG dgen = g_v.pageDeckGen;
-        for (int mp : missingPages) {
-            auto *pool = new PdfOrgThumbPool();
-            pool->targetWnd = hwnd;
-            pool->pLiveGen = &g_v.pageDeckGen;
-            pool->generation = dgen;
-            pool->pdfPath = g_v.pdfOrgPath;
-            pool->totalPages = mp + 1;
-            pool->nextPage = mp;
-            pool->refCount = 1;
-            HANDLE ht = CreateThread(nullptr, 0, PdfOrgWorkerProc, pool, 0, nullptr);
-            if (ht) CloseHandle(ht);
-            else delete pool;
-        }
+    if (!g_v.pdfCards.empty()) {
+        g_v.pdfSelectedCard = std::max(0, std::min(static_cast<int>(g_v.pdfCards.size()) - 1, g_v.pdfSelectedCard));
+    }
+    if (!missingTasks.empty()) {
+        LaunchThumbPoolForTasks(hwnd, g_v.pageDeckGen, missingTasks);
     }
     ShowViewerToast(hwnd, L"已撤销上一步页面操作");
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
-static void SavePdfOrganizer(HWND hwnd, bool saveAs) {
-    if (!g_v.pdfCardsEditable || g_v.pdfOrgPath.empty() || g_v.pdfCards.empty()) return;
-    std::vector<int> newOrder;
-    std::vector<int> rotDeltas;
-    newOrder.reserve(g_v.pdfCards.size());
-    rotDeltas.reserve(g_v.pdfCards.size());
+static bool SavePdfOrganizer(HWND hwnd, bool saveAs, bool skipConfirm = false) {
+    if (!g_v.pdfCardsEditable || g_v.pdfOrgPath.empty() || g_v.pdfCards.empty()) return false;
+    std::vector<FlyPdfEditor::PdfMergePageSpec> specs;
+    specs.reserve(g_v.pdfCards.size());
+    bool isMultiSource = false;
     for (const auto &c : g_v.pdfCards) {
-        newOrder.push_back(c.origPageIdx);
-        rotDeltas.push_back(c.rotateDeg);
+        std::wstring sp = c.sourcePdfPath.empty() ? g_v.pdfOrgPath : c.sourcePdfPath;
+        if (_wcsicmp(sp.c_str(), g_v.pdfOrgPath.c_str()) != 0) isMultiSource = true;
+        specs.push_back({sp, c.origPageIdx, c.rotateDeg});
     }
 
     std::wstring dstPath = g_v.pdfOrgPath;
@@ -1740,7 +1881,8 @@ static void SavePdfOrganizer(HWND hwnd, bool saveAs) {
         wchar_t fileBuf[MAX_PATH * 2] = {};
         std::wstring base = g_v.pdfOrgPath;
         size_t dot = base.find_last_of(L'.');
-        std::wstring defName = (dot != std::wstring::npos) ? (base.substr(0, dot) + L"_已整理.pdf") : (base + L"_已整理.pdf");
+        std::wstring suffix = isMultiSource ? L"_合并.pdf" : L"_已整理.pdf";
+        std::wstring defName = (dot != std::wstring::npos) ? (base.substr(0, dot) + suffix) : (base + suffix);
         wcsncpy(fileBuf, defName.c_str(), ARRAYSIZE(fileBuf) - 1);
 
         OPENFILENAMEW ofn = {};
@@ -1751,30 +1893,32 @@ static void SavePdfOrganizer(HWND hwnd, bool saveAs) {
         ofn.nMaxFile = ARRAYSIZE(fileBuf);
         ofn.lpstrDefExt = L"pdf";
         ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-        if (!GetSaveFileNameW(&ofn)) return;
+        if (!GetSaveFileNameW(&ofn)) return false;
         dstPath = fileBuf;
-    } else {
+    } else if (!skipConfirm) {
         int ans = MessageBoxW(hwnd,
-            L"确定覆盖保存当前 PDF 吗？\n\n采用无损增量更新保存，保留全部矢量精度、旋转角度与字体（如需保留原稿，请点「另存为」）。",
-            L"FlyLook PDF 页面整理", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2);
-        if (ans != IDYES) return;
+            isMultiSource
+                ? L"确定将合并后的全部页面覆盖保存到当前原 PDF 吗？\n\n采用无损矢量导出，保留全部字体与精度（如需保留原稿，请点「另存为」）。"
+                : L"确定覆盖保存当前 PDF 吗？\n\n采用无损更新保存，保留全部矢量精度、旋转角度与字体（如需保留原稿，请点「另存为」）。",
+            L"FlyLook PDF 合并与页面整理", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2);
+        if (ans != IDYES) return false;
     }
 
     SetCursor(LoadCursorW(nullptr, IDC_WAIT));
     std::wstring err;
-    bool ok = FlyPdfEditor::SaveReorderedPdfLossless(g_v.pdfOrgPath, dstPath, newOrder, err, &rotDeltas);
+    bool ok = FlyPdfEditor::SaveMergedPdfLossless(specs, dstPath, GetInstallDir(), GetExeDir(), err);
     SetCursor(LoadCursorW(nullptr, IDC_ARROW));
 
     if (!ok) {
         MessageBoxW(hwnd, err.c_str(), L"FlyLook PDF 保存失败", MB_ICONERROR);
-        return;
+        return false;
     }
 
     bool wasInOverview = (g_v.current && g_v.current->kind == PreviewContentKind::PdfOrganizer);
     g_v.pdfDirty = false;
     g_v.pdfUndoStack.clear();
     if (_wcsicmp(dstPath.c_str(), g_v.pdfOrgPath.c_str()) == 0) {
-        int newCnt = static_cast<int>(newOrder.size());
+        int newCnt = static_cast<int>(specs.size());
         bool keepSidebar = g_v.sidebarOpen;
         FreePdfOrganizer();
         if (wasInOverview) {
@@ -1787,6 +1931,60 @@ static void SavePdfOrganizer(HWND hwnd, bool saveAs) {
     } else {
         ShowViewerToast(hwnd, (L"已无损另存为：" + FileNameOf(dstPath)).c_str());
     }
+    return true;
+}
+
+// Unsaved PDF changes guard (triggered before closing window OR switching to another file!)
+// Returns true if safe to proceed (saved or explicitly discarded), false if user cancelled!
+static bool ConfirmSaveDirtyPdfBeforeLeave(HWND hwnd) {
+    if (!g_v.pdfCardsEditable || !g_v.pdfDirty || g_v.pdfCards.empty()) return true;
+
+    int chosenBtn = 0;
+    HMODULE hComCtl = GetModuleHandleW(L"comctl32.dll");
+    if (!hComCtl) hComCtl = LoadLibraryW(L"comctl32.dll");
+    using PFN_TDI = HRESULT (WINAPI *)(const TASKDIALOGCONFIG *, int *, int *, BOOL *);
+    auto pfnTdi = hComCtl ? reinterpret_cast<PFN_TDI>(GetProcAddress(hComCtl, "TaskDialogIndirect")) : nullptr;
+
+    if (pfnTdi) {
+        const TASKDIALOG_BUTTON btns[3] = {
+            {101, L"无损另存为新 PDF…\n推荐：保留原文件不被改动，将合并/整理后的结果保存为新文件"},
+            {102, L"无损覆盖保存原文件\n直接将修改写入当前打开的 PDF 原文件"},
+            {103, L"不保存，直接离开\n放弃本次合并、排序、旋转或删除修改"}
+        };
+        TASKDIALOGCONFIG cfg = {};
+        cfg.cbSize = sizeof(cfg);
+        cfg.hwndParent = hwnd;
+        cfg.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+        cfg.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+        cfg.pszWindowTitle = L"FlyLook — 保存 PDF 修改";
+        cfg.pszMainIcon = TD_WARNING_ICON;
+        cfg.pszMainInstruction = L"当前 PDF 有尚未保存的编辑修改";
+        cfg.pszContent = L"你对当前 PDF 执行了合并、调序、旋转或删除操作，离开前是否需要无损保存？";
+        cfg.cButtons = 3;
+        cfg.pButtons = btns;
+        cfg.nDefaultButton = 101;
+        if (FAILED(pfnTdi(&cfg, &chosenBtn, nullptr, nullptr))) {
+            chosenBtn = IDCANCEL;
+        }
+    } else {
+        int ans = MessageBoxW(hwnd,
+            L"当前 PDF 有未保存的合并/排序/旋转/删除修改。\n\n• 是(Y)：无损另存为新 PDF\n• 否(N)：不保存直接离开\n• 取消：留在此页面",
+            L"FlyLook — 保存 PDF 修改", MB_ICONWARNING | MB_YESNOCANCEL | MB_DEFBUTTON1);
+        chosenBtn = (ans == IDYES) ? 101 : ((ans == IDNO) ? 103 : IDCANCEL);
+    }
+
+    if (chosenBtn == 101) {
+        return SavePdfOrganizer(hwnd, true, true);
+    }
+    if (chosenBtn == 102) {
+        return SavePdfOrganizer(hwnd, false, true);
+    }
+    if (chosenBtn == 103) {
+        g_v.pdfDirty = false;
+        g_v.pdfUndoStack.clear();
+        return true;
+    }
+    return false;
 }
 
 static void MaybeTriggerLazyFullPrecision() {
@@ -1961,6 +2159,8 @@ static void PaintPdfOrganizerD2D(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br
     int cols = std::max(2, std::min(6, static_cast<int>((stageW - pad * 2.0f + gap) / (targetColW + gap))));
     float cardW = (stageW - pad * 2.0f - gap * (cols - 1)) / static_cast<float>(cols);
     float cardH = std::max(176.0f, std::min(310.0f, cardW * 0.78f + 46.0f));
+    g_v.pdfOrgCols = cols;
+    g_v.pdfOrgCardH = cardH;
     bool isAiFile = (g_v.current && LowerExt(g_v.current->filePath) == L".ai");
 
     int total = static_cast<int>(g_v.pdfCards.size());
@@ -1997,24 +2197,30 @@ static void PaintPdfOrganizerD2D(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br
 
         bool isDragged = (g_v.pdfDraggingActive && !g_v.pdfDragInSidebar && g_v.pdfDragIdx == i);
         bool hov = (!g_v.pdfDraggingActive && g_v.pdfHoverCard == i);
-        bool isCur = (card.origPageIdx == g_v.currentPage);
+        bool isCur = (i == g_v.pdfSelectedCard);
         float alpha = isDragged ? 0.30f : 1.0f;
 
         D2D1_COLOR_F bg = hov ? g_v.pal.tileHoverBg : g_v.pal.tileBg; bg.a *= alpha;
         D2D1_COLOR_F bd = (hov || isCur) ? g_v.pal.accent : g_v.pal.tileBorder; bd.a *= alpha;
         FillRoundRect(rt, br, card.rcCard, 10.0f, bg);
-        StrokeRoundRect(rt, br, card.rcCard, 10.0f, bd, (hov || isCur) ? 1.6f : 1.0f);
+        StrokeRoundRect(rt, br, card.rcCard, 10.0f, bd, isCur ? 2.0f : (hov ? 1.5f : 1.0f));
 
-        // Top artboard/page title header (Illustrator All-Artboards style!)
-        wchar_t pgLbl[80] = {};
+        // Top artboard/page title header (Illustrator All-Artboards style + Merged PDF source tag!)
+        bool fromOtherPdf = (!card.sourcePdfPath.empty() && !g_v.pdfOrgPath.empty() &&
+                             _wcsicmp(card.sourcePdfPath.c_str(), g_v.pdfOrgPath.c_str()) != 0);
+        wchar_t pgLbl[128] = {};
         if (isAiFile) {
-            _snwprintf(pgLbl, 79, L"%02d - 画板 %d", i + 1, card.origPageIdx + 1);
+            _snwprintf(pgLbl, 127, L"%02d - 画板 %d", i + 1, card.origPageIdx + 1);
+        } else if (fromOtherPdf) {
+            std::wstring sn = FileNameOf(card.sourcePdfPath);
+            if (card.rotateDeg != 0) _snwprintf(pgLbl, 127, L"%02d - %ls #%d · %d°", i + 1, sn.c_str(), card.origPageIdx + 1, card.rotateDeg);
+            else _snwprintf(pgLbl, 127, L"%02d - %ls #%d", i + 1, sn.c_str(), card.origPageIdx + 1);
         } else if (card.origPageIdx == i && card.rotateDeg == 0) {
-            _snwprintf(pgLbl, 79, L"%02d - 第 %d 页", i + 1, i + 1);
+            _snwprintf(pgLbl, 127, L"%02d - 第 %d 页", i + 1, i + 1);
         } else if (card.rotateDeg != 0) {
-            _snwprintf(pgLbl, 79, L"%02d - 原第%d页 · %d°", i + 1, card.origPageIdx + 1, card.rotateDeg);
+            _snwprintf(pgLbl, 127, L"%02d - 原第%d页 · %d°", i + 1, card.origPageIdx + 1, card.rotateDeg);
         } else {
-            _snwprintf(pgLbl, 79, L"%02d - 第 %d 页 (原 %d)", i + 1, i + 1, card.origPageIdx + 1);
+            _snwprintf(pgLbl, 127, L"%02d - 第 %d 页 (原 %d)", i + 1, i + 1, card.origPageIdx + 1);
         }
         DrawTextBox(rt, br, g_v.tfSmall, pgLbl,
                     D2D1::RectF(x + 10.0f, y + 6.0f, x + cardW - (hov && g_v.pdfCardsEditable ? 86.0f : 10.0f), y + 26.0f),
@@ -2187,7 +2393,7 @@ static void PaintRightSidebarD2D(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br
             if (card.d2dBmp) { DeleteObject(card.hThumb); card.hThumb = nullptr; }
         }
 
-        bool isCur = (card.origPageIdx == g_v.currentPage);
+        bool isCur = (i == g_v.pdfSelectedCard);
         bool hov = (!g_v.pdfDraggingActive && g_v.pdfHoverCard == i);
         bool isDragged = (g_v.pdfDraggingActive && g_v.pdfDragInSidebar && g_v.pdfDragIdx == i);
         float alpha = isDragged ? 0.30f : 1.0f;
@@ -2482,13 +2688,16 @@ static void PaintViewerD2D(HWND hwnd) {
         }
     }
 
-    // 2. Auto-Hiding Translucent Prev/Next File Chevrons (only appear when hovering near left/right edge!)
+    // 2. Auto-Hiding Translucent Prev/Next Chevrons (works in BOTH Single-Page AND Overview so user is never trapped!)
     g_v.rcBtnPrevFile = {};
     g_v.rcBtnNextFile = {};
-    if (g_v.current && g_v.current->kind != PreviewContentKind::FolderGrid &&
-        g_v.current->kind != PreviewContentKind::PdfOrganizer && g_v.ctx.siblings.size() > 1) {
+    bool canStepChev = (g_v.current && g_v.current->kind != PreviewContentKind::FolderGrid &&
+                        (g_v.ctx.siblings.size() > 1 ||
+                         (g_v.current->kind == PreviewContentKind::Visual && (g_v.pdfCards.size() > 1 || g_v.current->visual.pageCount > 1))));
+    if (canStepChev) {
         float btnSz = 36.0f, midY = (rcStage.top + rcStage.bottom) * 0.5f;
-        float rightEdge = rcStage.right - (HasMultiPageSidebar() ? 14.0f : ((!g_v.pdfCards.empty() && g_v.pdfCards.size() > 1) ? 40.0f : 14.0f));
+        bool inOv = (g_v.current->kind == PreviewContentKind::PdfOrganizer);
+        float rightEdge = rcStage.right - ((inOv || HasMultiPageSidebar()) ? 14.0f : ((!g_v.pdfCards.empty() && g_v.pdfCards.size() > 1) ? 40.0f : 14.0f));
         auto drawArrow = [&](D2D1_RECT_F r, const wchar_t *sym, bool hov) {
             D2D1_COLOR_F bg = hov ? g_v.pal.viewerBtnHover : g_v.pal.viewerBtnBg;
             bg.a = hov ? 0.78f : 0.42f;
@@ -2564,7 +2773,7 @@ static void PaintViewerD2D(HWND hwnd) {
         DrawTextBox(rt, br, g_v.tfSmall, txt, outRc, tc, DWRITE_TEXT_ALIGNMENT_CENTER);
     };
 
-    g_v.rcBtnPdfOrg = g_v.rcBtnPdfSaveAs = g_v.rcBtnPdfUndo = g_v.rcBtnOpen = g_v.rcBtnFit = g_v.rcBtnMin = {};
+    g_v.rcBtnPdfOrg = g_v.rcBtnPdfSaveAs = g_v.rcBtnPdfUndo = g_v.rcBtnPdfMerge = g_v.rcBtnOpen = g_v.rcBtnFit = g_v.rcBtnMin = {};
     g_v.rcBtnViewAll = {};
     placeTopBtn(g_v.rcBtnClose, 30.0f, L"✕", 4, true);
     placeTopBtn(g_v.rcBtnMax,   30.0f, IsZoomed(hwnd) ? L"❐" : L"□", 3, false);
@@ -2575,6 +2784,7 @@ static void PaintViewerD2D(HWND hwnd) {
         if (g_v.pdfCardsEditable) {
             placeTopBtn(g_v.rcBtnPdfSaveAs, 58.0f, L"另存为", 13, false, true);
             placeTopBtn(g_v.rcBtnPdfOrg,    68.0f, L"覆盖保存", 12, false);
+            placeTopBtn(g_v.rcBtnPdfMerge,  74.0f, L"+ 合并PDF", 25, false);
             if (!g_v.pdfUndoStack.empty()) {
                 placeTopBtn(g_v.rcBtnPdfUndo, 46.0f, L"撤销", 14, false);
             }
@@ -2590,7 +2800,8 @@ static void PaintViewerD2D(HWND hwnd) {
         }
 
         // Multi-page / Multi-artboard files (.pdf / .ai / .cdr / .tif / .gif): unified crisp "总览" toggle!
-        int knownPages = std::max(g_v.current->visual.pageCount, (ext == L".ai") ? g_v.aiKnownPageCount : 1);
+        int knownPages = std::max(static_cast<int>(g_v.pdfCards.size()),
+                                  std::max(g_v.current->visual.pageCount, (ext == L".ai") ? g_v.aiKnownPageCount : 1));
         if (g_v.current->kind == PreviewContentKind::Visual && knownPages > 1) {
             placeTopBtn(g_v.rcBtnViewAll, 52.0f, L"总览", 15, false, ext == L".pdf");
         }
@@ -2599,8 +2810,11 @@ static void PaintViewerD2D(HWND hwnd) {
         }
     }
 
-    std::wstring titleName = g_v.current ? FileNameOf(g_v.current->filePath) : L"FlyLook";
-    if (g_v.current && g_v.current->kind == PreviewContentKind::Visual) {
+    std::wstring displayPath = (!g_v.pdfOrgPath.empty() && !g_v.pdfCards.empty()) ? g_v.pdfOrgPath : (g_v.current ? g_v.current->filePath : L"");
+    std::wstring titleName = !displayPath.empty() ? FileNameOf(displayPath) : L"FlyLook";
+    if (g_v.pdfCardsEditable && g_v.pdfDirty) {
+        titleName += L"  ·  未保存";
+    } else if (g_v.current && g_v.current->kind == PreviewContentKind::Visual) {
         if (g_v.vectorTileBmp && g_v.vtPageIndex == g_v.currentPage) titleName += L"  ·  矢量无损";
         else if (g_v.current->isFullNative1to1) titleName += L"  ·  1:1 原图精度";
     }
@@ -2627,10 +2841,10 @@ static void PaintViewerD2D(HWND hwnd) {
         if (inPdfOrg) {
             wchar_t tmp[180] = {};
             if (g_v.pdfCardsEditable) {
-                _snwprintf(tmp, 179, L"共 %zu 页（原 %d 页） · 拖拽调序 · 悬停旋转/删除 · 双击进单页 · Ctrl+滚轮缩放卡片",
+                _snwprintf(tmp, 179, L"共 %zu 页（原 %d 页） · 方向键挑选 · 拖入新PDF合并 · 拖拽调序 · 回车/双击进单页",
                            g_v.pdfCards.size(), g_v.pdfOrgOrigCount);
             } else {
-                _snwprintf(tmp, 179, L"全部 %zu 个页面/画板总览 · 双击任意画板进入高清单页视图 · Ctrl+滚轮缩放卡片",
+                _snwprintf(tmp, 179, L"全部 %zu 个页面/画板总览 · 方向键挑选 · 回车/双击进入单页 · Ctrl+滚轮缩放卡片",
                            g_v.pdfCards.size());
             }
             leftInfo = tmp;
@@ -2671,7 +2885,17 @@ static void PaintViewerD2D(HWND hwnd) {
     g_v.rcBtnPrevPage = {};
     g_v.rcBtnNextPage = {};
     g_v.rcBtnRotL = g_v.rcBtnRotR = g_v.rcBtnFlipH = g_v.rcBtnFlipV = {};
-    int pageCount = (g_v.current && g_v.current->kind == PreviewContentKind::Visual) ? g_v.current->visual.pageCount : 1;
+    int pageCount = 1;
+    int displayPageNum = 1;
+    if (g_v.current && g_v.current->kind == PreviewContentKind::Visual) {
+        if (!g_v.pdfCards.empty()) {
+            pageCount = static_cast<int>(g_v.pdfCards.size());
+            displayPageNum = std::max(1, std::min(pageCount, g_v.pdfSelectedCard + 1));
+        } else {
+            pageCount = std::max(1, g_v.current->visual.pageCount);
+            displayPageNum = g_v.current->visual.currentPage + 1;
+        }
+    }
     float centerLeftLimit = W - 170.0f;
 
     auto drawHudTransformBtns = [&](float startX, float topY, float btnW, float btnH) {
@@ -2696,7 +2920,7 @@ static void PaintViewerD2D(HWND hwnd) {
         float midX = W * 0.5f + 24.0f, btnW = 26.0f, btnH = 22.0f;
         float topY = H - hudH + (hudH - btnH) * 0.5f;
         wchar_t pgTxt[64] = {};
-        _snwprintf(pgTxt, 63, L"第 %d / %d 页", g_v.current->visual.currentPage + 1, pageCount);
+        _snwprintf(pgTxt, 63, L"第 %d / %d 页", displayPageNum, pageCount);
         float txtW = 82.0f;
         g_v.rcBtnPrevPage = D2D1::RectF(midX - txtW * 0.5f - btnW - 4.0f, topY, midX - txtW * 0.5f - 4.0f, topY + btnH);
         g_v.rcBtnNextPage = D2D1::RectF(midX + txtW * 0.5f + 4.0f, topY, midX + txtW * 0.5f + btnW + 4.0f, topY + btnH);
@@ -2757,7 +2981,8 @@ static void PaintViewerD2D(HWND hwnd) {
 // Viewer Navigation & Input Handling
 // ============================================================================
 
-static void CloseViewer(HWND hwnd) {
+static bool CloseViewer(HWND hwnd, bool force = false) {
+    if (!force && !ConfirmSaveDirtyPdfBeforeLeave(hwnd)) return false;
     InterlockedIncrement(&g_v.generation);
     InterlockedExchange(&g_hookViewerVisible, 0);
     KillTimer(hwnd, kTimerShimmerId);
@@ -2777,18 +3002,17 @@ static void CloseViewer(HWND hwnd) {
     FreePdfOrganizer();
     DiscardViewerGpuResources();
     if (g_v.standaloneMode) PostQuitMessage(0);
+    return true;
 }
 
 static void GoBackNav() {
     if (g_v.current && g_v.current->kind == PreviewContentKind::PdfOrganizer) {
-        std::wstring p = g_v.pdfOrgPath;
-        int targetPg = (g_v.currentPage >= 0) ? g_v.currentPage : 0;
         if (!g_v.pdfCards.empty()) {
-            bool found = false;
-            for (const auto &c : g_v.pdfCards) if (c.origPageIdx == targetPg) { found = true; break; }
-            if (!found) targetPg = g_v.pdfCards[0].origPageIdx;
+            int sel = std::max(0, std::min(static_cast<int>(g_v.pdfCards.size()) - 1, g_v.pdfSelectedCard));
+            SelectDeckCardAndLoad(sel);
+        } else if (!g_v.pdfOrgPath.empty()) {
+            StartLoadFile(g_v.pdfOrgPath, std::max(0, g_v.currentPage), false, true);
         }
-        if (!p.empty()) StartLoadFile(p, targetPg);
         return;
     }
     if (g_v.backStack.empty()) return;
@@ -2828,33 +3052,66 @@ static void OpenFolderTile(int idx) {
     }
 }
 
-static void SwitchSibling(int delta) {
-    if (g_v.current && (g_v.current->kind == PreviewContentKind::FolderGrid || g_v.current->kind == PreviewContentKind::PdfOrganizer)) return;
+static void EnsureSelectedOverviewCardVisible(HWND hwnd) {
+    if (!g_v.current || g_v.current->kind != PreviewContentKind::PdfOrganizer || g_v.pdfCards.empty()) return;
+    int cols = std::max(1, g_v.pdfOrgCols);
+    int row = std::max(0, g_v.pdfSelectedCard) / cols;
+    const float pad = 22.0f, gap = 18.0f;
+    float cardTop = pad + row * (g_v.pdfOrgCardH + gap);
+    float cardBot = cardTop + g_v.pdfOrgCardH;
+    D2D1_RECT_F st = GetCanvasRectDip(hwnd);
+    float stageH = std::max(60.0f, st.bottom - st.top);
+    if (cardTop < g_v.pdfScrollY + 12.0f) {
+        g_v.pdfScrollY = std::max(0.0f, cardTop - 16.0f);
+    } else if (cardBot > g_v.pdfScrollY + stageH - 12.0f) {
+        g_v.pdfScrollY = std::min(g_v.pdfMaxScrollY, cardBot - stageH + 16.0f);
+    }
+}
+
+static void SwitchSibling(HWND hwnd, int delta) {
+    if (g_v.current && g_v.current->kind == PreviewContentKind::FolderGrid) return;
     if (g_v.ctx.siblings.size() <= 1 || g_v.ctx.selectedIndex < 0) return;
+    if (!ConfirmSaveDirtyPdfBeforeLeave(hwnd)) return;
     int n = static_cast<int>(g_v.ctx.siblings.size());
     g_v.ctx.selectedIndex = (g_v.ctx.selectedIndex + delta + n) % n;
     g_v.ctx.selectedPath = g_v.ctx.siblings[static_cast<size_t>(g_v.ctx.selectedIndex)];
     StartLoadFile(g_v.ctx.selectedPath, 0);
 }
 
-static void SwitchPage(int delta) {
-    if (!g_v.current || g_v.current->kind != PreviewContentKind::Visual) return;
-    if (!g_v.pdfCards.empty() && _wcsicmp(g_v.pdfOrgPath.c_str(), g_v.current->filePath.c_str()) == 0) {
-        int curPos = -1;
-        for (int i = 0; i < static_cast<int>(g_v.pdfCards.size()); ++i) {
-            if (g_v.pdfCards[static_cast<size_t>(i)].origPageIdx == g_v.currentPage) { curPos = i; break; }
+static bool SwitchPage(int delta) {
+    if (!g_v.current || g_v.current->kind != PreviewContentKind::Visual) return false;
+    if (!g_v.pdfCards.empty()) {
+        int total = static_cast<int>(g_v.pdfCards.size());
+        int curPos = std::max(0, std::min(total - 1, g_v.pdfSelectedCard));
+        int np = curPos + delta;
+        if (np >= 0 && np < total) {
+            SelectDeckCardAndLoad(np);
+            return true;
         }
-        if (curPos >= 0) {
-            int np = std::max(0, std::min(static_cast<int>(g_v.pdfCards.size()) - 1, curPos + delta));
-            int targetOrig = g_v.pdfCards[static_cast<size_t>(np)].origPageIdx;
-            if (targetOrig != g_v.currentPage) StartLoadFile(g_v.current->filePath, targetOrig);
-            return;
-        }
+        return false;
     }
-    if (g_v.current->visual.pageCount <= 1) return;
+    if (g_v.current->visual.pageCount <= 1) return false;
     int pc = g_v.current->visual.pageCount;
-    int np = std::max(0, std::min(pc - 1, g_v.currentPage + delta));
-    if (np != g_v.currentPage) StartLoadFile(g_v.current->filePath, np);
+    int np = g_v.currentPage + delta;
+    if (np >= 0 && np < pc) {
+        StartLoadFile(g_v.current->filePath, np);
+        return true;
+    }
+    return false;
+}
+
+// Smart sequential step: inside a multi-page file, flip internal pages FIRST;
+// only move to the next/previous file when already at the last/first page!
+static void NavigateSmartStep(HWND hwnd, int delta) {
+    if (!g_v.current || g_v.current->kind == PreviewContentKind::FolderGrid) return;
+    if (g_v.current->kind == PreviewContentKind::PdfOrganizer) {
+        SwitchSibling(hwnd, delta);
+        return;
+    }
+    if (g_v.current->kind == PreviewContentKind::Visual) {
+        if (SwitchPage(delta)) return;
+    }
+    SwitchSibling(hwnd, delta);
 }
 
 static void ZoomAroundPoint(HWND hwnd, double factor, float ptX, float ptY) {
@@ -2889,6 +3146,7 @@ static int HitTestButtonsDip(float x, float y) {
     if (InRectF(g_v.rcBtnPdfOrg, x, y))        return 12;
     if (InRectF(g_v.rcBtnPdfSaveAs, x, y))     return 13;
     if (InRectF(g_v.rcBtnPdfUndo, x, y))       return 14;
+    if (InRectF(g_v.rcBtnPdfMerge, x, y))      return 25;
     if (InRectF(g_v.rcBtnOpen, x, y))          return 2;
     if (InRectF(g_v.rcBtnSettings, x, y))      return 11;
     if (InRectF(g_v.rcBtnMin, x, y))           return 10;
@@ -2983,7 +3241,8 @@ static bool UpdateChevronVisibility(HWND hwnd) {
     bool oldL = g_v.chevLeftVis;
     bool oldR = g_v.chevRightVis;
     bool canChev = (g_v.current && g_v.current->kind != PreviewContentKind::FolderGrid &&
-                    g_v.current->kind != PreviewContentKind::PdfOrganizer && g_v.ctx.siblings.size() > 1);
+                    (g_v.ctx.siblings.size() > 1 ||
+                     (g_v.current->kind == PreviewContentKind::Visual && (g_v.pdfCards.size() > 1 || g_v.current->visual.pageCount > 1))));
     if (!canChev || !g_v.mouseInsideWnd) {
         g_v.chevLeftVis = false;
         g_v.chevRightVis = false;
@@ -3112,6 +3371,7 @@ static void ShowViewerContextMenu(HWND hwnd, POINT clientPt) {
         CMD_RESET_XFORM,
         CMD_TOGGLE_OVERVIEW,
         CMD_TOGGLE_SIDEBAR,
+        CMD_PDF_MERGE,
         CMD_PDF_ROT_CW,
         CMD_PDF_ROT_CCW,
         CMD_PDF_DEL,
@@ -3127,20 +3387,18 @@ static void ShowViewerContextMenu(HWND hwnd, POINT clientPt) {
     int hitAct = 0; bool inSb = false;
     int targetCard = HitTestPdfCardDip(dx, dy, hitAct, inSb);
     if (targetCard < 0 && g_v.pdfCardsEditable && !g_v.pdfCards.empty()) {
-        for (int i = 0; i < static_cast<int>(g_v.pdfCards.size()); ++i) {
-            if (g_v.pdfCards[static_cast<size_t>(i)].origPageIdx == g_v.currentPage) {
-                targetCard = i;
-                break;
-            }
-        }
+        targetCard = std::max(0, std::min(static_cast<int>(g_v.pdfCards.size()) - 1, g_v.pdfSelectedCard));
     }
 
     bool isVisual = (g_v.current->kind == PreviewContentKind::Visual);
     bool isOverview = (g_v.current->kind == PreviewContentKind::PdfOrganizer);
     bool isFolder = (g_v.current->kind == PreviewContentKind::FolderGrid);
-    std::wstring ext = LowerExt(g_v.current->filePath);
+    std::wstring primaryPath = !g_v.pdfOrgPath.empty() ? g_v.pdfOrgPath : g_v.current->filePath;
+    std::wstring ext = LowerExt(primaryPath);
+    bool isPdfFile = (ext == L".pdf");
     int knownPages = isOverview ? static_cast<int>(g_v.pdfCards.size())
-                                : std::max(g_v.current->visual.pageCount, (ext == L".ai") ? g_v.aiKnownPageCount : 1);
+                                : std::max(static_cast<int>(g_v.pdfCards.size()),
+                                           std::max(g_v.current->visual.pageCount, (ext == L".ai") ? g_v.aiKnownPageCount : 1));
 
     HMENU hMenu = CreatePopupMenu();
     if (!hMenu) return;
@@ -3169,23 +3427,26 @@ static void ShowViewerContextMenu(HWND hwnd, POINT clientPt) {
         hasTopGroup = true;
     }
 
-    if (g_v.pdfCardsEditable && !g_v.pdfCards.empty() && (isVisual || isOverview)) {
+    if (isPdfFile && (isVisual || isOverview)) {
         if (hasTopGroup) AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-        if (targetCard >= 0 && targetCard < static_cast<int>(g_v.pdfCards.size())) {
-            wchar_t lblCw[64] = {}, lblCcw[64] = {}, lblDel[64] = {};
-            _snwprintf(lblCw,  63, L"顺时针旋转第 %d 页 (90°)", targetCard + 1);
-            _snwprintf(lblCcw, 63, L"逆时针旋转第 %d 页 (90°)", targetCard + 1);
-            _snwprintf(lblDel, 63, L"删除第 %d 页", targetCard + 1);
-            AppendMenuW(hMenu, MF_STRING, CMD_PDF_ROT_CW,  lblCw);
-            AppendMenuW(hMenu, MF_STRING, CMD_PDF_ROT_CCW, lblCcw);
-            AppendMenuW(hMenu, MF_STRING | (g_v.pdfCards.size() <= 1 ? MF_GRAYED : 0), CMD_PDF_DEL, lblDel);
-        }
-        if (!g_v.pdfUndoStack.empty()) {
-            AppendMenuW(hMenu, MF_STRING, CMD_PDF_UNDO, L"撤销上一步页面操作\tCtrl+Z");
-        }
-        AppendMenuW(hMenu, MF_STRING, CMD_PDF_SAVE_AS, L"无损另存为 PDF…");
-        if (g_v.pdfDirty) {
-            AppendMenuW(hMenu, MF_STRING, CMD_PDF_SAVE_OVERWRITE, L"无损覆盖保存当前 PDF");
+        AppendMenuW(hMenu, MF_STRING, CMD_PDF_MERGE, L"合并其他 PDF 到当前文档…");
+        if (g_v.pdfCardsEditable && !g_v.pdfCards.empty()) {
+            if (targetCard >= 0 && targetCard < static_cast<int>(g_v.pdfCards.size())) {
+                wchar_t lblCw[64] = {}, lblCcw[64] = {}, lblDel[64] = {};
+                _snwprintf(lblCw,  63, L"顺时针旋转第 %d 页 (90°)", targetCard + 1);
+                _snwprintf(lblCcw, 63, L"逆时针旋转第 %d 页 (90°)", targetCard + 1);
+                _snwprintf(lblDel, 63, L"删除第 %d 页", targetCard + 1);
+                AppendMenuW(hMenu, MF_STRING, CMD_PDF_ROT_CW,  lblCw);
+                AppendMenuW(hMenu, MF_STRING, CMD_PDF_ROT_CCW, lblCcw);
+                AppendMenuW(hMenu, MF_STRING | (g_v.pdfCards.size() <= 1 ? MF_GRAYED : 0), CMD_PDF_DEL, lblDel);
+            }
+            if (!g_v.pdfUndoStack.empty()) {
+                AppendMenuW(hMenu, MF_STRING, CMD_PDF_UNDO, L"撤销上一步页面操作\tCtrl+Z");
+            }
+            AppendMenuW(hMenu, MF_STRING, CMD_PDF_SAVE_AS, L"无损另存为 PDF…");
+            if (g_v.pdfDirty) {
+                AppendMenuW(hMenu, MF_STRING, CMD_PDF_SAVE_OVERWRITE, L"无损覆盖保存当前 PDF");
+            }
         }
         hasTopGroup = true;
     }
@@ -3249,6 +3510,9 @@ static void ShowViewerContextMenu(HWND hwnd, POINT clientPt) {
             ScheduleVectorRefineIfNeeded(hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
             break;
+        case CMD_PDF_MERGE:
+            PickAndMergePdfsDialog(hwnd);
+            break;
         case CMD_PDF_ROT_CW:
             if (targetCard >= 0) RotatePdfCardAt(hwnd, targetCard, +90);
             break;
@@ -3303,6 +3567,40 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             SyncViewerTheme(hwnd);
             DWORD corner = 2;
             DwmSetWindowAttribute(hwnd, 33, &corner, sizeof(corner));
+            DragAcceptFiles(hwnd, TRUE);
+            return 0;
+        }
+        case WM_DROPFILES: {
+            HDROP hDrop = reinterpret_cast<HDROP>(wParam);
+            UINT cnt = DragQueryFileW(hDrop, 0xFFFFFFFFu, nullptr, 0);
+            std::vector<std::wstring> allDropped, pdfDropped;
+            for (UINT i = 0; i < cnt; ++i) {
+                UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+                if (len == 0) continue;
+                std::wstring p(len, L'\0');
+                DragQueryFileW(hDrop, i, &p[0], len + 1);
+                allDropped.push_back(p);
+                if (LowerExt(p) == L".pdf") pdfDropped.push_back(p);
+            }
+            DragFinish(hDrop);
+
+            bool curIsPdf = (g_v.current &&
+                             (g_v.current->kind == PreviewContentKind::Visual || g_v.current->kind == PreviewContentKind::PdfOrganizer) &&
+                             LowerExt(!g_v.pdfOrgPath.empty() ? g_v.pdfOrgPath : g_v.current->filePath) == L".pdf");
+            if (curIsPdf && !pdfDropped.empty()) {
+                std::sort(pdfDropped.begin(), pdfDropped.end(), [](const std::wstring &a, const std::wstring &b) {
+                    return StrCmpLogicalW(a.c_str(), b.c_str()) < 0;
+                });
+                AppendPdfsToCurrentDeck(hwnd, pdfDropped);
+            } else if (!allDropped.empty()) {
+                if (ConfirmSaveDirtyPdfBeforeLeave(hwnd)) {
+                    g_v.ctx.selectedPath = allDropped[0];
+                    g_v.ctx.siblings = {allDropped[0]};
+                    g_v.ctx.selectedIndex = 0;
+                    StartLoadFile(allDropped[0], 0);
+                    StartAsyncSiblingScan(allDropped[0], g_v.generation);
+                }
+            }
             return 0;
         }
         case WM_NCCALCSIZE:
@@ -3430,7 +3728,9 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         return 0;
                     }
                 }
-                EnsurePageDeckLoaded(res->filePath, res->visual.pageCount);
+                if (g_v.pdfCards.empty()) {
+                    EnsurePageDeckLoaded(res->filePath, res->visual.pageCount);
+                }
                 RECT rcW = {}; GetClientRect(hwnd, &rcW);
                 if (ext == L".pdf" && !g_v.sidebarUserClosed && g_v.Dip(rcW.right) >= 720.0f) {
                     g_v.sidebarOpen = true;
@@ -3515,7 +3815,7 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 bool matched = false;
                 if (upd->generation == g_v.pageDeckGen && !g_v.pdfCards.empty()) {
                     for (auto &c : g_v.pdfCards) {
-                        if (c.origPageIdx == upd->origPageIdx) {
+                        if (c.cardUid == upd->cardUid) {
                             SafeRel(c.d2dBmp);
                             if (c.hThumb) DeleteObject(c.hThumb);
                             c.hThumb = upd->hThumb; c.thumbW = upd->thumbW; c.thumbH = upd->thumbH;
@@ -3628,6 +3928,8 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 SavePdfOrganizer(hwnd, true);
             } else if (btn == 14 || btn == 24) {
                 UndoPdfOrgAction(hwnd);
+            } else if (btn == 25) {
+                PickAndMergePdfsDialog(hwnd);
             } else if (btn == 18) {
                 g_v.viewRotateDeg = (g_v.viewRotateDeg + 270) % 360;
                 g_v.fitMode = true; g_v.panX = g_v.panY = 0.0; ClearVectorTile();
@@ -3671,9 +3973,9 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             } else if (btn == 6) {
                 SwitchPage(+1);
             } else if (btn == 7) {
-                SwitchSibling(-1);
+                NavigateSmartStep(hwnd, -1);
             } else if (btn == 8) {
-                SwitchSibling(+1);
+                NavigateSmartStep(hwnd, +1);
             } else {
                 int act = 0; bool inSb = false;
                 int ci = HitTestPdfCardDip(dx, dy, act, inSb);
@@ -3685,6 +3987,10 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     } else if (act == 3) {
                         DeletePdfCardAt(hwnd, ci);
                     } else if (g_v.pdfCardsEditable) {
+                        if (!inSb) {
+                            g_v.pdfSelectedCard = ci;
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        }
                         // Start potential drag-reorder (if released without moving, sidebar jumps to that page!)
                         g_v.pdfDragIdx = ci;
                         g_v.pdfDropInsertIdx = ci;
@@ -3695,8 +4001,11 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         SetCapture(hwnd);
                     } else if (inSb) {
                         // Non-PDF multi-page file (e.g. AI/CDR) in sidebar: click jumps directly to that page!
-                        int targetPg = g_v.pdfCards[static_cast<size_t>(ci)].origPageIdx;
-                        if (targetPg != g_v.currentPage) StartLoadFile(g_v.pdfOrgPath, targetPg);
+                        SelectDeckCardAndLoad(ci);
+                    } else {
+                        // Non-PDF Overview: single-click updates active selection highlight!
+                        g_v.pdfSelectedCard = ci;
+                        InvalidateRect(hwnd, nullptr, FALSE);
                     }
                 } else {
                     int tileIdx = HitTestFolderTileDip(dx, dy);
@@ -3733,12 +4042,12 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         PdfPageCard moved = g_v.pdfCards[static_cast<size_t>(from)];
                         g_v.pdfCards.erase(g_v.pdfCards.begin() + from);
                         g_v.pdfCards.insert(g_v.pdfCards.begin() + to, moved);
+                        g_v.pdfSelectedCard = to;
                         g_v.pdfDirty = true;
                     }
                 } else if (!wasDrag && inSb && from >= 0 && from < static_cast<int>(g_v.pdfCards.size())) {
                     // Clean click (no drag) on sidebar page card -> jump main canvas to that page!
-                    int targetPg = g_v.pdfCards[static_cast<size_t>(from)].origPageIdx;
-                    if (targetPg != g_v.currentPage) StartLoadFile(g_v.pdfOrgPath, targetPg);
+                    SelectDeckCardAndLoad(from);
                 }
                 g_v.pdfDragIdx = g_v.pdfDropInsertIdx = -1;
                 g_v.pdfDraggingActive = false;
@@ -3756,8 +4065,7 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 int act = 0; bool inSb = false;
                 int ci = HitTestPdfCardDip(dx, dy, act, inSb);
                 if (ci >= 0 && act == 0) {
-                    int targetPg = g_v.pdfCards[static_cast<size_t>(ci)].origPageIdx;
-                    StartLoadFile(g_v.pdfOrgPath, targetPg);
+                    SelectDeckCardAndLoad(ci);
                 }
                 return 0;
             }
@@ -3801,7 +4109,7 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (g_v.current && g_v.current->kind == PreviewContentKind::Visual) {
                 bool modPageFlip = ((GetKeyState(VK_SHIFT) & 0x8000) != 0) || ((GetKeyState(VK_MENU) & 0x8000) != 0);
-                if (modPageFlip && g_v.current->visual.pageCount > 1) {
+                if (modPageFlip && (g_v.pdfCards.size() > 1 || g_v.current->visual.pageCount > 1)) {
                     SwitchPage(delta < 0 ? +1 : -1);
                 } else {
                     ZoomAroundPoint(hwnd, (delta > 0) ? 1.18 : (1.0 / 1.18), dx, dy);
@@ -3874,7 +4182,7 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         if (!g_v.fitMode) MaybeTriggerLazyFullPrecision();
                         ScheduleVectorRefineIfNeeded(hwnd);
                         InvalidateRect(hwnd, nullptr, FALSE);
-                    } else if (!g_v.current || g_v.current->kind != PreviewContentKind::PdfOrganizer) {
+                    } else {
                         CloseViewer(hwnd);
                     }
                     return 0;
@@ -3882,12 +4190,62 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     if (!g_v.backStack.empty() || (g_v.current && g_v.current->kind == PreviewContentKind::PdfOrganizer)) GoBackNav();
                     return 0;
                 case VK_LEFT:
-                case VK_UP:
-                    SwitchSibling(-1);
+                case VK_NUMPAD4:
+                    if (g_v.current && g_v.current->kind == PreviewContentKind::PdfOrganizer && !g_v.pdfCards.empty()) {
+                        if (g_v.pdfSelectedCard > 0) {
+                            g_v.pdfSelectedCard--;
+                            EnsureSelectedOverviewCardVisible(hwnd);
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        } else {
+                            SwitchSibling(hwnd, -1);
+                        }
+                    } else {
+                        NavigateSmartStep(hwnd, -1);
+                    }
                     return 0;
                 case VK_RIGHT:
+                case VK_NUMPAD6:
+                    if (g_v.current && g_v.current->kind == PreviewContentKind::PdfOrganizer && !g_v.pdfCards.empty()) {
+                        int total = static_cast<int>(g_v.pdfCards.size());
+                        if (g_v.pdfSelectedCard + 1 < total) {
+                            g_v.pdfSelectedCard++;
+                            EnsureSelectedOverviewCardVisible(hwnd);
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        } else {
+                            SwitchSibling(hwnd, +1);
+                        }
+                    } else {
+                        NavigateSmartStep(hwnd, +1);
+                    }
+                    return 0;
+                case VK_UP:
+                case VK_NUMPAD8:
+                    if (g_v.current && g_v.current->kind == PreviewContentKind::PdfOrganizer && !g_v.pdfCards.empty()) {
+                        int next = g_v.pdfSelectedCard - std::max(1, g_v.pdfOrgCols);
+                        if (next >= 0) {
+                            g_v.pdfSelectedCard = next;
+                            EnsureSelectedOverviewCardVisible(hwnd);
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        }
+                    } else {
+                        NavigateSmartStep(hwnd, -1);
+                    }
+                    return 0;
                 case VK_DOWN:
-                    SwitchSibling(+1);
+                case VK_NUMPAD2:
+                    if (g_v.current && g_v.current->kind == PreviewContentKind::PdfOrganizer && !g_v.pdfCards.empty()) {
+                        int total = static_cast<int>(g_v.pdfCards.size());
+                        int cols = std::max(1, g_v.pdfOrgCols);
+                        int curRow = g_v.pdfSelectedCard / cols;
+                        int lastRow = (total - 1) / cols;
+                        if (curRow < lastRow) {
+                            g_v.pdfSelectedCard = std::min(total - 1, g_v.pdfSelectedCard + cols);
+                            EnsureSelectedOverviewCardVisible(hwnd);
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        }
+                    } else {
+                        NavigateSmartStep(hwnd, +1);
+                    }
                     return 0;
                 case VK_PRIOR:
                 case VK_OEM_4:
@@ -3898,7 +4256,10 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     SwitchPage(+1);
                     return 0;
                 case VK_RETURN:
-                    if (g_v.current && g_v.current->kind != PreviewContentKind::PdfOrganizer && !g_v.current->filePath.empty()) {
+                    if (g_v.current && g_v.current->kind == PreviewContentKind::PdfOrganizer && !g_v.pdfCards.empty()) {
+                        int sel = std::max(0, std::min(static_cast<int>(g_v.pdfCards.size()) - 1, g_v.pdfSelectedCard));
+                        SelectDeckCardAndLoad(sel);
+                    } else if (g_v.current && !g_v.current->filePath.empty()) {
                         ShellExecuteW(nullptr, L"open", g_v.current->filePath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                         CloseViewer(hwnd);
                     }

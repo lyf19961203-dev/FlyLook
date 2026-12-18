@@ -1363,4 +1363,232 @@ static bool TryPatchUntaggedCmykPdfPage(const uint8_t *pdfBytes, size_t pdfLen,
     return true;
 }
 
+// ============================================================================
+// Lossless Multi-PDF Merge, Interleaved Reorder, Rotate & Delete (via PDFium)
+// Uses Chrome/Acrobat-grade FPDF_ImportPagesByIndex + FPDF_SaveAsCopy so fonts,
+// ICC profiles, vector paths, and Freeform Gradients stay 100% lossless!
+// ============================================================================
+
+struct PdfMergePageSpec {
+    std::wstring srcPath;
+    int pageIndex = 0;   // 0-based
+    int rotateDelta = 0; // 0, 90, 180, 270 CW delta
+};
+
+struct FlyPdfiumFileWriter {
+    int version;
+    int (*WriteBlock)(FlyPdfiumFileWriter *pThis, const void *pData, unsigned long size);
+    HANDLE hFile;
+    bool writeFailed;
+};
+
+static int FlyPdfiumWriteBlockCb(FlyPdfiumFileWriter *pThis, const void *pData, unsigned long size) {
+    if (!pThis || pThis->hFile == INVALID_HANDLE_VALUE || pThis->writeFailed) return 0;
+    if (size == 0) return 1;
+    const uint8_t *ptr = static_cast<const uint8_t *>(pData);
+    unsigned long rem = size;
+    while (rem > 0) {
+        DWORD chunk = (rem > 0x1000000u) ? 0x1000000u : static_cast<DWORD>(rem);
+        DWORD written = 0;
+        if (!WriteFile(pThis->hFile, ptr, chunk, &written, nullptr) || written == 0) {
+            pThis->writeFailed = true;
+            return 0;
+        }
+        ptr += written;
+        rem -= written;
+    }
+    return 1;
+}
+
+static bool ReadWholeFileBytes(const std::wstring &path, std::vector<uint8_t> &out) {
+    out.clear();
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER li = {};
+    if (!GetFileSizeEx(hf, &li) || li.QuadPart <= 0 || li.QuadPart > 512ll * 1024ll * 1024ll) {
+        CloseHandle(hf);
+        return false;
+    }
+    out.resize(static_cast<size_t>(li.QuadPart));
+    size_t done = 0;
+    while (done < out.size()) {
+        DWORD chunk = static_cast<DWORD>(std::min<size_t>(out.size() - done, 16u * 1024u * 1024u));
+        DWORD got = 0;
+        if (!ReadFile(hf, out.data() + done, chunk, &got, nullptr) || got == 0) {
+            CloseHandle(hf);
+            out.clear();
+            return false;
+        }
+        done += got;
+    }
+    CloseHandle(hf);
+    return true;
+}
+
+static bool SaveMergedPdfLossless(const std::vector<PdfMergePageSpec> &pages,
+                                  const std::wstring &dstPath,
+                                  const std::wstring &pdfiumHintDir1,
+                                  const std::wstring &pdfiumHintDir2,
+                                  std::wstring &outErr) {
+    outErr.clear();
+    if (pages.empty()) {
+        outErr = L"至少需要保留 1 个页面才能保存 PDF。";
+        return false;
+    }
+
+    // Fast path: if all pages come from a single source PDF, try zero-DLL incremental update first!
+    bool singleSource = true;
+    const std::wstring &firstSrc = pages[0].srcPath;
+    for (size_t i = 1; i < pages.size(); ++i) {
+        if (_wcsicmp(pages[i].srcPath.c_str(), firstSrc.c_str()) != 0) {
+            singleSource = false;
+            break;
+        }
+    }
+    if (singleSource) {
+        std::vector<int> order, rots;
+        order.reserve(pages.size());
+        rots.reserve(pages.size());
+        for (const auto &p : pages) {
+            order.push_back(p.pageIndex);
+            rots.push_back(p.rotateDelta);
+        }
+        std::wstring incErr;
+        if (SaveReorderedPdfLossless(firstSrc, dstPath, order, incErr, &rots)) {
+            return true;
+        }
+        // Fall through to PDFium rebuild if incremental update encountered an unusual PDF structure
+    }
+
+    // Multi-PDF lossless merge via Google PDFium (pdfium.dll)
+    HMODULE hMod = GetModuleHandleW(L"pdfium.dll");
+    if (!hMod && !pdfiumHintDir1.empty()) hMod = LoadLibraryW((pdfiumHintDir1 + L"\\pdfium.dll").c_str());
+    if (!hMod && !pdfiumHintDir2.empty()) hMod = LoadLibraryW((pdfiumHintDir2 + L"\\pdfium.dll").c_str());
+    if (!hMod) hMod = LoadLibraryW(L"pdfium.dll");
+    if (!hMod) {
+        outErr = L"合并多个 PDF 需要内置独立矢量引擎（pdfium.dll）。\n请等待数秒待其自动下载完成后重试保存。";
+        return false;
+    }
+
+    using PFN_Init      = void (*)();
+    using PFN_LoadMem   = void *(*)(const void *, int, const char *);
+    using PFN_CloseDoc  = void (*)(void *);
+    using PFN_CreateNew = void *(*)();
+    using PFN_ImportIdx = int (*)(void *, void *, const int *, unsigned long, int);
+    using PFN_LoadPage  = void *(*)(void *, int);
+    using PFN_ClosePage = void (*)(void *);
+    using PFN_GetRot    = int (*)(void *);
+    using PFN_SetRot    = void (*)(void *, int);
+    using PFN_SaveCopy  = int (*)(void *, FlyPdfiumFileWriter *, unsigned long);
+
+    auto pInit      = reinterpret_cast<PFN_Init>(GetProcAddress(hMod, "FPDF_InitLibrary"));
+    auto pLoadMem   = reinterpret_cast<PFN_LoadMem>(GetProcAddress(hMod, "FPDF_LoadMemDocument"));
+    auto pCloseDoc  = reinterpret_cast<PFN_CloseDoc>(GetProcAddress(hMod, "FPDF_CloseDocument"));
+    auto pCreateNew = reinterpret_cast<PFN_CreateNew>(GetProcAddress(hMod, "FPDF_CreateNewDocument"));
+    auto pImportIdx = reinterpret_cast<PFN_ImportIdx>(GetProcAddress(hMod, "FPDF_ImportPagesByIndex"));
+    auto pLoadPage  = reinterpret_cast<PFN_LoadPage>(GetProcAddress(hMod, "FPDF_LoadPage"));
+    auto pClosePage = reinterpret_cast<PFN_ClosePage>(GetProcAddress(hMod, "FPDF_ClosePage"));
+    auto pGetRot    = reinterpret_cast<PFN_GetRot>(GetProcAddress(hMod, "FPDFPage_GetRotation"));
+    auto pSetRot    = reinterpret_cast<PFN_SetRot>(GetProcAddress(hMod, "FPDFPage_SetRotation"));
+    auto pSaveCopy  = reinterpret_cast<PFN_SaveCopy>(GetProcAddress(hMod, "FPDF_SaveAsCopy"));
+
+    if (!pInit || !pLoadMem || !pCloseDoc || !pCreateNew || !pImportIdx || !pSaveCopy) {
+        outErr = L"当前 PDFium 引擎版本缺少合并导出接口。";
+        return false;
+    }
+    pInit();
+
+    struct LoadedSrc {
+        std::wstring path;
+        std::vector<uint8_t> bytes;
+        void *doc = nullptr;
+    };
+    std::vector<LoadedSrc> sources;
+    auto getOrLoadSrc = [&](const std::wstring &srcPath) -> void * {
+        for (auto &s : sources) {
+            if (_wcsicmp(s.path.c_str(), srcPath.c_str()) == 0) return s.doc;
+        }
+        LoadedSrc ns;
+        ns.path = srcPath;
+        if (!ReadWholeFileBytes(srcPath, ns.bytes)) return nullptr;
+        ns.doc = pLoadMem(ns.bytes.data(), static_cast<int>(ns.bytes.size()), nullptr);
+        if (!ns.doc) return nullptr;
+        sources.push_back(std::move(ns));
+        return sources.back().doc;
+    };
+
+    void *dstDoc = pCreateNew();
+    if (!dstDoc) {
+        outErr = L"创建目标 PDF 文档失败。";
+        return false;
+    }
+
+    bool importOk = true;
+    int destIdx = 0;
+    for (const auto &spec : pages) {
+        void *srcDoc = getOrLoadSrc(spec.srcPath);
+        if (!srcDoc) {
+            outErr = L"无法读取源 PDF 文件（可能已加密或被删除）：" + spec.srcPath;
+            importOk = false;
+            break;
+        }
+        int pgIdx = spec.pageIndex;
+        if (!pImportIdx(dstDoc, srcDoc, &pgIdx, 1, destIdx)) {
+            outErr = L"导入 PDF 页面失败（可能包含受保护或损坏的页面）。";
+            importOk = false;
+            break;
+        }
+        int deltaSteps = (((spec.rotateDelta % 360) + 360) % 360) / 90;
+        if (deltaSteps != 0 && pLoadPage && pClosePage && pGetRot && pSetRot) {
+            void *pg = pLoadPage(dstDoc, destIdx);
+            if (pg) {
+                int curRot = pGetRot(pg);
+                pSetRot(pg, (curRot + deltaSteps) & 3);
+                pClosePage(pg);
+            }
+        }
+        ++destIdx;
+    }
+
+    bool saveOk = false;
+    std::wstring tmpPath = dstPath + L".flytmp";
+    if (importOk) {
+        HANDLE hOut = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hOut == INVALID_HANDLE_VALUE) {
+            outErr = L"无法写入目标文件，请检查路径权限或是否被其他程序占用。";
+        } else {
+            FlyPdfiumFileWriter fw = {};
+            fw.version = 1;
+            fw.WriteBlock = FlyPdfiumWriteBlockCb;
+            fw.hFile = hOut;
+            fw.writeFailed = false;
+            int sv = pSaveCopy(dstDoc, &fw, 2 /* FPDF_NO_INCREMENTAL */);
+            FlushFileBuffers(hOut);
+            CloseHandle(hOut);
+            saveOk = (sv != 0 && !fw.writeFailed);
+            if (!saveOk) {
+                DeleteFileW(tmpPath.c_str());
+                outErr = L"写入合并后的 PDF 文件失败。";
+            }
+        }
+    }
+
+    pCloseDoc(dstDoc);
+    for (auto &s : sources) {
+        if (s.doc) pCloseDoc(s.doc);
+    }
+
+    if (saveOk) {
+        if (!MoveFileExW(tmpPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(tmpPath.c_str());
+            outErr = L"无法覆盖目标 PDF（可能正被其他程序打开），请尝试「另存为」新文件。";
+            return false;
+        }
+    }
+    return saveOk;
+}
+
 } // namespace FlyPdfEditor

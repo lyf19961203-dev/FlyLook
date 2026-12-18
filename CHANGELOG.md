@@ -2,6 +2,19 @@
 
 All notable changes to **FlyLook** will be documented in this file.
 
+## [v1.9.0] - 2026-12-18
+
+### Added
+- **Lossless Multi-PDF Merge & Interleaved Page Editing**:
+  - Added **"合并其他 PDF 到当前文档…"** to the PDF right-click menu (works on single-page and multi-page PDFs alike) and **`+ 合并PDF`** button in PDF Overview.
+  - Added full **`WM_DROPFILES` drag-and-drop merging**: drag one or more `.pdf` files from Explorer directly onto an open PDF preview window to append their pages live, reorder pages across merged files, rotate, delete, or undo (`Ctrl+Z`).
+  - Added `FlyPdfEditor::SaveMergedPdfLossless` powered by PDFium `FPDF_ImportPagesByIndex` + `FPDF_SaveAsCopy` with atomic temp-file replacement so merged PDFs stay 100% vector-lossless.
+- **Unsaved PDF Edit Guard (`TaskDialogIndirect`)**: Closing the preview window or stepping to another file with unsaved merge/reorder/rotate/delete edits now prompts with 4 unambiguous native choices (Lossless Save As / Lossless Overwrite / Discard & Leave / Cancel).
+- **Overview (`总览`) Keyboard & Numpad Arrow Selection**: Navigate overview artboard/page grids smoothly with standard arrow keys (`↑ ↓ ← →`) or Numpad arrows (`2/4/6/8`), auto-scrolling the active selection into view and opening the selected page via `Enter`.
+
+### Fixed
+- **Sequential Multi-Page Stepping & Overview Navigation Trap**: Left/Right navigation (`←`/`→` and floating `<`/`>` edge chevrons) now steps through internal pages of multi-page files first and transitions to the previous/next sibling file at page boundaries. Enabled edge chevrons and boundary arrow stepping inside Overview (`总览`) so navigating backward onto a multi-artboard `.ai` file never traps the user.
+
 ## [v1.8.0] - 2026-12-18
 
 ### Added
