@@ -388,10 +388,10 @@ static DWORD WINAPI ApplyHotUpdateThreadProc(LPVOID param) {
     CreateDirectoryW(updDir.c_str(), nullptr);
     CreateDirectoryW(extDir.c_str(), nullptr);
 
-    // 1. Download ZIP (direct GitHub first, automatic CN acceleration mirrors as fallback)
+    // 1. Download ZIP (direct GitHub first, same-origin GitHub Pages CDN & mirror as fallback)
     std::wstring urls[3] = {
         args->downloadUrl,
-        L"https://ghfast.top/" + args->downloadUrl,
+        L"https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-latest-win64.zip",
         L"https://gh-proxy.com/" + args->downloadUrl
     };
     bool dlOk = false;
