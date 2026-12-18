@@ -88,13 +88,47 @@
 
     .formats-box {
       background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
-      padding: 24px; margin-bottom: 48px;
+      padding: 24px; margin-bottom: 36px;
     }
     .formats-box h2 { font-size: 18px; margin-bottom: 14px; }
     .chips { display: flex; flex-wrap: wrap; gap: 8px; }
     .chip {
       font-size: 13px; font-weight: 600; padding: 5px 12px; border-radius: 8px;
       background: var(--pill); border: 1px solid var(--border); color: var(--ink);
+    }
+
+    .help-box {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+      padding: 26px 28px; margin-bottom: 48px;
+    }
+    .help-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 16px; }
+    .help-head h2 { font-size: 18px; font-weight: 700; }
+    .help-tag {
+      font-size: 12px; font-weight: 600; color: var(--accent);
+      background: rgba(180, 83, 9, 0.1); padding: 3px 10px; border-radius: 999px;
+    }
+    .help-grid {
+      display: grid; grid-template-columns: minmax(260px, 390px) 1fr; gap: 24px; align-items: center;
+    }
+    @media (max-width: 760px) { .help-grid { grid-template-columns: 1fr; } }
+    .help-shot {
+      background: var(--pill); border: 1px solid var(--border); border-radius: 12px; padding: 12px;
+    }
+    .help-shot img {
+      width: 100%; border-radius: 8px; display: block;
+      box-shadow: 0 8px 24px rgba(28, 26, 23, 0.12);
+    }
+    .help-shot-cap { text-align: center; font-size: 12px; color: var(--subtle); margin-top: 8px; }
+    .help-steps p { font-size: 14px; color: var(--muted); margin-bottom: 12px; }
+    .help-steps ol { padding-left: 20px; margin-bottom: 14px; font-size: 14px; color: var(--ink); }
+    .help-steps li { margin-bottom: 7px; }
+    .help-steps code {
+      background: var(--pill); border: 1px solid var(--border); border-radius: 5px;
+      padding: 1px 6px; font-size: 13px; font-family: Consolas, monospace;
+    }
+    .help-note {
+      font-size: 13px; color: var(--muted); background: var(--pill);
+      border-radius: 10px; padding: 10px 14px; border: 1px solid var(--border);
     }
 
     footer {
@@ -116,6 +150,7 @@
       <nav>
         <a href="#features">核心特性</a>
         <a href="#formats">支持格式</a>
+        <a href="#sac-help">安装排错</a>
         <a href="https://github.com/lyf19961203-dev/FlyLook/releases" target="_blank">历史版本</a>
         <a href="https://github.com/lyf19961203-dev/FlyLook" target="_blank">GitHub 开源</a>
       </nav>
@@ -139,7 +174,7 @@
         最新版 <strong id="verText">v1.9.1</strong> · 绿色便携 ZIP（解压双击 FlyLook.exe 一键生效，免管理员权限 · 升级与组件下载均支持国内直连）
       </div>
       <div class="meta-note" style="margin-top:10px;">
-        Win11 新机若遇「智能应用控制已阻止」：按 <code>Win + I</code> → 隐私和安全性 → Windows 安全中心 → 应用和浏览器控制 → 智能应用控制设置 → 切换为「关闭」即可正常启动（正在申请 SignPath Foundation 免费开源代码签名）。
+        Win11 新机（如华为/品牌预装机）若弹出「智能应用控制已阻止」无法启动？<a href="#sac-help" style="color:var(--accent);font-weight:600;text-decoration:underline;">点击查看 30 秒图文解决办法 →</a>
       </div>
     </section>
 
@@ -187,6 +222,33 @@
         <span class="chip">.jpg</span><span class="chip">.png</span><span class="chip">.webp</span>
         <span class="chip">.gif</span><span class="chip">.bmp</span><span class="chip">.tif</span>
         <span class="chip">.ico</span><span class="chip">.heic / .avif</span>
+      </div>
+    </section>
+
+    <section class="help-box" id="sac-help">
+      <div class="help-head">
+        <h2>Win11 新机遇到「智能应用控制已阻止」怎么办？</h2>
+        <span class="help-tag">30 秒解决 · 非病毒误报</span>
+      </div>
+      <div class="help-grid">
+        <div class="help-shot">
+          <img src="./assets/sac-warning.png" alt="Windows 11 智能应用控制已阻止弹窗示意图" />
+          <div class="help-shot-cap">部分新出厂 Win11 笔记本默认开启「智能应用控制」拦截无商业签名开源软件</div>
+        </div>
+        <div class="help-steps">
+          <p>
+            该弹窗并非报毒，而是部分品牌新机预装 Windows 11 默认开启了「智能应用控制」，会拦截尚未完成商业代码签名的全部开源工具。我们已提交 <strong>SignPath Foundation</strong> 免费开源代码签名审核；在签名生效前，按以下 4 步即可正常使用：
+          </p>
+          <ol>
+            <li>按快捷键 <code>Win + I</code> 打开 Windows <strong>设置</strong>；</li>
+            <li>左侧进入 <strong>隐私和安全性</strong> → <strong>Windows 安全中心</strong> → <strong>应用和浏览器控制</strong>；</li>
+            <li>点击进入 <strong>智能应用控制设置</strong>，将其切换为 <strong>「关闭」</strong>；</li>
+            <li>重新双击解压目录中的 <code>FlyLook.exe</code> 即可一键启用，缩略图与空格快看全部恢复正常。</li>
+          </ol>
+          <div class="help-note">
+            <strong>安全说明：</strong>关闭「智能应用控制」<strong>完全不影响</strong>系统自带的 Windows Defender 实时杀毒与防火墙防护（绝大多数升级版 Win11 电脑默认本身就是关闭状态）。FlyLook 全部源码在 GitHub 公开可查，100% 本地离线解析、零遥测。
+          </div>
+        </div>
       </div>
     </section>
 
