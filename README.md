@@ -140,6 +140,12 @@ CorelDRAW 保存 <code>.cdr</code> 时在文件内部默认只嵌入了一张 <c
 
 ---
 
+## 代码签名与隐私政策
+
+本项目严格遵守开源安全与隐私原则：**100% 本地离线解析与编辑，零遥测、零数据收集**。免费开源代码签名流程由 [SignPath.io](https://signpath.io) 与 [SignPath Foundation](https://signpath.org) 支持，详见 [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)。
+
+---
+
 ## 开源协议
 
 本项目基于 [MIT License](LICENSE) 开源，欢迎提交 Issue、PR 或分享给更多设计师朋友！

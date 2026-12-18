@@ -67,6 +67,12 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 
 ---
 
+## Code Signing & Privacy Policy
+
+Free code signing is provided by [SignPath.io](https://signpath.io), with certificates by the [SignPath Foundation](https://signpath.org). FlyLook collects zero telemetry or user data; all rendering and PDF editing runs 100% locally. See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for full details.
+
+---
+
 ## License
 
 Released under the [MIT License](LICENSE).
