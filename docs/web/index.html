@@ -1237,6 +1237,12 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
+window.addEventListener("beforeunload", (e) => {
+  if (!state.dirty || !state.pages.length) return;
+  e.preventDefault();
+  e.returnValue = "";
+});
+
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("sw.js").catch(() => {});
 }
