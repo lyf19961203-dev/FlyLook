@@ -1,4 +1,4 @@
-const CACHE = "flylook-web-v3";
+const CACHE = "flylook-web-v4";
 const ASSETS = [
   "./index.html",
   "./manifest.webmanifest",
@@ -26,5 +26,20 @@ self.addEventListener("activate", e => {
 });
 
 self.addEventListener("fetch", e => {
-  e.respondWith(caches.match(e.request).then(r => r || fetch(e.request)));
+  if (e.request.method !== "GET") return;
+  const req = e.request;
+  const isHtml = req.mode === "navigate" || req.destination === "document" || /index\.html/i.test(req.url);
+  if (isHtml) {
+    e.respondWith(
+      fetch(req, { cache: "no-store" })
+        .then(res => {
+          const copy = res.clone();
+          caches.open(CACHE).then(c => c.put(req, copy)).catch(() => {});
+          return res;
+        })
+        .catch(() => caches.match(req))
+    );
+    return;
+  }
+  e.respondWith(caches.match(req).then(r => r || fetch(req)));
 });
