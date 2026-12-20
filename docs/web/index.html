@@ -1,0 +1,773 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=5,user-scalable=yes,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="FlyLook">
+<meta name="theme-color" content="#0F1115">
+<title>FlyLook Web — 本地无损 PDF / AI 预览与合并</title>
+<link rel="manifest" href="manifest.webmanifest">
+<style>
+  :root {
+    --bg: #0F1115;
+    --chrome: #161920;
+    --card: #1C2029;
+    --card-hover: #242936;
+    --border: #2C3342;
+    --text: #EEF2F8;
+    --sub: #94A0B4;
+    --blue: #2563EB;
+    --blue-soft: #1E3A8A;
+    --sky: #38BDF8;
+    --green: #10B981;
+    --teal: #0F766E;
+    --red: #DC2626;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+    overflow: hidden;
+  }
+  #app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+  .topbar {
+    display: flex; align-items: center; gap: 8px;
+    padding: 10px 12px;
+    padding-top: max(10px, env(safe-area-inset-top));
+    background: var(--chrome);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .badge {
+    padding: 3px 7px; border-radius: 6px; font-size: 11px; font-weight: 700;
+    background: var(--red); color: #fff; flex-shrink: 0; letter-spacing: .3px;
+  }
+  .badge.ai { background: #D97706; }
+  .badge.fly { background: var(--blue); }
+  .title {
+    flex: 1; font-size: 15px; font-weight: 600;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    cursor: pointer;
+  }
+  .btn {
+    border: 1px solid var(--border); background: #262B36; color: var(--text);
+    border-radius: 8px; padding: 7px 11px; font-size: 13px; font-weight: 500;
+    cursor: pointer; white-space: nowrap; flex-shrink: 0;
+    transition: background .15s, border-color .15s, opacity .15s;
+  }
+  .btn:hover { background: #303746; }
+  .btn:disabled { opacity: .38; cursor: not-allowed; }
+  .btn-primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .btn-primary:hover { background: #1D4ED8; }
+  .btn-soft { background: var(--blue-soft); border-color: #3B82F6; color: #DBEAFE; }
+  .btn-teal { background: var(--teal); border-color: #14B8A6; color: #CCFBF1; }
+  .btn-danger { background: rgba(220,38,38,.18); border-color: rgba(239,68,68,.55); color: #FCA5A5; }
+  .btn-sm { padding: 5px 9px; font-size: 12px; }
+
+  .toolbar {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    padding: 8px 12px; background: #13161C; border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .hint { font-size: 12px; color: var(--sub); flex: 1; min-width: 120px; }
+
+  .main { flex: 1; position: relative; overflow: hidden; display: flex; flex-direction: column; }
+
+  /* Home */
+  .home {
+    flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 24px; text-align: center; gap: 16px;
+  }
+  .dropzone {
+    width: min(520px, 100%); padding: 40px 24px;
+    border: 2px dashed #3B465E; border-radius: 18px; background: #141821;
+    transition: border-color .15s, background .15s;
+  }
+  .dropzone.dragover { border-color: var(--sky); background: #182235; }
+  .logo-big { font-size: 32px; font-weight: 800; letter-spacing: -.5px; margin-bottom: 6px; }
+  .sub-note { font-size: 13px; color: var(--sub); line-height: 1.6; max-width: 400px; margin: 0 auto 18px; }
+  .pill-row { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 16px; }
+  .pill { font-size: 11px; color: #B4C0D4; background: #1D2330; border: 1px solid var(--border); border-radius: 999px; padding: 4px 10px; }
+
+  /* Overview Grid */
+  .overview-scroll { flex: 1; overflow-y: auto; padding: 14px; -webkit-overflow-scrolling: touch; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+    gap: 14px;
+    max-width: 1280px; margin: 0 auto;
+  }
+  .card {
+    position: relative;
+    background: var(--card); border: 1.5px solid var(--border); border-radius: 12px;
+    padding: 8px; display: flex; flex-direction: column; gap: 7px;
+    transition: border-color .12s, transform .12s, opacity .12s;
+    user-select: none; -webkit-user-select: none;
+  }
+  .card.active { border-color: #3B82F6; }
+  .card.selected { border-color: var(--green); box-shadow: 0 0 0 1px rgba(16,185,129,.45); }
+  .card.drop-before::before, .card.drop-after::after {
+    content: ""; position: absolute; top: 8px; bottom: 8px; width: 4px;
+    border-radius: 4px; background: var(--sky); box-shadow: 0 0 10px rgba(56,189,248,.65);
+    z-index: 5;
+  }
+  .card.drop-before::before { left: -9px; }
+  .card.drop-after::after { right: -9px; }
+
+  .thumb-wrap {
+    position: relative; height: 170px; border-radius: 8px;
+    background: #101318; display: flex; align-items: center; justify-content: center;
+    overflow: hidden; cursor: pointer;
+  }
+  .checker {
+    background-image:
+      linear-gradient(45deg, #2B2D33 25%, transparent 25%),
+      linear-gradient(-45deg, #2B2D33 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #2B2D33 75%),
+      linear-gradient(-45deg, transparent 75%, #2B2D33 75%);
+    background-size: 16px 16px;
+    background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+    background-color: #3A3D46;
+  }
+  .bg-white { background: #ffffff !important; }
+  .bg-black { background: #000000 !important; }
+  .thumb-img {
+    max-width: 96%; max-height: 96%; object-fit: contain;
+    box-shadow: 0 0 0 1px rgba(56,189,248,.55);
+    transition: transform .15s;
+  }
+  .check-circle {
+    position: absolute; top: 6px; right: 6px; width: 24px; height: 24px;
+    border-radius: 50%; border: 1.5px solid #CBD5E1; background: rgba(15,17,21,.55);
+    display: flex; align-items: center; justify-content: center;
+    color: transparent; font-size: 13px; font-weight: 800; cursor: pointer;
+    z-index: 2;
+  }
+  .card.selected .check-circle { background: var(--green); border-color: #34D399; color: #fff; }
+  .card-meta { display: flex; justify-content: space-between; align-items: center; gap: 4px; font-size: 12px; }
+  .card-src { font-size: 10.5px; color: var(--sub); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card-dim { font-size: 10.5px; color: #7DD3FC; white-space: nowrap; }
+  .card-actions { display: grid; grid-template-columns: 1fr 1fr 1fr 1fr; gap: 4px; }
+  .mini-btn {
+    border: 1px solid var(--border); background: #262B36; color: var(--text);
+    border-radius: 6px; padding: 4px 0; font-size: 12px; cursor: pointer;
+  }
+  .mini-btn.del { background: rgba(220,38,38,.2); border-color: rgba(239,68,68,.5); color: #FCA5A5; }
+
+  /* Single page viewer */
+  .viewer {
+    flex: 1; display: flex; align-items: center; justify-content: center;
+    overflow: hidden; position: relative; padding: 12px;
+    touch-action: pan-y pinch-zoom;
+  }
+  .viewer-canvas-wrap {
+    max-width: 100%; max-height: 100%; display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 10px 30px rgba(0,0,0,.45), 0 0 0 1px rgba(56,189,248,.35);
+    transition: transform .18s ease-out;
+  }
+  .viewer-canvas-wrap canvas { display: block; max-width: 100%; max-height: calc(100dvh - 155px); height: auto; width: auto; }
+
+  /* Bottom bar */
+  .bottombar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 12px;
+    padding-bottom: max(10px, env(safe-area-inset-bottom));
+    background: var(--chrome); border-top: 1px solid var(--border);
+    flex-shrink: 0; font-size: 12px; color: var(--sub);
+  }
+  .bottom-actions { display: flex; align-items: center; gap: 6px; }
+  .toast {
+    position: fixed; bottom: 72px; left: 50%; transform: translateX(-50%);
+    background: rgba(17,24,39,.94); color: #fff; border: 1px solid #3B465E;
+    padding: 8px 14px; border-radius: 999px; font-size: 12.5px;
+    z-index: 999; pointer-events: none; opacity: 0; transition: opacity .2s;
+  }
+  .toast.show { opacity: 1; }
+  .hidden { display: none !important; }
+  input[type=file] { display: none; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <span id="badge" class="badge fly">FLY</span>
+    <div id="docTitle" class="title" title="点击重命名">FlyLook Web</div>
+    <button id="btnOpen" class="btn btn-primary btn-sm">打开</button>
+    <input id="fileInput" type="file" accept=".pdf,.ai,application/pdf" multiple>
+    <input id="mergeInput" type="file" accept=".pdf,.ai,application/pdf" multiple>
+  </header>
+
+  <div id="toolbar" class="toolbar hidden"></div>
+
+  <main class="main">
+    <section id="homeView" class="home">
+      <div id="dropzone" class="dropzone">
+        <div class="logo-big">FlyLook</div>
+        <p class="sub-note">纯本地运行的无损 PDF / AI 预览、多页整理与合并工具。所有文件仅在你的设备浏览器中处理，<strong>不上传任何服务器</strong>。</p>
+        <button id="btnHomeOpen" class="btn btn-primary">选择 PDF / AI 文件（支持多选合并）</button>
+        <div class="pill-row">
+          <span class="pill">100% 无损矢量 / 字体</span>
+          <span class="pill">多选整组拖拽排序</span>
+          <span class="pill">撤销 / 重做</span>
+          <span class="pill">Safari 添加到主屏幕</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="overviewView" class="overview-scroll hidden">
+      <div id="grid" class="grid"></div>
+    </section>
+
+    <section id="singleView" class="viewer hidden">
+      <div id="singleWrap" class="viewer-canvas-wrap checker">
+        <canvas id="singleCanvas"></canvas>
+      </div>
+    </section>
+  </main>
+
+  <footer id="bottombar" class="bottombar hidden">
+    <div id="metaText">—</div>
+    <div class="bottom-actions">
+      <button id="btnPrev" class="btn btn-sm">‹ 上页</button>
+      <button id="btnNext" class="btn btn-sm">下页 ›</button>
+      <button id="btnToggleView" class="btn btn-soft btn-sm">总览</button>
+      <button id="btnBg" class="btn btn-sm">透明底</button>
+    </div>
+  </footer>
+</div>
+<div id="toast" class="toast"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+<script>
+if (window.pdfjsLib) {
+  pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+}
+
+const state = {
+  sources: new Map(), // srcId -> { id, name, bytes: Uint8Array, pdfjsDoc, isAi }
+  pages: [],          // { uid, srcId, pageIndex, rotateDelta, thumbUrl, dimText, name }
+  selected: new Set(),
+  undoStack: [],
+  redoStack: [],
+  isOverview: false,
+  isEditMode: false,
+  currentIndex: 0,
+  bgMode: 0, // 0=checker, 1=white, 2=black
+  docTitle: "FlyLook Web",
+  dragUid: null,
+  dropTargetUid: null,
+  dropAfter: false,
+  uidSeq: 1,
+  srcSeq: 1
+};
+
+const $ = id => document.getElementById(id);
+const toastEl = $("toast");
+let toastTimer = null;
+function toast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2200);
+}
+
+function bgClass() {
+  return state.bgMode === 0 ? "checker" : (state.bgMode === 1 ? "bg-white" : "bg-black");
+}
+function bgLabel() {
+  return state.bgMode === 0 ? "透明底" : (state.bgMode === 1 ? "白底" : "黑底");
+}
+function snapshotPages() {
+  return state.pages.map(p => ({ ...p }));
+}
+function pushUndo() {
+  state.undoStack.push(snapshotPages());
+  if (state.undoStack.length > 30) state.undoStack.shift();
+  state.redoStack = [];
+}
+function pruneSelection() {
+  const alive = new Set(state.pages.map(p => p.uid));
+  for (const id of Array.from(state.selected)) {
+    if (!alive.has(id)) state.selected.delete(id);
+  }
+}
+
+async function loadFiles(fileList, append = false) {
+  const files = Array.from(fileList || []).filter(f => /\.(pdf|ai)$/i.test(f.name));
+  if (!files.length) {
+    toast("请选择 .pdf 或勾选了 PDF 兼容的 .ai 文件");
+    return;
+  }
+  toast("正在读取文件...");
+  if (!append) {
+    state.sources.clear();
+    state.pages = [];
+    state.selected.clear();
+    state.undoStack = [];
+    state.redoStack = [];
+    state.currentIndex = 0;
+  } else {
+    pushUndo();
+  }
+
+  let added = 0;
+  for (const file of files) {
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      const pdfjsDoc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+      const srcId = "s" + (state.srcSeq++);
+      const isAi = /\.ai$/i.test(file.name);
+      state.sources.set(srcId, { id: srcId, name: file.name, bytes, pdfjsDoc, isAi });
+      for (let i = 0; i < pdfjsDoc.numPages; i++) {
+        const page = await pdfjsDoc.getPage(i + 1);
+        const vp1 = page.getViewport({ scale: 1 });
+        const mmW = Math.round(vp1.width * 25.4 / 72);
+        const mmH = Math.round(vp1.height * 25.4 / 72);
+        const scale = Math.min(340 / Math.max(vp1.width, vp1.height), 1.6);
+        const vp = page.getViewport({ scale });
+        const c = document.createElement("canvas");
+        c.width = Math.max(1, Math.round(vp.width));
+        c.height = Math.max(1, Math.round(vp.height));
+        const ctx = c.getContext("2d");
+        await page.render({ canvasContext: ctx, viewport: vp, background: "rgba(0,0,0,0)" }).promise;
+        state.pages.push({
+          uid: state.uidSeq++,
+          srcId,
+          pageIndex: i,
+          rotateDelta: 0,
+          thumbUrl: c.toDataURL("image/png"),
+          dimText: `${mmW}×${mmH}mm`,
+          name: file.name
+        });
+        added++;
+      }
+    } catch (e) {
+      toast(`读取失败：${file.name}`);
+      console.error(e);
+    }
+  }
+
+  if (!state.pages.length) return;
+  if (state.sources.size > 1) {
+    state.docTitle = `合并文档_${state.pages.length}页.pdf`;
+    state.isOverview = true;
+    state.isEditMode = true;
+  } else {
+    const firstSrc = Array.from(state.sources.values())[0];
+    state.docTitle = firstSrc.name;
+    state.isOverview = state.pages.length > 1;
+    state.isEditMode = append ? true : false;
+  }
+  renderUI();
+  if (append) toast(`已合并新增 ${added} 页，共 ${state.pages.length} 页`);
+}
+
+function updateHeader() {
+  const badge = $("badge");
+  if (!state.pages.length) {
+    badge.textContent = "FLY";
+    badge.className = "badge fly";
+    $("docTitle").textContent = "FlyLook Web";
+    return;
+  }
+  const isAi = /\.ai$/i.test(state.docTitle) && state.sources.size === 1;
+  badge.textContent = isAi ? "AI" : "PDF";
+  badge.className = "badge" + (isAi ? " ai" : "");
+  $("docTitle").textContent = state.docTitle;
+}
+
+function renderToolbar() {
+  const tb = $("toolbar");
+  if (!state.pages.length || !state.isOverview) {
+    tb.classList.add("hidden");
+    return;
+  }
+  tb.classList.remove("hidden");
+  tb.innerHTML = "";
+  const isAi = /\.ai$/i.test(state.docTitle) && state.sources.size === 1;
+
+  if (!state.isEditMode) {
+    const hint = document.createElement("span");
+    hint.className = "hint";
+    hint.textContent = "点击页面进入单页 · 空白处返回";
+    const enterBtn = document.createElement("button");
+    enterBtn.className = "btn btn-soft btn-sm";
+    enterBtn.textContent = isAi ? "整理 / 转 PDF" : "整理 / 合并 PDF";
+    enterBtn.onclick = () => { state.isEditMode = true; renderUI(); };
+    tb.append(hint, enterBtn);
+    return;
+  }
+
+  const mk = (txt, cls, fn, disabled = false) => {
+    const b = document.createElement("button");
+    b.className = "btn btn-sm " + cls;
+    b.textContent = txt;
+    b.disabled = disabled;
+    b.onclick = fn;
+    return b;
+  };
+  tb.append(
+    mk("↩", "", () => undo(), state.undoStack.length === 0),
+    mk("↪", "", () => redo(), state.redoStack.length === 0),
+    mk("+ 合并", "", () => $("mergeInput").click()),
+    mk(state.selected.size === state.pages.length ? "全不选" : "全选", "", () => toggleSelectAll())
+  );
+  if (state.selected.size > 0) {
+    tb.append(
+      mk("↻ 旋", "", () => batchRotate()),
+      mk(`删(${state.selected.size})`, "btn-danger", () => batchDelete())
+    );
+  }
+  const sp = document.createElement("span");
+  sp.style.flex = "1";
+  tb.append(
+    sp,
+    mk("导出 PDF", "btn-primary", () => exportLosslessPdf()),
+    mk("完成", "", () => { state.selected.clear(); state.isEditMode = false; renderUI(); })
+  );
+}
+
+function renderGrid() {
+  const grid = $("grid");
+  grid.innerHTML = "";
+  const bg = bgClass();
+  state.pages.forEach((p, idx) => {
+    const card = document.createElement("div");
+    const isSel = state.selected.has(p.uid);
+    card.className = "card" + (idx === state.currentIndex ? " active" : "") + (isSel ? " selected" : "");
+    card.dataset.uid = String(p.uid);
+
+    if (state.isEditMode) {
+      card.draggable = true;
+      card.ondragstart = (e) => {
+        state.dragUid = p.uid;
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", String(p.uid));
+      };
+      card.ondragover = (e) => {
+        e.preventDefault();
+        const rect = card.getBoundingClientRect();
+        const after = e.clientX > rect.left + rect.width / 2;
+        if (state.dropTargetUid !== p.uid || state.dropAfter !== after) {
+          document.querySelectorAll(".drop-before,.drop-after").forEach(el => el.classList.remove("drop-before", "drop-after"));
+          state.dropTargetUid = p.uid;
+          state.dropAfter = after;
+          card.classList.add(after ? "drop-after" : "drop-before");
+        }
+      };
+      card.ondrop = (e) => {
+        e.preventDefault();
+        document.querySelectorAll(".drop-before,.drop-after").forEach(el => el.classList.remove("drop-before", "drop-after"));
+        handleDrop(state.dragUid, p.uid, state.dropAfter);
+        state.dragUid = null;
+        state.dropTargetUid = null;
+      };
+      card.ondragend = () => {
+        document.querySelectorAll(".drop-before,.drop-after").forEach(el => el.classList.remove("drop-before", "drop-after"));
+        state.dragUid = null;
+      };
+    }
+
+    const wrap = document.createElement("div");
+    wrap.className = "thumb-wrap " + bg;
+    const img = document.createElement("img");
+    img.src = p.thumbUrl;
+    img.className = "thumb-img";
+    img.style.transform = `rotate(${p.rotateDelta}deg)`;
+    wrap.appendChild(img);
+    wrap.onclick = (e) => {
+      e.stopPropagation();
+      state.currentIndex = idx;
+      state.isOverview = false;
+      renderUI();
+    };
+
+    if (state.isEditMode) {
+      const chk = document.createElement("div");
+      chk.className = "check-circle";
+      chk.textContent = "✓";
+      chk.onclick = (e) => {
+        e.stopPropagation();
+        if (state.selected.has(p.uid)) state.selected.delete(p.uid);
+        else state.selected.add(p.uid);
+        renderToolbar();
+        card.classList.toggle("selected", state.selected.has(p.uid));
+      };
+      wrap.appendChild(chk);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "card-meta";
+    meta.innerHTML = `<span>${idx + 1}. P${p.pageIndex + 1}</span><span class="card-dim">${p.dimText}</span>`;
+
+    const src = document.createElement("div");
+    src.className = "card-src";
+    src.textContent = p.name;
+
+    card.append(wrap, meta, src);
+
+    if (state.isEditMode) {
+      const acts = document.createElement("div");
+      acts.className = "card-actions";
+      const actBtn = (label, cls, fn, dis = false) => {
+        const b = document.createElement("button");
+        b.className = "mini-btn " + cls;
+        b.textContent = label;
+        b.disabled = dis;
+        b.onclick = (e) => { e.stopPropagation(); fn(); };
+        return b;
+      };
+      acts.append(
+        actBtn("←", "", () => moveSingle(idx, idx - 1), idx === 0),
+        actBtn("→", "", () => moveSingle(idx, idx + 1), idx === state.pages.length - 1),
+        actBtn("↻", "", () => { pushUndo(); p.rotateDelta = (p.rotateDelta + 90) % 360; renderUI(); }),
+        actBtn("删", "del", () => deleteSingle(idx), state.pages.length <= 1)
+      );
+      card.appendChild(acts);
+    }
+    grid.appendChild(card);
+  });
+}
+
+function handleDrop(fromUid, targetUid, after) {
+  if (!fromUid || fromUid === targetUid) return;
+  const targetIdx = state.pages.findIndex(p => p.uid === targetUid);
+  if (targetIdx < 0) return;
+  const rawInsert = targetIdx + (after ? 1 : 0);
+
+  pushUndo();
+  if (state.selected.size > 1 && state.selected.has(fromUid)) {
+    const moved = [];
+    const rest = [];
+    let insertPos = 0;
+    state.pages.forEach((p, idx) => {
+      if (state.selected.has(p.uid)) moved.push(p);
+      else {
+        if (idx < rawInsert) insertPos++;
+        rest.push(p);
+      }
+    });
+    rest.splice(insertPos, 0, ...moved);
+    state.pages = rest;
+    toast(`已整组移动 ${moved.length} 页`);
+  } else {
+    const fromIdx = state.pages.findIndex(p => p.uid === fromUid);
+    if (fromIdx < 0) return;
+    let to = rawInsert;
+    if (to > fromIdx) to--;
+    const [item] = state.pages.splice(fromIdx, 1);
+    state.pages.splice(to, 0, item);
+  }
+  renderUI();
+}
+
+function moveSingle(from, to) {
+  if (to < 0 || to >= state.pages.length) return;
+  pushUndo();
+  const [item] = state.pages.splice(from, 1);
+  state.pages.splice(to, 0, item);
+  renderUI();
+}
+function deleteSingle(idx) {
+  if (state.pages.length <= 1) return;
+  pushUndo();
+  state.pages.splice(idx, 1);
+  pruneSelection();
+  state.currentIndex = Math.min(state.currentIndex, state.pages.length - 1);
+  renderUI();
+}
+function toggleSelectAll() {
+  if (state.selected.size === state.pages.length) state.selected.clear();
+  else state.selected = new Set(state.pages.map(p => p.uid));
+  renderUI();
+}
+function batchRotate() {
+  if (!state.selected.size) return;
+  pushUndo();
+  state.pages.forEach(p => { if (state.selected.has(p.uid)) p.rotateDelta = (p.rotateDelta + 90) % 360; });
+  renderUI();
+}
+function batchDelete() {
+  if (!state.selected.size) return;
+  if (state.selected.size >= state.pages.length) {
+    toast("至少需要保留 1 页");
+    return;
+  }
+  pushUndo();
+  state.pages = state.pages.filter(p => !state.selected.has(p.uid));
+  state.selected.clear();
+  state.currentIndex = Math.min(state.currentIndex, state.pages.length - 1);
+  renderUI();
+}
+function undo() {
+  if (!state.undoStack.length) return;
+  state.redoStack.push(snapshotPages());
+  state.pages = state.undoStack.pop();
+  pruneSelection();
+  renderUI();
+  toast("已撤销");
+}
+function redo() {
+  if (!state.redoStack.length) return;
+  state.undoStack.push(snapshotPages());
+  state.pages = state.redoStack.pop();
+  pruneSelection();
+  renderUI();
+  toast("已重做");
+}
+
+async function renderSinglePage() {
+  const p = state.pages[Math.min(state.currentIndex, state.pages.length - 1)];
+  if (!p) return;
+  const src = state.sources.get(p.srcId);
+  if (!src) return;
+  const page = await src.pdfjsDoc.getPage(p.pageIndex + 1);
+  const vp1 = page.getViewport({ scale: 1, rotation: (page.rotate + p.rotateDelta) % 360 });
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const scale = Math.min((window.innerWidth - 28) / vp1.width, (window.innerHeight - 165) / vp1.height) * dpr * 1.4;
+  const vp = page.getViewport({ scale: Math.max(0.5, scale), rotation: (page.rotate + p.rotateDelta) % 360 });
+  const c = $("singleCanvas");
+  c.width = Math.max(1, Math.round(vp.width));
+  c.height = Math.max(1, Math.round(vp.height));
+  const ctx = c.getContext("2d");
+  ctx.clearRect(0, 0, c.width, c.height);
+  await page.render({ canvasContext: ctx, viewport: vp, background: "rgba(0,0,0,0)" }).promise;
+  $("singleWrap").className = "viewer-canvas-wrap " + bgClass();
+  $("metaText").textContent = `${p.dimText} · 第 ${state.currentIndex + 1}/${state.pages.length} 页`;
+}
+
+async function exportLosslessPdf() {
+  if (!window.PDFLib) {
+    toast("导出引擎加载中，请稍候再试");
+    return;
+  }
+  try {
+    toast("正在无损打包 PDF...");
+    const outDoc = await PDFLib.PDFDocument.create();
+    const loadedSrcs = new Map();
+    for (const p of state.pages) {
+      let srcDoc = loadedSrcs.get(p.srcId);
+      if (!srcDoc) {
+        const srcObj = state.sources.get(p.srcId);
+        srcDoc = await PDFLib.PDFDocument.load(srcObj.bytes, { ignoreEncryption: true });
+        loadedSrcs.set(p.srcId, srcDoc);
+      }
+      const [copied] = await outDoc.copyPages(srcDoc, [p.pageIndex]);
+      if (p.rotateDelta) {
+        const curRot = copied.getRotation().angle || 0;
+        copied.setRotation(PDFLib.degrees((curRot + p.rotateDelta) % 360));
+      }
+      outDoc.addPage(copied);
+    }
+    const outBytes = await outDoc.save({ useObjectStreams: false });
+    const blob = new Blob([outBytes], { type: "application/pdf" });
+    let outName = state.docTitle.trim() || `合并文档_${state.pages.length}页.pdf`;
+    if (!/\.pdf$/i.test(outName)) outName = outName.replace(/\.ai$/i, "") + ".pdf";
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = outName;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    toast(`已无损导出：${outName}`);
+  } catch (e) {
+    console.error(e);
+    toast("导出失败：" + (e.message || e));
+  }
+}
+
+function renderUI() {
+  updateHeader();
+  const hasDoc = state.pages.length > 0;
+  $("homeView").classList.toggle("hidden", hasDoc);
+  $("overviewView").classList.toggle("hidden", !(hasDoc && state.isOverview));
+  $("singleView").classList.toggle("hidden", !(hasDoc && !state.isOverview));
+  $("bottombar").classList.toggle("hidden", !hasDoc);
+  renderToolbar();
+  if (!hasDoc) return;
+
+  $("btnPrev").disabled = state.currentIndex <= 0;
+  $("btnNext").disabled = state.currentIndex >= state.pages.length - 1;
+  $("btnToggleView").textContent = state.isOverview ? "单页" : "总览";
+  $("btnBg").textContent = bgLabel();
+
+  if (state.isOverview) {
+    $("metaText").textContent = state.isEditMode
+      ? `共 ${state.pages.length} 页 · 无损整理`
+      : `共 ${state.pages.length} 页`;
+    renderGrid();
+  } else {
+    renderSinglePage();
+  }
+}
+
+// Events
+$("btnOpen").onclick = () => $("fileInput").click();
+$("btnHomeOpen").onclick = () => $("fileInput").click();
+$("fileInput").onchange = (e) => { loadFiles(e.target.files, false); e.target.value = ""; };
+$("mergeInput").onchange = (e) => { loadFiles(e.target.files, true); e.target.value = ""; };
+$("btnPrev").onclick = () => { if (state.currentIndex > 0) { state.currentIndex--; state.isOverview = false; renderUI(); } };
+$("btnNext").onclick = () => { if (state.currentIndex < state.pages.length - 1) { state.currentIndex++; state.isOverview = false; renderUI(); } };
+$("btnToggleView").onclick = () => { state.isOverview = !state.isOverview; renderUI(); };
+$("btnBg").onclick = () => { state.bgMode = (state.bgMode + 1) % 3; renderUI(); };
+$("docTitle").onclick = () => {
+  if (!state.pages.length) return;
+  const next = prompt("重命名导出文件名：", state.docTitle);
+  if (next && next.trim()) { state.docTitle = next.trim(); updateHeader(); }
+};
+$("overviewView").onclick = (e) => {
+  if (e.target === $("overviewView") || e.target === $("grid")) {
+    state.isOverview = false;
+    renderUI();
+  }
+};
+
+// Swipe paging in single-page view
+let touchStartX = 0, touchStartY = 0;
+$("singleView").addEventListener("touchstart", (e) => {
+  if (e.touches.length === 1) {
+    touchStartX = e.touches[0].clientX;
+    touchStartY = e.touches[0].clientY;
+  }
+}, { passive: true });
+$("singleView").addEventListener("touchend", (e) => {
+  if (!e.changedTouches.length || state.isOverview) return;
+  const dx = e.changedTouches[0].clientX - touchStartX;
+  const dy = e.changedTouches[0].clientY - touchStartY;
+  if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+    if (dx < 0 && state.currentIndex < state.pages.length - 1) { state.currentIndex++; renderUI(); }
+    else if (dx > 0 && state.currentIndex > 0) { state.currentIndex--; renderUI(); }
+  }
+}, { passive: true });
+
+// Desktop drag & drop open
+const dz = $("dropzone");
+["dragenter", "dragover"].forEach(ev => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add("dragover"); }));
+["dragleave", "drop"].forEach(ev => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove("dragover"); }));
+dz.addEventListener("drop", (e) => loadFiles(e.dataTransfer.files, false));
+
+// Keyboard shortcuts
+window.addEventListener("keydown", (e) => {
+  if (!state.pages.length) return;
+  if (e.ctrlKey || e.metaKey) {
+    if (e.key.toLowerCase() === "z" && !e.shiftKey) { e.preventDefault(); undo(); }
+    else if ((e.key.toLowerCase() === "z" && e.shiftKey) || e.key.toLowerCase() === "y") { e.preventDefault(); redo(); }
+    else if (e.key.toLowerCase() === "a" && state.isOverview && state.isEditMode) { e.preventDefault(); toggleSelectAll(); }
+  } else if (!state.isOverview) {
+    if (e.key === "ArrowLeft" && state.currentIndex > 0) { state.currentIndex--; renderUI(); }
+    else if (e.key === "ArrowRight" && state.currentIndex < state.pages.length - 1) { state.currentIndex++; renderUI(); }
+  }
+});
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("sw.js").catch(() => {});
+}
+renderUI();
+</script>
+</body>
+</html>

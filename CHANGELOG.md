@@ -2,6 +2,15 @@
 
 All notable changes to **FlyLook** will be documented in this file.
 
+## [v1.9.3] - 2026-12-19
+
+### Added & Improved
+- **32-Step Redo Stack (`Ctrl+Y` / `Ctrl+Shift+Z`)**: Added Redo support alongside Undo for PDF/AI page organization, exposed in the toolbar, sidebar, and right-click menu.
+- **Multi-Select & Batch Operations**: Added page multi-selection (`○/✓`, `Ctrl+Click`, `Shift+Click`, `Ctrl+A`) with toolbar batch Select All / Clear / Rotate / Delete actions.
+- **Group Drag-Reorder & Edge Auto-Scroll**: Drag multiple selected pages together with a live count badge and automatic viewport scrolling near top/bottom edges.
+- **Overview Polish**: Highlighted the Overview toggle for `.ai` single-page views and synced click-blank-area-to-return-to-current-page navigation.
+- **Multi-Platform Official Website (`docs/index.html` & `docs/version.json`)**: Added unified Windows / Android / iOS / Web PWA download cards powered dynamically by `docs/version.json` while keeping top-level Windows hot-updater fields backward compatible.
+
 ## [v1.9.2] - 2026-12-18
 
 ### Fixed
