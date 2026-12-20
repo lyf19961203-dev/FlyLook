@@ -8,6 +8,8 @@
 <meta name="apple-mobile-web-app-title" content="FlyLook">
 <meta name="theme-color" content="#0F1115">
 <title>FlyLook Web — 本地无损 PDF / AI 预览与合并</title>
+<link rel="icon" type="image/png" href="../assets/logo.png">
+<link rel="apple-touch-icon" href="../assets/logo.png">
 <link rel="manifest" href="manifest.webmanifest">
 <style>
   :root {
@@ -206,7 +208,7 @@
     <section id="homeView" class="home">
       <div id="dropzone" class="dropzone">
         <div class="logo-big">FlyLook</div>
-        <p class="sub-note">纯本地运行的无损 PDF / AI 预览、多页整理与合并工具。所有文件仅在你的设备浏览器中处理，<strong>不上传任何服务器</strong>。</p>
+        <p class="sub-note">纯本地运行的无损 PDF / AI 预览、多页整理与合并工具。所有文件仅在你的设备浏览器中处理，<strong>不上传任何服务器</strong>。（PSD / CDR 或百 MB 以上超大稿件建议使用 Windows / Android 客户端）</p>
         <button id="btnHomeOpen" class="btn btn-primary">选择 PDF / AI 文件（支持多选合并）</button>
         <div class="pill-row">
           <span class="pill">100% 无损矢量 / 字体</span>
@@ -240,11 +242,11 @@
 </div>
 <div id="toast" class="toast"></div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
-<script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+<script src="./lib/pdf.min.js"></script>
+<script src="./lib/pdf-lib.min.js"></script>
 <script>
 if (window.pdfjsLib) {
-  pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+  pdfjsLib.GlobalWorkerOptions.workerSrc = "./lib/pdf.worker.min.js";
 }
 
 const state = {
@@ -297,12 +299,21 @@ function pruneSelection() {
 }
 
 async function loadFiles(fileList, append = false) {
-  const files = Array.from(fileList || []).filter(f => /\.(pdf|ai)$/i.test(f.name));
-  if (!files.length) {
-    toast("请选择 .pdf 或勾选了 PDF 兼容的 .ai 文件");
+  if (!window.pdfjsLib) {
+    toast("解析引擎未加载，请刷新页面或确认 lib 目录完整");
     return;
   }
-  toast("正在读取文件...");
+  const files = Array.from(fileList || []).filter(f => /\.(pdf|ai)$/i.test(f.name));
+  if (!files.length) {
+    toast("网页版仅支持 .pdf 或含 PDF 兼容的 .ai 文件");
+    return;
+  }
+  const bigFile = files.find(f => f.size > 100 * 1024 * 1024);
+  if (bigFile) {
+    toast(`提示：${bigFile.name} 超过 100 MB，手机浏览器可能内存不足`);
+  } else {
+    toast("正在读取文件...");
+  }
   if (!append) {
     state.sources.clear();
     state.pages = [];
