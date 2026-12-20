@@ -904,6 +904,8 @@ function redo() {
   toast("已重做");
 }
 
+let activeRenderTask = null;
+
 async function renderSinglePage() {
   const p = state.pages[Math.min(state.currentIndex, state.pages.length - 1)];
   if (!p) return;
@@ -912,6 +914,7 @@ async function renderSinglePage() {
   const c = $("singleCanvas");
   const img = $("singleImg");
   if (p.kind === "image") {
+    if (activeRenderTask) { try { activeRenderTask.cancel(); } catch (_) {} activeRenderTask = null; }
     c.classList.add("hidden");
     img.classList.remove("hidden");
     img.src = p.previewUrl || p.thumbUrl;
@@ -923,16 +926,27 @@ async function renderSinglePage() {
   }
   img.classList.add("hidden");
   c.classList.remove("hidden");
+  if (activeRenderTask) { try { activeRenderTask.cancel(); } catch (_) {} activeRenderTask = null; }
   const page = await src.pdfjsDoc.getPage(p.pageIndex + 1);
   const vp1 = page.getViewport({ scale: 1, rotation: (page.rotate + p.rotateDelta) % 360 });
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const scale = Math.min((window.innerWidth - 28) / vp1.width, (window.innerHeight - 165) / vp1.height) * dpr * 1.4;
-  const vp = page.getViewport({ scale: Math.max(0.5, scale), rotation: (page.rotate + p.rotateDelta) % 360 });
+  const fitScale = Math.min((window.innerWidth - 28) / vp1.width, (window.innerHeight - 165) / vp1.height);
+  const rawScale = fitScale * dpr * 1.4;
+  const dimCap = 2400 / Math.max(vp1.width, vp1.height);
+  const finalScale = Math.max(0.05, Math.min(rawScale, dimCap, 4.0));
+  const vp = page.getViewport({ scale: finalScale, rotation: (page.rotate + p.rotateDelta) % 360 });
   c.width = Math.max(1, Math.round(vp.width));
   c.height = Math.max(1, Math.round(vp.height));
   const ctx = c.getContext("2d");
   ctx.clearRect(0, 0, c.width, c.height);
-  await page.render({ canvasContext: ctx, viewport: vp, background: "rgba(0,0,0,0)" }).promise;
+  activeRenderTask = page.render({ canvasContext: ctx, viewport: vp, background: "rgba(0,0,0,0)" });
+  try {
+    await activeRenderTask.promise;
+  } catch (e) {
+    if (!e || e.name !== "RenderingCancelledException") console.error(e);
+  } finally {
+    activeRenderTask = null;
+  }
   $("singleWrap").className = "viewer-canvas-wrap " + bgClass();
   $("metaText").textContent = `${formatDim(p)} (点切单位) · 第 ${state.currentIndex + 1}/${state.pages.length} 页`;
 }

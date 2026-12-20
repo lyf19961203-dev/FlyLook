@@ -1,4 +1,4 @@
-const CACHE = "flylook-web-v4";
+const CACHE = "flylook-web-v5";
 const ASSETS = [
   "./index.html",
   "./manifest.webmanifest",
