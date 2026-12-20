@@ -195,6 +195,7 @@
 <body>
 <div id="app">
   <header class="topbar">
+    <button id="btnHome" class="btn btn-sm hidden" title="返回首页">‹ 首页</button>
     <span id="badge" class="badge fly">FLY</span>
     <div id="docTitle" class="title" title="点击重命名">FlyLook Web</div>
     <button id="btnOpen" class="btn btn-primary btn-sm">打开</button>
@@ -259,6 +260,8 @@ const state = {
   isEditMode: false,
   currentIndex: 0,
   bgMode: 0, // 0=checker, 1=white, 2=black
+  unitMode: 0, // 0=mm, 1=cm, 2=m, 3=pt
+  dirty: false,
   docTitle: "FlyLook Web",
   dragUid: null,
   dropTargetUid: null,
@@ -286,10 +289,21 @@ function bgLabel() {
 function snapshotPages() {
   return state.pages.map(p => ({ ...p }));
 }
+function formatDim(p) {
+  if (!p || !p.wPt || !p.hPt) return p ? (p.dimText || "") : "";
+  const rot = ((p.rotateDelta || 0) % 180) !== 0;
+  const wPt = rot ? p.hPt : p.wPt;
+  const hPt = rot ? p.wPt : p.hPt;
+  if (state.unitMode === 0) return `${Math.round(wPt * 25.4 / 72)}×${Math.round(hPt * 25.4 / 72)}mm`;
+  if (state.unitMode === 1) return `${(wPt * 2.54 / 72).toFixed(1)}×${(hPt * 2.54 / 72).toFixed(1)}cm`;
+  if (state.unitMode === 2) return `${(wPt * 0.0254 / 72).toFixed(2)}×${(hPt * 0.0254 / 72).toFixed(2)}m`;
+  return `${Math.round(wPt)}×${Math.round(hPt)}pt`;
+}
 function pushUndo() {
   state.undoStack.push(snapshotPages());
   if (state.undoStack.length > 30) state.undoStack.shift();
   state.redoStack = [];
+  state.dirty = true;
 }
 function pruneSelection() {
   const alive = new Set(state.pages.map(p => p.uid));
@@ -351,6 +365,8 @@ async function loadFiles(fileList, append = false) {
           srcId,
           pageIndex: i,
           rotateDelta: 0,
+          wPt: vp1.width,
+          hPt: vp1.height,
           thumbUrl: c.toDataURL("image/png"),
           dimText: `${mmW}×${mmH}mm`,
           name: file.name
@@ -438,6 +454,7 @@ function renderToolbar() {
   sp.style.flex = "1";
   tb.append(
     sp,
+    mk("转发", "btn-teal", () => shareLosslessPdf()),
     mk("导出 PDF", "btn-primary", () => exportLosslessPdf()),
     mk("完成", "", () => { state.selected.clear(); state.isEditMode = false; renderUI(); })
   );
@@ -462,6 +479,10 @@ function renderGrid() {
       };
       card.ondragover = (e) => {
         e.preventDefault();
+        const scroller = $("overviewView");
+        const sRect = scroller.getBoundingClientRect();
+        if (e.clientY < sRect.top + 64) scroller.scrollTop -= 14;
+        else if (e.clientY > sRect.bottom - 64) scroller.scrollTop += 14;
         const rect = card.getBoundingClientRect();
         const after = e.clientX > rect.left + rect.width / 2;
         if (state.dropTargetUid !== p.uid || state.dropAfter !== after) {
@@ -514,7 +535,7 @@ function renderGrid() {
 
     const meta = document.createElement("div");
     meta.className = "card-meta";
-    meta.innerHTML = `<span>${idx + 1}. P${p.pageIndex + 1}</span><span class="card-dim">${p.dimText}</span>`;
+    meta.innerHTML = `<span>${idx + 1}. P${p.pageIndex + 1}</span><span class="card-dim">${formatDim(p)}</span>`;
 
     const src = document.createElement("div");
     src.className = "card-src";
@@ -649,52 +670,85 @@ async function renderSinglePage() {
   ctx.clearRect(0, 0, c.width, c.height);
   await page.render({ canvasContext: ctx, viewport: vp, background: "rgba(0,0,0,0)" }).promise;
   $("singleWrap").className = "viewer-canvas-wrap " + bgClass();
-  $("metaText").textContent = `${p.dimText} · 第 ${state.currentIndex + 1}/${state.pages.length} 页`;
+  $("metaText").textContent = `${formatDim(p)} (点切单位) · 第 ${state.currentIndex + 1}/${state.pages.length} 页`;
+}
+
+async function buildLosslessPdfBlob() {
+  if (!window.PDFLib) {
+    toast("导出引擎加载中，请稍候再试");
+    return null;
+  }
+  toast("正在无损打包 PDF...");
+  const outDoc = await PDFLib.PDFDocument.create();
+  const loadedSrcs = new Map();
+  for (const p of state.pages) {
+    let srcDoc = loadedSrcs.get(p.srcId);
+    if (!srcDoc) {
+      const srcObj = state.sources.get(p.srcId);
+      srcDoc = await PDFLib.PDFDocument.load(srcObj.bytes, { ignoreEncryption: true });
+      loadedSrcs.set(p.srcId, srcDoc);
+    }
+    const [copied] = await outDoc.copyPages(srcDoc, [p.pageIndex]);
+    if (p.rotateDelta) {
+      const curRot = copied.getRotation().angle || 0;
+      copied.setRotation(PDFLib.degrees((curRot + p.rotateDelta) % 360));
+    }
+    outDoc.addPage(copied);
+  }
+  const outBytes = await outDoc.save({ useObjectStreams: false });
+  const blob = new Blob([outBytes], { type: "application/pdf" });
+  let outName = state.docTitle.trim() || `合并文档_${state.pages.length}页.pdf`;
+  if (!/\.pdf$/i.test(outName)) outName = outName.replace(/\.ai$/i, "") + ".pdf";
+  return { blob, outName };
 }
 
 async function exportLosslessPdf() {
-  if (!window.PDFLib) {
-    toast("导出引擎加载中，请稍候再试");
-    return;
-  }
   try {
-    toast("正在无损打包 PDF...");
-    const outDoc = await PDFLib.PDFDocument.create();
-    const loadedSrcs = new Map();
-    for (const p of state.pages) {
-      let srcDoc = loadedSrcs.get(p.srcId);
-      if (!srcDoc) {
-        const srcObj = state.sources.get(p.srcId);
-        srcDoc = await PDFLib.PDFDocument.load(srcObj.bytes, { ignoreEncryption: true });
-        loadedSrcs.set(p.srcId, srcDoc);
-      }
-      const [copied] = await outDoc.copyPages(srcDoc, [p.pageIndex]);
-      if (p.rotateDelta) {
-        const curRot = copied.getRotation().angle || 0;
-        copied.setRotation(PDFLib.degrees((curRot + p.rotateDelta) % 360));
-      }
-      outDoc.addPage(copied);
-    }
-    const outBytes = await outDoc.save({ useObjectStreams: false });
-    const blob = new Blob([outBytes], { type: "application/pdf" });
-    let outName = state.docTitle.trim() || `合并文档_${state.pages.length}页.pdf`;
-    if (!/\.pdf$/i.test(outName)) outName = outName.replace(/\.ai$/i, "") + ".pdf";
-    const url = URL.createObjectURL(blob);
+    const res = await buildLosslessPdfBlob();
+    if (!res) return;
+    const url = URL.createObjectURL(res.blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = outName;
+    a.download = res.outName;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 10000);
-    toast(`已无损导出：${outName}`);
+    state.dirty = false;
+    toast(`已无损导出：${res.outName}`);
   } catch (e) {
     console.error(e);
     toast("导出失败：" + (e.message || e));
   }
 }
 
+async function shareLosslessPdf() {
+  try {
+    const res = await buildLosslessPdfBlob();
+    if (!res) return;
+    const file = new File([res.blob], res.outName, { type: "application/pdf" });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({ files: [file], title: res.outName });
+      state.dirty = false;
+      toast("已唤起系统转发");
+    } else {
+      toast("当前浏览器不支持直接转发，已改为下载");
+      const url = URL.createObjectURL(res.blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = res.outName;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    }
+  } catch (e) {
+    if (e && e.name === "AbortError") return;
+    console.error(e);
+    toast("转发失败：" + (e.message || e));
+  }
+}
+
 function renderUI() {
   updateHeader();
   const hasDoc = state.pages.length > 0;
+  $("btnHome").classList.toggle("hidden", !hasDoc);
   $("homeView").classList.toggle("hidden", hasDoc);
   $("overviewView").classList.toggle("hidden", !(hasDoc && state.isOverview));
   $("singleView").classList.toggle("hidden", !(hasDoc && !state.isOverview));
@@ -718,6 +772,23 @@ function renderUI() {
 }
 
 // Events
+$("btnHome").onclick = () => {
+  if (state.dirty && !confirm("当前有未导出的编辑改动，确定放弃并返回首页？")) return;
+  state.sources.clear();
+  state.pages = [];
+  state.selected.clear();
+  state.undoStack = [];
+  state.redoStack = [];
+  state.isOverview = false;
+  state.isEditMode = false;
+  state.dirty = false;
+  state.currentIndex = 0;
+  state.docTitle = "FlyLook Web";
+  renderUI();
+};
+$("metaText").style.cursor = "pointer";
+$("metaText").title = "点击切换尺寸单位（mm / cm / m / pt）";
+$("metaText").onclick = () => { state.unitMode = (state.unitMode + 1) % 4; renderUI(); };
 $("btnOpen").onclick = () => $("fileInput").click();
 $("btnHomeOpen").onclick = () => $("fileInput").click();
 $("fileInput").onchange = (e) => { loadFiles(e.target.files, false); e.target.value = ""; };
@@ -748,6 +819,7 @@ $("singleView").addEventListener("touchstart", (e) => {
 }, { passive: true });
 $("singleView").addEventListener("touchend", (e) => {
   if (!e.changedTouches.length || state.isOverview) return;
+  if (window.visualViewport && window.visualViewport.scale > 1.05) return;
   const dx = e.changedTouches[0].clientX - touchStartX;
   const dy = e.changedTouches[0].clientY - touchStartY;
   if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) {
