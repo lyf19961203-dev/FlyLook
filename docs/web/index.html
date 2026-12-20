@@ -48,6 +48,11 @@
     background: var(--red); color: #fff; flex-shrink: 0; letter-spacing: .3px;
   }
   .badge.ai { background: #D97706; }
+  .badge.psd { background: #2563EB; }
+  .badge.cdr { background: #16A34A; }
+  .badge.sketch { background: #9333EA; }
+  .badge.svg { background: #0D9488; }
+  .badge.img { background: #475569; }
   .badge.fly { background: var(--blue); }
   .title {
     flex: 1; font-size: 15px; font-weight: 600;
@@ -199,7 +204,7 @@
     <span id="badge" class="badge fly">FLY</span>
     <div id="docTitle" class="title" title="点击重命名">FlyLook Web</div>
     <button id="btnOpen" class="btn btn-primary btn-sm">打开</button>
-    <input id="fileInput" type="file" accept=".pdf,.ai,application/pdf" multiple>
+    <input id="fileInput" type="file" accept=".pdf,.ai,.psd,.psb,.cdr,.sketch,.fig,.svg,.png,.jpg,.jpeg,.webp,.gif,.bmp,.ico,.avif,application/pdf,image/*" multiple>
     <input id="mergeInput" type="file" accept=".pdf,.ai,application/pdf" multiple>
   </header>
 
@@ -209,13 +214,13 @@
     <section id="homeView" class="home">
       <div id="dropzone" class="dropzone">
         <div class="logo-big">FlyLook</div>
-        <p class="sub-note">纯本地运行的无损 PDF / AI 预览、多页整理与合并工具。所有文件仅在你的设备浏览器中处理，<strong>不上传任何服务器</strong>。（PSD / CDR 或百 MB 以上超大稿件建议使用 Windows / Android 客户端）</p>
-        <button id="btnHomeOpen" class="btn btn-primary">选择 PDF / AI 文件（支持多选合并）</button>
+        <p class="sub-note">纯本地运行的无损 PDF / AI 预览与合并，同时支持 <strong>PSD / PSB / CDR / Sketch / Fig / SVG</strong> 及常见图片极速预览。所有文件仅在你的设备浏览器中处理，<strong>不上传任何服务器</strong>。</p>
+        <button id="btnHomeOpen" class="btn btn-primary">选择设计稿 / 图片（PDF / AI 支持多选合并）</button>
         <div class="pill-row">
-          <span class="pill">100% 无损矢量 / 字体</span>
-          <span class="pill">多选整组拖拽排序</span>
-          <span class="pill">撤销 / 重做</span>
-          <span class="pill">Safari 添加到主屏幕</span>
+          <span class="pill">PDF / AI 无损合并</span>
+          <span class="pill">PSD / PSB / CDR 秒开</span>
+          <span class="pill">Sketch / Fig / SVG</span>
+          <span class="pill">纯本地不上传</span>
         </div>
       </div>
     </section>
@@ -227,6 +232,7 @@
     <section id="singleView" class="viewer hidden">
       <div id="singleWrap" class="viewer-canvas-wrap checker">
         <canvas id="singleCanvas"></canvas>
+        <img id="singleImg" class="hidden" alt="Preview" style="display:block;max-width:100%;max-height:calc(100dvh - 155px);object-fit:contain;" />
       </div>
     </section>
   </main>
@@ -312,14 +318,173 @@ function pruneSelection() {
   }
 }
 
+function classifyExt(name) {
+  const m = (name || "").toLowerCase().match(/\.([a-z0-9]+)$/);
+  const ext = m ? m[1] : "";
+  if (ext === "pdf") return { kind: "pdf", label: "PDF", cls: "" };
+  if (ext === "ai") return { kind: "pdf", label: "AI", cls: "ai" };
+  if (ext === "psd" || ext === "psb") return { kind: "psd", label: ext.toUpperCase(), cls: "psd" };
+  if (ext === "cdr") return { kind: "cdr", label: "CDR", cls: "cdr" };
+  if (ext === "sketch" || ext === "fig") return { kind: ext, label: ext.toUpperCase(), cls: "sketch" };
+  if (ext === "svg") return { kind: "image", label: "SVG", cls: "svg" };
+  if (["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "avif"].includes(ext)) {
+    return { kind: "image", label: "IMG", cls: "img" };
+  }
+  return null;
+}
+
+function decodeImageDims(url) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve({ w: img.naturalWidth || 0, h: img.naturalHeight || 0 });
+    img.onerror = () => resolve({ w: 0, h: 0 });
+    img.src = url;
+  });
+}
+
+function parsePsd(bytes) {
+  if (bytes.length < 26) throw new Error("PSD 文件过小");
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const sig = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+  if (sig !== "8BPS") throw new Error("不是有效的 PSD/PSB 文件");
+  const ver = dv.getUint16(4, false);
+  const height = dv.getUint32(14, false);
+  const width = dv.getUint32(18, false);
+  const colorMode = dv.getUint16(24, false);
+  const modeNames = { 0: "Bitmap", 1: "灰度", 2: "索引色", 3: "RGB", 4: "CMYK", 7: "多通道", 8: "双色调", 9: "Lab" };
+  const colorModeName = modeNames[colorMode] || `Mode ${colorMode}`;
+
+  let off = 26;
+  if (off + 4 > bytes.length) throw new Error("PSD 结构不完整");
+  const colorDataLen = dv.getUint32(off, false);
+  off += 4 + colorDataLen;
+  if (off + 4 > bytes.length) throw new Error("PSD 缺少资源段");
+  const resLen = dv.getUint32(off, false);
+  off += 4;
+  const resEnd = Math.min(bytes.length, off + resLen);
+
+  let thumbBytes = null;
+  let dpi = 72;
+  while (off + 12 <= resEnd) {
+    const rSig = String.fromCharCode(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
+    if (rSig !== "8BIM") break;
+    const resId = dv.getUint16(off + 4, false);
+    const nameLen = bytes[off + 6];
+    let p = off + 7 + nameLen;
+    if ((p - (off + 6)) % 2 === 1) p++;
+    if (p + 4 > resEnd) break;
+    const dataLen = dv.getUint32(p, false);
+    p += 4;
+    if (resId === 1005 && dataLen >= 16 && p + 16 <= resEnd) {
+      const hRes = dv.getUint32(p, false) / 65536;
+      if (hRes > 1 && hRes < 10000) dpi = Math.round(hRes);
+    } else if ((resId === 1036 || resId === 1033) && dataLen > 28 && p + dataLen <= resEnd) {
+      const fmt = dv.getUint32(p, false);
+      if (fmt === 1 && !thumbBytes) {
+        thumbBytes = bytes.slice(p + 28, p + dataLen);
+      } else if (fmt === 1 && resId === 1036) {
+        thumbBytes = bytes.slice(p + 28, p + dataLen);
+      }
+    }
+    off = p + dataLen + (dataLen % 2 === 1 ? 1 : 0);
+  }
+  if (!thumbBytes || !thumbBytes.length) {
+    throw new Error("此 PSD 未包含内嵌预览图（请在 PS 中勾选「最大化兼容性」保存）");
+  }
+  const blob = new Blob([thumbBytes], { type: "image/jpeg" });
+  const url = URL.createObjectURL(blob);
+  return {
+    url,
+    wPx: width,
+    hPx: height,
+    wPt: width * 72 / dpi,
+    hPt: height * 72 / dpi,
+    extraInfo: `${colorModeName} · ${width}×${height}px · ${dpi}DPI`
+  };
+}
+
+async function inflateRawBytes(compBytes) {
+  if (typeof DecompressionStream === "undefined") {
+    throw new Error("当前浏览器不支持原生解压，请升级浏览器或使用客户端");
+  }
+  const ds = new DecompressionStream("deflate-raw");
+  const writer = ds.writable.getWriter();
+  writer.write(compBytes);
+  writer.close();
+  const ab = await new Response(ds.readable).arrayBuffer();
+  return new Uint8Array(ab);
+}
+
+async function readZipPreviewImages(bytes, kind) {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let eocd = -1;
+  const searchStart = Math.max(0, bytes.length - 65558);
+  for (let i = bytes.length - 22; i >= searchStart; i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) {
+    throw new Error(kind === "cdr" ? "旧版 RIFF 格式 CDR 暂不支持网页端直开，请使用 FlyLook 客户端" : "无法识别的压缩容器格式");
+  }
+  const cdCount = dv.getUint16(eocd + 10, true);
+  let cdOff = dv.getUint32(eocd + 16, true);
+  const td = new TextDecoder("utf-8");
+  const entries = [];
+  for (let i = 0; i < cdCount && cdOff + 46 <= bytes.length; i++) {
+    if (dv.getUint32(cdOff, true) !== 0x02014b50) break;
+    const method = dv.getUint16(cdOff + 10, true);
+    const compSize = dv.getUint32(cdOff + 20, true);
+    const nameLen = dv.getUint16(cdOff + 28, true);
+    const extraLen = dv.getUint16(cdOff + 30, true);
+    const commentLen = dv.getUint16(cdOff + 32, true);
+    const localOff = dv.getUint32(cdOff + 42, true);
+    const name = td.decode(bytes.subarray(cdOff + 46, cdOff + 46 + nameLen));
+    entries.push({ name, lower: name.toLowerCase(), method, compSize, localOff });
+    cdOff += 46 + nameLen + extraLen + commentLen;
+  }
+
+  let targets = [];
+  if (kind === "cdr") {
+    targets = entries.filter(e => /^previews\/page\d+\.(png|jpg|jpeg)$/.test(e.lower));
+    targets.sort((a, b) => a.lower.localeCompare(b.lower, undefined, { numeric: true }));
+    if (!targets.length) targets = entries.filter(e => e.lower === "previews/thumbnail.png" || e.lower === "metadata/thumbnails/thumbnail.png");
+    if (!targets.length) targets = entries.filter(e => e.lower.includes("preview") && /\.(png|jpg|jpeg)$/.test(e.lower));
+  } else if (kind === "sketch") {
+    targets = entries.filter(e => e.lower === "previews/preview.png" || e.lower === "preview.png");
+  } else if (kind === "fig") {
+    targets = entries.filter(e => e.lower === "thumbnail.png" || e.lower === "previews/thumbnail.png");
+  }
+  if (!targets.length) throw new Error("文件内未找到内嵌预览图");
+
+  const results = [];
+  for (const ent of targets) {
+    const lo = ent.localOff;
+    if (lo + 30 > bytes.length || dv.getUint32(lo, true) !== 0x04034b50) continue;
+    const lNameLen = dv.getUint16(lo + 26, true);
+    const lExtraLen = dv.getUint16(lo + 28, true);
+    const dataStart = lo + 30 + lNameLen + lExtraLen;
+    const compData = bytes.subarray(dataStart, dataStart + ent.compSize);
+    let raw = null;
+    if (ent.method === 0) raw = compData;
+    else if (ent.method === 8) raw = await inflateRawBytes(compData);
+    else continue;
+    const mime = /\.jpe?g$/i.test(ent.lower) ? "image/jpeg" : "image/png";
+    const url = URL.createObjectURL(new Blob([raw], { type: mime }));
+    const dims = await decodeImageDims(url);
+    results.push({ url, wPx: dims.w, hPx: dims.h, name: ent.name });
+  }
+  if (!results.length) throw new Error("预览图解压失败");
+  return results;
+}
+
 async function loadFiles(fileList, append = false) {
-  if (!window.pdfjsLib) {
-    toast("解析引擎未加载，请刷新页面或确认 lib 目录完整");
+  const all = Array.from(fileList || []);
+  const files = all.filter(f => classifyExt(f.name) !== null);
+  if (!files.length) {
+    toast("支持 PDF / AI / PSD / PSB / CDR / Sketch / Fig / SVG 及常见图片");
     return;
   }
-  const files = Array.from(fileList || []).filter(f => /\.(pdf|ai)$/i.test(f.name));
-  if (!files.length) {
-    toast("网页版仅支持 .pdf 或含 PDF 兼容的 .ai 文件");
+  if (append && files.some(f => classifyExt(f.name).kind !== "pdf")) {
+    toast("合并模式仅支持添加 PDF / AI 文件");
     return;
   }
   const bigFile = files.find(f => f.size > 100 * 1024 * 1024);
@@ -335,60 +500,128 @@ async function loadFiles(fileList, append = false) {
     state.undoStack = [];
     state.redoStack = [];
     state.currentIndex = 0;
+    state.dirty = false;
   } else {
     pushUndo();
   }
 
   let added = 0;
   for (const file of files) {
+    const info = classifyExt(file.name);
     try {
-      const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      const pdfjsDoc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
       const srcId = "s" + (state.srcSeq++);
-      const isAi = /\.ai$/i.test(file.name);
-      state.sources.set(srcId, { id: srcId, name: file.name, bytes, pdfjsDoc, isAi });
-      for (let i = 0; i < pdfjsDoc.numPages; i++) {
-        const page = await pdfjsDoc.getPage(i + 1);
-        const vp1 = page.getViewport({ scale: 1 });
-        const mmW = Math.round(vp1.width * 25.4 / 72);
-        const mmH = Math.round(vp1.height * 25.4 / 72);
-        const scale = Math.min(340 / Math.max(vp1.width, vp1.height), 1.6);
-        const vp = page.getViewport({ scale });
-        const c = document.createElement("canvas");
-        c.width = Math.max(1, Math.round(vp.width));
-        c.height = Math.max(1, Math.round(vp.height));
-        const ctx = c.getContext("2d");
-        await page.render({ canvasContext: ctx, viewport: vp, background: "rgba(0,0,0,0)" }).promise;
+      if (info.kind === "pdf") {
+        if (!window.pdfjsLib) {
+          toast("PDF 解析引擎未加载，请刷新页面或确认 lib 目录完整");
+          continue;
+        }
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const pdfjsDoc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+        const isAi = /\.ai$/i.test(file.name);
+        state.sources.set(srcId, { id: srcId, name: file.name, bytes, pdfjsDoc, isAi, kind: "pdf" });
+        for (let i = 0; i < pdfjsDoc.numPages; i++) {
+          const page = await pdfjsDoc.getPage(i + 1);
+          const vp1 = page.getViewport({ scale: 1 });
+          const mmW = Math.round(vp1.width * 25.4 / 72);
+          const mmH = Math.round(vp1.height * 25.4 / 72);
+          const scale = Math.min(340 / Math.max(vp1.width, vp1.height), 1.6);
+          const vp = page.getViewport({ scale });
+          const c = document.createElement("canvas");
+          c.width = Math.max(1, Math.round(vp.width));
+          c.height = Math.max(1, Math.round(vp.height));
+          const ctx = c.getContext("2d");
+          await page.render({ canvasContext: ctx, viewport: vp, background: "rgba(0,0,0,0)" }).promise;
+          state.pages.push({
+            uid: state.uidSeq++,
+            srcId,
+            kind: "pdf",
+            pageIndex: i,
+            rotateDelta: 0,
+            wPt: vp1.width,
+            hPt: vp1.height,
+            thumbUrl: c.toDataURL("image/png"),
+            dimText: `${mmW}×${mmH}mm`,
+            name: file.name
+          });
+          added++;
+        }
+      } else if (info.kind === "psd") {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const psd = parsePsd(bytes);
+        state.sources.set(srcId, { id: srcId, name: file.name, kind: info.kind, badge: info.label, badgeCls: info.cls });
         state.pages.push({
           uid: state.uidSeq++,
           srcId,
-          pageIndex: i,
+          kind: "image",
+          pageIndex: 0,
           rotateDelta: 0,
-          wPt: vp1.width,
-          hPt: vp1.height,
-          thumbUrl: c.toDataURL("image/png"),
-          dimText: `${mmW}×${mmH}mm`,
+          wPt: psd.wPt,
+          hPt: psd.hPt,
+          thumbUrl: psd.url,
+          previewUrl: psd.url,
+          dimText: `${psd.wPx}×${psd.hPx}px`,
+          extraInfo: psd.extraInfo,
+          name: file.name
+        });
+        added++;
+      } else if (info.kind === "cdr" || info.kind === "sketch" || info.kind === "fig") {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const imgs = await readZipPreviewImages(bytes, info.kind);
+        state.sources.set(srcId, { id: srcId, name: file.name, kind: info.kind, badge: info.label, badgeCls: info.cls });
+        imgs.forEach((im, idx) => {
+          state.pages.push({
+            uid: state.uidSeq++,
+            srcId,
+            kind: "image",
+            pageIndex: idx,
+            rotateDelta: 0,
+            wPt: im.wPx ? im.wPx * 72 / 96 : 0,
+            hPt: im.hPx ? im.hPx * 72 / 96 : 0,
+            thumbUrl: im.url,
+            previewUrl: im.url,
+            dimText: im.wPx && im.hPx ? `${im.wPx}×${im.hPx}px` : "内嵌预览",
+            extraInfo: im.wPx && im.hPx ? `${info.label} 预览图` : "",
+            name: file.name
+          });
+          added++;
+        });
+      } else {
+        const url = URL.createObjectURL(file);
+        const dims = await decodeImageDims(url);
+        state.sources.set(srcId, { id: srcId, name: file.name, kind: "image", badge: info.label, badgeCls: info.cls });
+        state.pages.push({
+          uid: state.uidSeq++,
+          srcId,
+          kind: "image",
+          pageIndex: 0,
+          rotateDelta: 0,
+          wPt: dims.w ? dims.w * 72 / 96 : 0,
+          hPt: dims.h ? dims.h * 72 / 96 : 0,
+          thumbUrl: url,
+          previewUrl: url,
+          dimText: dims.w && dims.h ? `${dims.w}×${dims.h}px` : info.label,
+          extraInfo: dims.w && dims.h ? `${dims.w}×${dims.h}px` : "",
           name: file.name
         });
         added++;
       }
     } catch (e) {
-      toast(`读取失败：${file.name}`);
+      toast(`${file.name}：${e && e.message ? e.message : "读取失败"}`);
       console.error(e);
     }
   }
 
   if (!state.pages.length) return;
-  if (state.sources.size > 1) {
+  const allPdf = state.pages.every(p => p.kind === "pdf");
+  if (allPdf && state.sources.size > 1) {
     state.docTitle = `合并文档_${state.pages.length}页.pdf`;
     state.isOverview = true;
     state.isEditMode = true;
   } else {
     const firstSrc = Array.from(state.sources.values())[0];
-    state.docTitle = firstSrc.name;
+    state.docTitle = state.sources.size > 1 ? `已打开 ${state.sources.size} 个文件` : firstSrc.name;
     state.isOverview = state.pages.length > 1;
-    state.isEditMode = append ? true : false;
+    state.isEditMode = append && allPdf ? true : false;
   }
   renderUI();
   if (append) toast(`已合并新增 ${added} 页，共 ${state.pages.length} 页`);
@@ -402,9 +635,17 @@ function updateHeader() {
     $("docTitle").textContent = "FlyLook Web";
     return;
   }
-  const isAi = /\.ai$/i.test(state.docTitle) && state.sources.size === 1;
-  badge.textContent = isAi ? "AI" : "PDF";
-  badge.className = "badge" + (isAi ? " ai" : "");
+  const allPdf = state.pages.every(p => p.kind === "pdf");
+  if (allPdf) {
+    const isAi = /\.ai$/i.test(state.docTitle) && state.sources.size === 1;
+    badge.textContent = isAi ? "AI" : "PDF";
+    badge.className = "badge" + (isAi ? " ai" : "");
+  } else {
+    const cur = state.pages[Math.min(state.currentIndex, state.pages.length - 1)];
+    const src = cur ? state.sources.get(cur.srcId) : null;
+    badge.textContent = (src && src.badge) || "IMG";
+    badge.className = "badge " + ((src && src.badgeCls) || "img");
+  }
   $("docTitle").textContent = state.docTitle;
 }
 
@@ -412,6 +653,16 @@ function renderToolbar() {
   const tb = $("toolbar");
   if (!state.pages.length || !state.isOverview) {
     tb.classList.add("hidden");
+    return;
+  }
+  const allPdf = state.pages.every(p => p.kind === "pdf");
+  if (!allPdf) {
+    tb.classList.remove("hidden");
+    tb.innerHTML = "";
+    const hint = document.createElement("span");
+    hint.className = "hint";
+    hint.textContent = "点击预览大图 · 空白处返回";
+    tb.append(hint);
     return;
   }
   tb.classList.remove("hidden");
@@ -658,12 +909,25 @@ async function renderSinglePage() {
   if (!p) return;
   const src = state.sources.get(p.srcId);
   if (!src) return;
+  const c = $("singleCanvas");
+  const img = $("singleImg");
+  if (p.kind === "image") {
+    c.classList.add("hidden");
+    img.classList.remove("hidden");
+    img.src = p.previewUrl || p.thumbUrl;
+    img.style.transform = `rotate(${p.rotateDelta || 0}deg)`;
+    $("singleWrap").className = "viewer-canvas-wrap " + bgClass();
+    const extra = p.extraInfo ? ` · ${p.extraInfo}` : "";
+    $("metaText").textContent = `${formatDim(p)}${extra} · 第 ${state.currentIndex + 1}/${state.pages.length} 页`;
+    return;
+  }
+  img.classList.add("hidden");
+  c.classList.remove("hidden");
   const page = await src.pdfjsDoc.getPage(p.pageIndex + 1);
   const vp1 = page.getViewport({ scale: 1, rotation: (page.rotate + p.rotateDelta) % 360 });
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const scale = Math.min((window.innerWidth - 28) / vp1.width, (window.innerHeight - 165) / vp1.height) * dpr * 1.4;
   const vp = page.getViewport({ scale: Math.max(0.5, scale), rotation: (page.rotate + p.rotateDelta) % 360 });
-  const c = $("singleCanvas");
   c.width = Math.max(1, Math.round(vp.width));
   c.height = Math.max(1, Math.round(vp.height));
   const ctx = c.getContext("2d");
