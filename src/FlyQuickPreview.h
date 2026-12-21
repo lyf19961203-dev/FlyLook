@@ -3627,12 +3627,20 @@ static bool CopyCurrentBitmapToClipboard(HWND hwnd) {
 static void ToggleAllPagesOverviewMode() {
     if (!g_v.current) return;
     if (g_v.current->kind == PreviewContentKind::PdfOrganizer) {
-        GoBackNav();
+        bool hasVisualBack = (!g_v.navStack.empty() && g_v.navStack.back() &&
+                              g_v.navStack.back()->kind == PreviewContentKind::Visual);
+        if (hasVisualBack) {
+            GoBackNav();
+        } else if (!g_v.pdfCards.empty()) {
+            int idx = std::max(0, std::min(static_cast<int>(g_v.pdfCards.size()) - 1, g_v.pdfSelectedCard));
+            SelectDeckCardAndLoad(idx);
+        }
         return;
     }
     if (g_v.current->kind == PreviewContentKind::Visual) {
         std::wstring ext = LowerExt(g_v.current->filePath);
-        int pc = std::max(g_v.current->visual.pageCount, (ext == L".ai") ? g_v.aiKnownPageCount : 1);
+        int pc = std::max(static_cast<int>(g_v.pdfCards.size()),
+                          std::max(g_v.current->visual.pageCount, (ext == L".ai") ? g_v.aiKnownPageCount : 1));
         if (pc > 1) EnterPdfOrganizer(g_v.current->filePath, pc);
     }
 }

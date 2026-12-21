@@ -38,7 +38,7 @@
 #include <vector>
 
 static const wchar_t *kAppName       = L"FlyLook";
-static const wchar_t *kAppVersion    = L"v1.9.3";
+static const wchar_t *kAppVersion    = L"v1.9.2";
 static const wchar_t *kCfgRegKey     = L"Software\\FlyLook";
 static const wchar_t *kThumbIid      = L"{e357fccd-a995-4576-b01f-234630154e96}";
 static const wchar_t *kWinPhotoClsid = L"{C7657C4A-9F68-40fa-A4DF-96BC08EB3551}";
@@ -83,7 +83,13 @@ static const wchar_t *kStdImageExts[] = {
 
 static const wchar_t *kViewerAssocExts[] = {
     L".jpg", L".jpeg", L".jfif", L".png", L".webp", L".gif", L".bmp", L".tif", L".tiff",
-    L".ico", L".heic", L".avif", L".tga", L".hdr", L".dds", L".svg", L".pdf", L".dwg", L".dxf"
+    L".ico", L".heic", L".avif", L".tga", L".hdr", L".dds"
+};
+
+// Design / vector / CAD formats MUST NOT be claimed as default "open" app via Capabilities\FileAssociations,
+// otherwise double-clicking Vector Smart Objects (.pdf/.svg) in Photoshop opens FlyLook instead of Illustrator!
+static const wchar_t *kLegacyNonDefaultExts[] = {
+    L".svg", L".pdf", L".dwg", L".dxf"
 };
 
 static bool IsOurClsid(const std::wstring &val) {
@@ -371,6 +377,7 @@ struct AppOptions {
     bool protectStandardImages = true;
     bool enableSpacePreview = true;
     bool autoStartTray = true;
+    bool assocVectorPdfDefault = false;
     bool formatEnabled[kNumFormats] = {};
 
     AppOptions() {
@@ -404,6 +411,7 @@ static AppOptions LoadCurrentOptions() {
     opt.protectStandardImages = true;
     opt.enableSpacePreview    = (RegReadDword(HKEY_CURRENT_USER, srcKey, L"EnableSpacePreview", 1) != 0);
     opt.autoStartTray         = (RegReadDword(HKEY_CURRENT_USER, srcKey, L"AutoStartTray", 1) != 0);
+    opt.assocVectorPdfDefault = (RegReadDword(HKEY_CURRENT_USER, srcKey, L"AssocVectorPdfDefault", 0) != 0);
     if (installed) {
         for (int i = 0; i < kNumFormats; ++i) {
             std::wstring k = std::wstring(L"Software\\Classes\\") + kFormats[i].ext + L"\\ShellEx\\" + kThumbIid;
@@ -505,7 +513,7 @@ static void CleanupLegacyFlyPictureInstall() {
     }
 }
 
-static void RegisterAsDefaultImageViewer(const std::wstring &dstExe) {
+static void RegisterAsDefaultImageViewer(const std::wstring &dstExe, bool assocVectorPdf = false) {
     // 1. Register ProgID FlyLook.Image (double-clicking an image opens FlyLook Official Full-Precision Viewer!)
     std::wstring openCmd = L"\"" + dstExe + L"\" \"%1\"";
     std::wstring iconLoc = L"\"" + dstExe + L"\",0";
@@ -546,6 +554,23 @@ static void RegisterAsDefaultImageViewer(const std::wstring &dstExe) {
             RegCloseKey(hk);
         }
     }
+    // Optional opt-in for .pdf / .svg default open (OFF by default so PS Vector Smart Objects stay in Illustrator)
+    static const wchar_t *kOptInVecExts[] = { L".pdf", L".svg" };
+    for (const wchar_t *ext : kLegacyNonDefaultExts) {
+        RegDeleteValueSafe(HKEY_CURRENT_USER, L"Software\\FlyLook\\Capabilities\\FileAssociations", ext);
+    }
+    if (assocVectorPdf) {
+        for (const wchar_t *ext : kOptInVecExts) {
+            RegWriteString(HKEY_CURRENT_USER, L"Software\\FlyLook\\Capabilities\\FileAssociations", ext, L"FlyLook.Image");
+            std::wstring owp = std::wstring(L"Software\\Classes\\") + ext + L"\\OpenWithProgids";
+            HKEY hk = nullptr;
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, owp.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+                BYTE empty = 0;
+                RegSetValueExW(hk, L"FlyLook.Image", 0, REG_NONE, &empty, 0);
+                RegCloseKey(hk);
+            }
+        }
+    }
 }
 
 static void UnregisterDefaultImageViewer() {
@@ -554,6 +579,11 @@ static void UnregisterDefaultImageViewer() {
     RegDeleteTreeW(HKEY_CURRENT_USER, (std::wstring(L"Software\\Classes\\CLSID\\") + kUniversalThumbClsid).c_str());
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\FlyLook.exe");
     for (const wchar_t *ext : kViewerAssocExts) {
+        std::wstring owp = std::wstring(L"Software\\Classes\\") + ext + L"\\OpenWithProgids";
+        RegDeleteValueSafe(HKEY_CURRENT_USER, owp.c_str(), L"FlyLook.Image");
+    }
+    for (const wchar_t *ext : kLegacyNonDefaultExts) {
+        RegDeleteValueSafe(HKEY_CURRENT_USER, L"Software\\FlyLook\\Capabilities\\FileAssociations", ext);
         std::wstring owp = std::wstring(L"Software\\Classes\\") + ext + L"\\OpenWithProgids";
         RegDeleteValueSafe(HKEY_CURRENT_USER, owp.c_str(), L"FlyLook.Image");
     }
@@ -598,6 +628,7 @@ static bool DoInstallOrApply(const AppOptions &opt, bool doRefreshCache, std::ws
     RegWriteDword(HKEY_CURRENT_USER, kCfgRegKey, L"ProtectStandardImages", opt.protectStandardImages ? 1 : 0);
     RegWriteDword(HKEY_CURRENT_USER, kCfgRegKey, L"EnableSpacePreview",    opt.enableSpacePreview ? 1 : 0);
     RegWriteDword(HKEY_CURRENT_USER, kCfgRegKey, L"AutoStartTray",         opt.autoStartTray ? 1 : 0);
+    RegWriteDword(HKEY_CURRENT_USER, kCfgRegKey, L"AssocVectorPdfDefault", opt.assocVectorPdfDefault ? 1 : 0);
 
     std::unordered_set<std::wstring> regClsids;
     for (int i = 0; i < kNumFormats; ++i) {
@@ -739,7 +770,7 @@ static bool DoInstallOrApply(const AppOptions &opt, bool doRefreshCache, std::ws
     RegWriteMultiSz(HKEY_CURRENT_USER, kCfgRegKey, L"BoundIconProgIds", boundIconProgIds);
     RegWriteMultiSz(HKEY_CURRENT_USER, kCfgRegKey, L"OwnedTypeOverlayExts", ownedOverlays);
 
-    RegisterAsDefaultImageViewer(dstExe);
+    RegisterAsDefaultImageViewer(dstExe, opt.assocVectorPdfDefault);
     CreateStartMenuShortcut(dstExe);
     FlyPreview::SetAutoStartTray(opt.enableSpacePreview && opt.autoStartTray, dstExe);
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
@@ -830,7 +861,7 @@ static bool DoUninstallAll(bool doRefreshCache) {
 namespace AppleUi {
 
 static constexpr float kWinDipW          = 588.0f;
-static constexpr float kWinDipHCollapsed = 688.0f;
+static constexpr float kWinDipHCollapsed = 732.0f;
 static constexpr float kWinDipHExpanded  = 872.0f;
 static constexpr float kMinDipW          = 520.0f;
 static constexpr float kMinDipH          = 540.0f;
@@ -842,6 +873,7 @@ enum HitId {
     HIT_ROW_OVERLAY   = 3,
     HIT_ROW_SPACE     = 4,
     HIT_ROW_AUTO      = 5,
+    HIT_ROW_ASSOC_VEC = 6,
     HIT_LINK_ALL      = 10,
     HIT_LINK_COMMON   = 11,
     HIT_DRAWER_TOGGLE = 12,
@@ -860,12 +892,13 @@ struct RowSpec {
     const wchar_t *subtitle;
 };
 
-static const RowSpec kRows[5] = {
-    {HIT_ROW_BANNER,  L"顶部格式色带",     L"在设计源文件顶部显示柔和色彩标识，普通图片保持纯净"},
-    {HIT_ROW_PADDING, L"超宽画板智能补白", L"手环、横幅等极端比例画板完整展示，不丢失右下角角标"},
-    {HIT_ROW_OVERLAY, L"原生软件角标",     L"自动识别本机 AI / PS / CDR 等图标，不改动默认打开方式"},
-    {HIT_ROW_SPACE,   L"按空格极速快看",   L"独立钩子微线程 + GPU 硬件加速：单图、多页 PDF 与文件夹画廊"},
-    {HIT_ROW_AUTO,    L"开机自启托盘",     L"随系统静默启动空格预览守护，待机常驻内存约 2 MB"},
+static const RowSpec kRows[6] = {
+    {HIT_ROW_BANNER,    L"顶部格式色带",            L"在设计源文件顶部显示柔和色彩标识，普通图片保持纯净"},
+    {HIT_ROW_PADDING,   L"超宽画板智能补白",        L"手环、横幅等极端比例画板完整展示，不丢失右下角角标"},
+    {HIT_ROW_OVERLAY,   L"原生软件角标",            L"自动识别本机 AI / PS / CDR 等图标，不改动默认打开方式"},
+    {HIT_ROW_SPACE,     L"按空格极速快看",          L"独立钩子微线程 + GPU 硬件加速：单图、多页 PDF 与文件夹画廊"},
+    {HIT_ROW_AUTO,      L"开机自启托盘",            L"随系统静默启动空格预览守护，待机常驻内存约 2 MB"},
+    {HIT_ROW_ASSOC_VEC, L"关联 PDF / 矢量默认打开", L"默认关闭；开启后可能影响 PS 双击矢量智能对象唤起 Illustrator"},
 };
 
 struct StdImgChip {
@@ -940,7 +973,7 @@ struct State {
     D2D1_RECT_F rcThemeSeg[4] = {};
     D2D1_RECT_F rcBtnUpdate = {};
     D2D1_RECT_F rcBtnDefApp = {};
-    D2D1_RECT_F rcRow[5] = {};
+    D2D1_RECT_F rcRow[6] = {};
     D2D1_RECT_F rcLinkAll = {};
     D2D1_RECT_F rcLinkCommon = {};
     D2D1_RECT_F rcDrawerToggle = {};
@@ -1028,15 +1061,15 @@ static void ComputeLayoutRects() {
     float updW = (g_st.updState == FlyUpdater::UpdateState::Available) ? 98.0f : 78.0f;
     g_st.rcBtnUpdate = D2D1::RectF(g_st.rcBtnDefApp.left - 8.0f - updW, 96.0f, g_st.rcBtnDefApp.left - 8.0f, 124.0f);
 
-    // 2. Card 2: 5 Preferences rows (y = 172..392, each 44 DIPs)
-    for (int i = 0; i < 5; ++i) {
+    // 2. Card 2: 6 Preferences rows (y = 172..436, each 44 DIPs)
+    for (int i = 0; i < 6; ++i) {
         float top = 172.0f + i * 44.0f;
         g_st.rcRow[i] = D2D1::RectF(cardL, top, cardR, top + 44.0f);
     }
 
     // 3. Section 3 header links (y = 405..425)
-    g_st.rcLinkAll    = D2D1::RectF(cardR - 86.0f, 405.0f, cardR - 48.0f, 425.0f);
-    g_st.rcLinkCommon = D2D1::RectF(cardR - 44.0f, 405.0f, cardR,         425.0f);
+    g_st.rcLinkAll    = D2D1::RectF(cardR - 86.0f, 449.0f, cardR - 48.0f, 469.0f);
+    g_st.rcLinkCommon = D2D1::RectF(cardR - 44.0f, 449.0f, cardR,         469.0f);
 
     for (int i = 0; i < kNumFormats; ++i) g_st.rcFmt[i] = D2D1::RectF(0, 0, 0, 0);
 
@@ -1047,10 +1080,10 @@ static void ComputeLayoutRects() {
     for (int i = 0; i < 4; ++i) {
         int fi = kCommonDesignIdx[i];
         float x = gridL + i * (w4 + gap4);
-        g_st.rcFmt[fi] = D2D1::RectF(x, 516.0f, x + w4, 546.0f);
+        g_st.rcFmt[fi] = D2D1::RectF(x, 560.0f, x + w4, 590.0f);
     }
 
-    g_st.rcDrawerToggle = D2D1::RectF(cardL, 558.0f, cardR, 594.0f);
+    g_st.rcDrawerToggle = D2D1::RectF(cardL, 602.0f, cardR, 638.0f);
 
     if (g_st.formatsExpanded) {
         int moreCols = (innerW >= 680.0f) ? 7 : 5;
@@ -1061,15 +1094,15 @@ static void ComputeLayoutRects() {
             int fi = kMoreDesignIdx[i];
             int r = i / moreCols, c = i % moreCols;
             float x = gridL + c * (wM + gapM);
-            float y = 616.0f + r * 35.0f;
+            float y = 660.0f + r * 35.0f;
             g_st.rcFmt[fi] = D2D1::RectF(x, y, x + wM, y + 28.0f);
         }
-        float imgSubY = 616.0f + moreRows * 35.0f + 4.0f;
+        float imgSubY = 660.0f + moreRows * 35.0f + 4.0f;
         g_st.card2Bottom = imgSubY + 56.0f;
         g_st.contentDipH = g_st.card2Bottom + 92.0f;
         g_st.winDipH = g_st.contentDipH;
     } else {
-        g_st.card2Bottom = 596.0f;
+        g_st.card2Bottom = 640.0f;
         g_st.contentDipH = kWinDipHCollapsed;
         g_st.winDipH = kWinDipHCollapsed;
     }
@@ -1233,6 +1266,7 @@ static bool GetRowBool(int idx) {
         case 2: return g_st.opt.preserveTypeOverlay;
         case 3: return g_st.opt.enableSpacePreview;
         case 4: return g_st.opt.autoStartTray && g_st.opt.enableSpacePreview;
+        case 5: return g_st.opt.assocVectorPdfDefault;
     }
     return false;
 }
@@ -1432,18 +1466,18 @@ static void PaintMainWindow(HWND hwnd) {
     br->SetColor(pal.textMuted);
     rt->DrawTextW(L"核心偏好", 4, g_st.tfSection, D2D1::RectF(cardL + 6.0f, 150.0f, cardL + 200.0f, 168.0f), br);
 
-    D2D1_RECT_F rcCardPref = D2D1::RectF(cardL, 172.0f, cardR, 392.0f);
+    D2D1_RECT_F rcCardPref = D2D1::RectF(cardL, 172.0f, cardR, 436.0f);
     br->SetColor(pal.cardBg);
     rt->FillRoundedRectangle(D2D1::RoundedRect(rcCardPref, 11.0f, 11.0f), br);
 
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 6; ++i) {
         const D2D1_RECT_F &rr = g_st.rcRow[i];
         bool disabled = (i == 4 && !g_st.opt.enableSpacePreview);
         bool hovered  = (!disabled && g_st.hoverId == kRows[i].id);
 
         if (hovered) {
             br->SetColor(pal.cardBgHover);
-            if (i == 0 || i == 4) rt->FillRoundedRectangle(D2D1::RoundedRect(rr, 10.0f, 10.0f), br);
+            if (i == 0 || i == 5) rt->FillRoundedRectangle(D2D1::RoundedRect(rr, 10.0f, 10.0f), br);
             else rt->FillRectangle(rr, br);
         }
         if (i > 0) {
@@ -1482,7 +1516,7 @@ static void PaintMainWindow(HWND hwnd) {
     br->SetColor(g_st.hoverId == HIT_LINK_COMMON ? pal.textPrimary : pal.accentText);
     rt->DrawTextW(L"仅常用", 3, g_st.tfSmall, g_st.rcLinkCommon, br);
 
-    D2D1_RECT_F rcCardFmt = D2D1::RectF(cardL, 430.0f, cardR, g_st.card2Bottom);
+    D2D1_RECT_F rcCardFmt = D2D1::RectF(cardL, 474.0f, cardR, g_st.card2Bottom);
     br->SetColor(pal.cardBg);
     rt->FillRoundedRectangle(D2D1::RoundedRect(rcCardFmt, 11.0f, 11.0f), br);
 
@@ -1495,10 +1529,10 @@ static void PaintMainWindow(HWND hwnd) {
     br->SetColor(pal.textMuted);
     const wchar_t *subImg1 = L"常用图片（支持原图查看、空格快看与缩略图防顶出）";
     rt->DrawTextW(subImg1, static_cast<UINT32>(wcslen(subImg1)), g_st.tfRowSub,
-                  D2D1::RectF(gridL, 438.0f, cardR - 14.0f, 454.0f), br);
+                  D2D1::RectF(gridL, 482.0f, cardR - 14.0f, 498.0f), br);
     for (int i = 0; i < 4; ++i) {
         float x = gridL + i * (w4 + gap4);
-        D2D1_RECT_F cr = D2D1::RectF(x, 458.0f, x + w4, 488.0f);
+        D2D1_RECT_F cr = D2D1::RectF(x, 502.0f, x + w4, 532.0f);
         DrawFormatChip(rt, br, cr, kCommonImages[i].label, kCommonImages[i].dotRgb, true, false, false, pal);
     }
 
@@ -1506,7 +1540,7 @@ static void PaintMainWindow(HWND hwnd) {
     br->SetColor(pal.textMuted);
     const wchar_t *subDes1 = L"常用设计源文件（点击可单独开关缩略图接管）";
     rt->DrawTextW(subDes1, static_cast<UINT32>(wcslen(subDes1)), g_st.tfRowSub,
-                  D2D1::RectF(gridL, 496.0f, cardR - 14.0f, 512.0f), br);
+                  D2D1::RectF(gridL, 540.0f, cardR - 14.0f, 556.0f), br);
     for (int i = 0; i < 4; ++i) {
         int fi = kCommonDesignIdx[i];
         DrawFormatChip(rt, br, g_st.rcFmt[fi], kFormats[fi].ext, kFormats[fi].dotRgb,
@@ -1515,11 +1549,11 @@ static void PaintMainWindow(HWND hwnd) {
 
     // Collapsible Drawer Trigger Bar (y = 558..594)
     br->SetColor(pal.divider);
-    rt->DrawLine(D2D1::Point2F(cardL + 14.0f, 558.0f), D2D1::Point2F(cardR - 14.0f, 558.0f), br, 1.0f);
+    rt->DrawLine(D2D1::Point2F(cardL + 14.0f, 602.0f), D2D1::Point2F(cardR - 14.0f, 602.0f), br, 1.0f);
     if (g_st.hoverId == HIT_DRAWER_TOGGLE) {
         br->SetColor(pal.cardBgHover);
         rt->FillRoundedRectangle(D2D1::RoundedRect(
-            D2D1::RectF(cardL + 1.0f, 559.0f, cardR - 1.0f, g_st.formatsExpanded ? 593.0f : g_st.card2Bottom - 1.0f),
+            D2D1::RectF(cardL + 1.0f, 603.0f, cardR - 1.0f, g_st.formatsExpanded ? 637.0f : g_st.card2Bottom - 1.0f),
             g_st.formatsExpanded ? 0.0f : 10.0f, g_st.formatsExpanded ? 0.0f : 10.0f), br);
     }
     const wchar_t *drawerTxt = g_st.formatsExpanded
@@ -1527,15 +1561,15 @@ static void PaintMainWindow(HWND hwnd) {
         : L"展开更多格式（+18 种：DWG · DXF · DWF · CDR · EPS · PSB · Sketch · HEIC…）";
     br->SetColor(g_st.hoverId == HIT_DRAWER_TOGGLE ? pal.textPrimary : pal.textSecondary);
     rt->DrawTextW(drawerTxt, static_cast<UINT32>(wcslen(drawerTxt)), g_st.tfSmallLeft,
-                  D2D1::RectF(gridL, 560.0f, cardR - 36.0f, 592.0f), br);
-    DrawLucideChevron(rt, br, cardR - 22.0f, 576.0f, g_st.formatsExpanded, pal.textSecondary);
+                  D2D1::RectF(gridL, 604.0f, cardR - 36.0f, 636.0f), br);
+    DrawLucideChevron(rt, br, cardR - 22.0f, 620.0f, g_st.formatsExpanded, pal.textSecondary);
 
     // Expanded Drawer Content (14 Specialized Designer & CAD Source Files + 4 Extended Image Formats)
     if (g_st.formatsExpanded) {
         br->SetColor(pal.textMuted);
         const wchar_t *subDes2 = L"CAD 与专业设计源文件（14 种 · 点击可单独开关）";
         rt->DrawTextW(subDes2, static_cast<UINT32>(wcslen(subDes2)), g_st.tfRowSub,
-                      D2D1::RectF(gridL, 596.0f, cardR - 14.0f, 612.0f), br);
+                      D2D1::RectF(gridL, 640.0f, cardR - 14.0f, 656.0f), br);
         for (int i = 0; i < 14; ++i) {
             int fi = kMoreDesignIdx[i];
             DrawFormatChip(rt, br, g_st.rcFmt[fi], kFormats[fi].ext, kFormats[fi].dotRgb,
@@ -1544,7 +1578,7 @@ static void PaintMainWindow(HWND hwnd) {
 
         int moreCols = ((cardR - cardL) >= 680.0f) ? 7 : 5;
         int moreRows = (14 + moreCols - 1) / moreCols;
-        float imgSubY = 616.0f + moreRows * 35.0f + 4.0f;
+        float imgSubY = 660.0f + moreRows * 35.0f + 4.0f;
         br->SetColor(pal.textMuted);
         const wchar_t *subImg2 = L"其他图片格式（内置看图与缩略图支持）";
         rt->DrawTextW(subImg2, static_cast<UINT32>(wcslen(subImg2)), g_st.tfRowSub,
@@ -1622,7 +1656,7 @@ static int HitTestDip(float x, float y) {
     }
     if (PtInDip(g_st.rcBtnUpdate, x, y)) return HIT_BTN_UPDATE;
     if (PtInDip(g_st.rcBtnDefApp, x, y)) return HIT_BTN_DEFAPP;
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 6; ++i) {
         if (PtInDip(g_st.rcRow[i], x, y)) {
             if (i == 4 && !g_st.opt.enableSpacePreview) return HIT_NONE;
             return kRows[i].id;
@@ -1672,7 +1706,8 @@ static void HandleClick(HWND hwnd, int hit) {
         case HIT_ROW_PADDING: g_st.opt.enableExtremePadding = !g_st.opt.enableExtremePadding; break;
         case HIT_ROW_OVERLAY: g_st.opt.preserveTypeOverlay  = !g_st.opt.preserveTypeOverlay;  break;
         case HIT_ROW_SPACE:   g_st.opt.enableSpacePreview   = !g_st.opt.enableSpacePreview;   break;
-        case HIT_ROW_AUTO:    g_st.opt.autoStartTray        = !g_st.opt.autoStartTray;        break;
+        case HIT_ROW_AUTO:      g_st.opt.autoStartTray          = !g_st.opt.autoStartTray;          break;
+        case HIT_ROW_ASSOC_VEC: g_st.opt.assocVectorPdfDefault  = !g_st.opt.assocVectorPdfDefault;  break;
         case HIT_LINK_ALL:
             for (int i = 0; i < kNumFormats; ++i) g_st.opt.formatEnabled[i] = true;
             break;

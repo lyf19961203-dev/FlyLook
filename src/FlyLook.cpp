@@ -6863,17 +6863,16 @@ static HRESULT RenderStandardImageFastThumb(const wchar_t *filePath, UINT sz, HB
     *outBitmap = nullptr;
     if (outHasAlpha) *outHasAlpha = FALSE;
 
-    IWICImagingFactory *wic = nullptr;
-    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
-    if (FAILED(hr) || !wic) return hr;
+    IWICImagingFactory *wic = GetSharedWicFactory();
+    if (!wic) return E_FAIL;
 
     IWICBitmapDecoder *dec = nullptr;
-    hr = wic->CreateDecoderFromFilename(filePath, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec);
-    if (FAILED(hr) || !dec) { SafeRelease(wic); return hr; }
+    HRESULT hr = wic->CreateDecoderFromFilename(filePath, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec);
+    if (FAILED(hr) || !dec) return hr;
 
     IWICBitmapFrameDecode *frame = nullptr;
     hr = dec->GetFrame(0, &frame);
-    if (FAILED(hr) || !frame) { SafeRelease(dec); SafeRelease(wic); return hr; }
+    if (FAILED(hr) || !frame) { SafeRelease(dec); return hr; }
 
     IWICBitmapSource *source = frame;
     IWICBitmapSource *exifThumb = nullptr;
@@ -6889,7 +6888,7 @@ static HRESULT RenderStandardImageFastThumb(const wchar_t *filePath, UINT sz, HB
     }
     if (srcW == 0 || srcH == 0) frame->GetSize(&srcW, &srcH);
     if (srcW == 0 || srcH == 0) {
-        SafeRelease(exifThumb); SafeRelease(frame); SafeRelease(dec); SafeRelease(wic);
+        SafeRelease(exifThumb); SafeRelease(frame); SafeRelease(dec);
         return E_FAIL;
     }
 
@@ -6948,7 +6947,6 @@ static HRESULT RenderStandardImageFastThumb(const wchar_t *filePath, UINT sz, HB
     SafeRelease(exifThumb);
     SafeRelease(frame);
     SafeRelease(dec);
-    SafeRelease(wic);
     return hOut ? S_OK : (FAILED(hr) ? hr : E_FAIL);
 }
 
