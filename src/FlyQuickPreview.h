@@ -2437,7 +2437,7 @@ static void PaintPdfOrganizerD2D(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br
             drawMiniAct(card.rcDel,    L"✕", 3, true);
         }
         // Always show top-right multi-select circle checkbox on editable cards
-        if (g_v.pdfCardsEditable && card.rcCheck.right > card.rcCheck.left) {
+        if (g_v.pdfCardsEditable && card.rcCheck.right > card.rcCheck.left && (isMultiSel || hov || !g_v.pdfSelectedUids.empty())) {
             bool chkHov = (hov && g_v.pdfHoverAction == 4);
             D2D1_COLOR_F cbg = isMultiSel ? FlyTheme::Hex(0x10B981) : (chkHov ? g_v.pal.viewerBtnHover : FlyTheme::Hex(0x000000, 0.35f));
             D2D1_COLOR_F cbd = isMultiSel ? FlyTheme::Hex(0x34D399) : (chkHov ? g_v.pal.accent : g_v.pal.viewerSubText);
@@ -3627,8 +3627,7 @@ static bool CopyCurrentBitmapToClipboard(HWND hwnd) {
 static void ToggleAllPagesOverviewMode() {
     if (!g_v.current) return;
     if (g_v.current->kind == PreviewContentKind::PdfOrganizer) {
-        bool hasVisualBack = (!g_v.navStack.empty() && g_v.navStack.back() &&
-                              g_v.navStack.back()->kind == PreviewContentKind::Visual);
+        bool hasVisualBack = false;
         if (hasVisualBack) {
             GoBackNav();
         } else if (!g_v.pdfCards.empty()) {

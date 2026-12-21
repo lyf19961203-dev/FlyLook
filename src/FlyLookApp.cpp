@@ -38,7 +38,7 @@
 #include <vector>
 
 static const wchar_t *kAppName       = L"FlyLook";
-static const wchar_t *kAppVersion    = L"v1.9.2";
+static const wchar_t *kAppVersion    = L"v1.9.3";
 static const wchar_t *kCfgRegKey     = L"Software\\FlyLook";
 static const wchar_t *kThumbIid      = L"{e357fccd-a995-4576-b01f-234630154e96}";
 static const wchar_t *kWinPhotoClsid = L"{C7657C4A-9F68-40fa-A4DF-96BC08EB3551}";
@@ -1509,7 +1509,7 @@ static void PaintMainWindow(HWND hwnd) {
     br->SetColor(pal.textMuted);
     const wchar_t *secFmtTitle = L"支持的文件格式（高频直出 · 共 26 种 · 含 CAD）";
     rt->DrawTextW(secFmtTitle, static_cast<UINT32>(wcslen(secFmtTitle)), g_st.tfSection,
-                  D2D1::RectF(cardL + 6.0f, 406.0f, cardR - 94.0f, 424.0f), br);
+                  D2D1::RectF(cardL + 6.0f, 450.0f, cardR - 94.0f, 468.0f), br);
 
     br->SetColor(g_st.hoverId == HIT_LINK_ALL ? pal.textPrimary : pal.accentText);
     rt->DrawTextW(L"全选", 2, g_st.tfSmall, g_st.rcLinkAll, br);
