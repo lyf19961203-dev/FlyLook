@@ -1,19 +1,19 @@
 {
-  "version": "v1.9.3",
+  "version": "v1.9.5",
   "download_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-latest-win64.zip",
   "latest_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-latest-win64.zip",
   "pdfium_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/pdfium-win64.zip",
   "github_url": "https://github.com/lyf19961203-dev/FlyLook/releases",
   "platforms": {
     "windows": {
-      "version": "v1.9.3",
+      "version": "v1.9.5",
       "status": "stable",
       "arch": "Windows 10 / 11 (64-bit)",
-      "size": "~520 KB",
+      "size": "~540 KB",
       "download_url": "./downloads/FlyLook-latest-win64.zip",
-      "versioned_file": "./downloads/FlyLook-v1.9.3-win64.zip",
+      "versioned_file": "./downloads/FlyLook-v1.9.5-win64.zip",
       "github_url": "https://github.com/lyf19961203-dev/FlyLook/releases",
-      "notes": "32 步重做（Redo）、多选批量旋转/删除、整组拖拽排序、边缘自动滚动、点空白回总览。"
+      "notes": "新增双页/多页排版浏览、.ai 一键无损转 PDF、PDF 总览空白框选、印前单位/DPI/背景切换，并修复 PDF 资源管理器缩略图与查看器 1:1 一致。"
     },
     "android": {
       "version": "v0.4.11-beta",

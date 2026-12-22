@@ -2509,15 +2509,32 @@ public:
             uint64_t fileSize = StreamGetSize(m_pStream);
             if (fileSize == 0) return static_cast<HRESULT>(0x8004B205); // WTS_E_EXTRACTIONPENDING (avoid blacklisting mid-save files)
 
-            // Turbo Fast Path (~1-3 ms, 100x-900x faster than WinRT PDF rasterization!):
-            // Dual-probe Head (96KB) + Tail (128KB) for embedded <xmpGImg:image> across ALL .ai & Illustrator .pdf files.
+            // Turbo Fast Path (~1-3 ms) for .ai files (preserves Illustrator's XMP pasteboard/off-artboard preview).
+            // For .pdf files, skip XMP so Explorer strictly renders real Page 1 inside the artboard.
+            bool isPdfStyle = (m_style.label && _wcsicmp(m_style.label, L"PDF") == 0);
             int minSide = (fileSize > kInMemLimit) ? 0 : 64;
-            if (HBITMAP hXmp = TryExtractXmpThumbnailFast(m_pStream, fileSize, cx, minSide)) {
-                WTS_ALPHATYPE alpha = WTSAT_RGB;
-                DecorateThumbnail(&hXmp, &alpha, cx, m_style);
-                *phbmp = hXmp;
-                *pdwAlpha = alpha;
-                return S_OK;
+            if (!isPdfStyle) {
+                if (HBITMAP hXmp = TryExtractXmpThumbnailFast(m_pStream, fileSize, cx, minSide)) {
+                    WTS_ALPHATYPE alpha = WTSAT_RGB;
+                    DecorateThumbnail(&hXmp, &alpha, cx, m_style);
+                    *phbmp = hXmp;
+                    *pdwAlpha = alpha;
+                    return S_OK;
+                }
+            }
+
+            // For .pdf thumbnails, prefer Google PDFium FIRST so output matches the viewer (PDFium · ICC) 1:1
+            // and avoids Windows.Data.Pdf dropping embedded QR codes / transparent masks in Illustrator PDFs.
+            if (isPdfStyle && !ShouldForcePdfiumForTesting()) {
+                HBITMAP hPdfium = nullptr;
+                if (SUCCEEDED(RenderPdfStreamViaPdfium(m_pStream, cx, 0, false, 0, 0, 1, 1, 0, 0, false,
+                                                       &hPdfium, nullptr, nullptr, nullptr, nullptr, nullptr)) && hPdfium) {
+                    WTS_ALPHATYPE alpha = WTSAT_RGB;
+                    if (!g_suppressDecorateForPreview) DecorateThumbnail(&hPdfium, &alpha, cx, m_style);
+                    *phbmp = hPdfium;
+                    *pdwAlpha = alpha;
+                    return S_OK;
+                }
             }
 
             auto runPdfJob = [&](bool forceTempFile) -> HRESULT {
@@ -6055,7 +6072,7 @@ static HRESULT RenderPdfAiHighDef(const wchar_t *filePath, IStream *stm, int max
         int pgCnt = 1, curPg = 0;
         float wMm = 0.0f, hMm = 0.0f;
         HRESULT hrP = RenderPdfStreamViaPdfium(pdfiumStm, cap, (pageIndex > 0) ? pageIndex : 0,
-                                               false, 0, 0, 1, 1, 0, 0, isAi,
+                                               false, 0, 0, 1, 1, 0, 0, true,
                                                &hPdfium, &hasTrans, &pgCnt, &curPg, &wMm, &hMm);
         SafeRelease(patchedStm);
         if (SUCCEEDED(hrP) && hPdfium) {
@@ -6078,7 +6095,7 @@ static HRESULT RenderPdfAiHighDef(const wchar_t *filePath, IStream *stm, int max
             job->cx = cap;
             job->pageIndex = (pageIndex > 0) ? static_cast<UINT32>(pageIndex) : 0u;
             job->decorate = false;
-            job->transparentBg = isAi;
+            job->transparentBg = true;
             job->style = isAi ? kStyleAi : kStylePdf;
 
             if (!patchedTmpForCmyk.empty()) {
@@ -7176,7 +7193,7 @@ extern "C" HRESULT WINAPI FlyLookRenderVectorRegionW(
             }
             HRESULT hrP = RenderPdfStreamViaPdfium(pdfiumStm, static_cast<UINT>(std::max(outPxW, outPxH)),
                                                    std::max(0, pageIndex), true, normX, normY, normW, normH,
-                                                   outPxW, outPxH, isAi, outBitmap, nullptr, nullptr, nullptr, nullptr, nullptr);
+                                                   outPxW, outPxH, true, outBitmap, nullptr, nullptr, nullptr, nullptr, nullptr);
             SafeRelease(patchedStm);
             if (SUCCEEDED(hrP) && *outBitmap) return S_OK;
         }
@@ -7196,7 +7213,7 @@ extern "C" HRESULT WINAPI FlyLookRenderVectorRegionW(
                 job->reqOutW = std::max(16, std::min(outPxW, 3840));
                 job->reqOutH = std::max(16, std::min(outPxH, 3840));
                 job->decorate = false;
-                job->transparentBg = isAi;
+                job->transparentBg = true;
                 job->style = isAi ? kStyleAi : kStylePdf;
 
                 job->directFilePath = !patchedTmp.empty() ? patchedTmp : std::wstring(filePath);

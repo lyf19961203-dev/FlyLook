@@ -2,6 +2,26 @@
 
 All notable changes to **FlyLook** will be documented in this file.
 
+## [v1.9.5] - 2026-12-22
+
+### Added & Improved
+- **Dual-Page & Multi-Page Spread Mode**: Added single-page / paired dual-page (`1-2`, `3-4`…) / adaptive multi-page continuous spread toggle on the bottom-right HUD, with on-demand HD page rendering (`EnsureSpreadPagesHighRes`), click-to-focus selection, and blank-stage click to clear focus.
+- **One-Click Lossless `.ai` → `.pdf` Conversion (`转 PDF`)**: Added a top-bar `转 PDF` button for `.ai` files (both single-page and overview) that exports clean, vector-lossless PDFs via PDFium (stripping private Illustrator bloat) with automatic offline ISO 32000-1 lossless fallback.
+- **PDF Overview Marquee Box-Select**: Dragging on empty space in PDF Overview draws a translucent accent selection box with edge auto-scrolling to multi-select pages (supports `Ctrl`/`Shift` additive selection) without conflicting with card drag-reorder.
+- **Refined Blank-Area Click & Prepress HUD**: Pure click on empty overview space clears active multi-selection first before returning to single-page view; expanded bottom-left unit cycling to `mm` / `cm` / `m` / `px` linked with print DPI (`72 / 150 / 300 DPI`) and bottom-right background mode cycling (`默认` / `棋盘` / `白底` / `黑底`).
+- **Version Sync**: Aligned `kAppVersion`, Win32 resource versions (`FlyLookApp.rc` / `FlyLookDll.rc`), website `docs/version.json`, and release workflow defaults to `v1.9.5`.
+
+### Fixed
+- **PDF Explorer Thumbnails Parity with Viewer**: Skipped embedded XMP pasteboard thumbnails on `.pdf` files and prioritized Google PDFium (`pdfium.dll`) first so Explorer thumbnails match the viewer 1:1 on real Page 1 and no longer drop embedded QR codes or transparent masks in Illustrator-saved PDFs.
+
+## [v1.9.4] - 2026-12-20
+
+### Added & Improved
+- **Unified Versioning & Build Auto-Detection**: Aligned `kAppVersion` and `.rc` files to `v1.9.4`, updated `scripts/build.ps1` to auto-read `kAppVersion`, and added `-Launch` flag for instant post-build restart.
+- **Prepress Viewer Controls (Android Parity)**: Added click-to-cycle dimensions (`mm` / `cm` / `m`) and print DPI (`72 / 150 / 300 DPI`) on bottom-left HUD, plus transparent/white/black background mode toggle (`棋盘` / `白底` / `黑底`) on bottom-right.
+- **Settings UI & Multi-Select Polish**: Fixed section title overlap after the 6th preference toggle, added live selected format count (`已选 X / 26 种`), and hid PDF overview top-right circular checkbox unless hovered, selected, or in multi-select mode.
+- **Fixed Compile Error & Details Pane Compatibility**: Fixed `navStack` compile error in `FlyQuickPreview.h`, added `PerceivedType = image` and `DisableProcessIsolation = 1` for `FlyLook.Image`.
+
 ## [v1.9.3] - 2026-12-19
 
 ### Added & Improved

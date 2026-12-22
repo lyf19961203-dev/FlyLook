@@ -896,6 +896,7 @@ struct PdfOrgThumbPool {
     HWND targetWnd = nullptr;
     volatile LONG *pLiveGen = nullptr;
     LONG generation = 0;
+    int maxSide = 340;
     std::vector<PdfOrgThumbTask> tasks;
     volatile LONG nextTask = 0;
     volatile LONG refCount = 0;
@@ -908,6 +909,7 @@ static DWORD WINAPI PdfOrgWorkerProc(LPVOID param) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool dllOk = EnsureRenderDllLoaded();
     const LONG totalTasks = static_cast<LONG>(pool->tasks.size());
+    const int renderSide = (pool->maxSide >= 128) ? pool->maxSide : 340;
 
     for (;;) {
         if (!pool->targetWnd || !IsWindow(pool->targetWnd)) break;
@@ -919,7 +921,7 @@ static DWORD WINAPI PdfOrgWorkerProc(LPVOID param) {
 
         if (dllOk && g_pfnRenderPreview) {
             FlyPreviewResult r = {};
-            if (SUCCEEDED(g_pfnRenderPreview(task.pdfPath.c_str(), 340, task.origPageIdx, &r)) && r.hBitmap) {
+            if (SUCCEEDED(g_pfnRenderPreview(task.pdfPath.c_str(), renderSide, task.origPageIdx, &r)) && r.hBitmap) {
                 auto *upd = new PdfPageTileUpdate();
                 upd->generation = pool->generation;
                 upd->cardUid = task.cardUid;
@@ -1021,6 +1023,14 @@ struct ViewerState {
     float pdfDragStartX = 0.0f, pdfDragStartY = 0.0f;
     bool pdfDraggingActive = false;
     bool pdfDragInSidebar = false;
+    // PDF Overview marquee box-selection (non-conflicting with drag-reorder & blank click)
+    bool pdfMarqueePending = false;
+    bool pdfMarqueeActive = false;
+    bool pdfMarqueeAdditive = false;
+    float pdfMarqueeStartX = 0.0f, pdfMarqueeStartY = 0.0f;
+    float pdfMarqueeStartScrollY = 0.0f;
+    float pdfMarqueeCurX = 0.0f, pdfMarqueeCurY = 0.0f;
+    std::unordered_set<int> pdfMarqueeBaseUids;
 
     // Collapsible Right Page Sidebar (Acrobat-style: thumbnail size slider, hover rotate/delete, drag reorder)
     bool sidebarOpen = false;
@@ -1084,6 +1094,7 @@ struct ViewerState {
     D2D1_RECT_F rcBtnPdfBatchRot = {};   // "批量旋转"
     D2D1_RECT_F rcBtnPdfBatchDel = {};   // "删(N)"
     D2D1_RECT_F rcBtnPdfMerge = {};      // "+ 合并PDF" in Overview top bar
+    D2D1_RECT_F rcBtnAiToPdf = {};       // "转 PDF" in AI top bar (single-page & overview)
     D2D1_RECT_F rcBtnOpen = {};          // Context-smart: "编辑" / "定位" / "打开目录"
     D2D1_RECT_F rcBtnSettings = {};      // Direct "设置" button!
     D2D1_RECT_F rcBtnMin = {};
@@ -1097,6 +1108,23 @@ struct ViewerState {
     D2D1_RECT_F rcBtnRotR = {};          // Bottom HUD: Rotate Right 90°
     D2D1_RECT_F rcBtnFlipH = {};         // Bottom HUD: Flip Horizontal
     D2D1_RECT_F rcBtnFlipV = {};         // Bottom HUD: Flip Vertical
+    D2D1_RECT_F rcHudUnit = {};          // Bottom-left: click to cycle mm / cm / m
+    D2D1_RECT_F rcHudDpi = {};           // Bottom-left: click to cycle 72 / 150 / 300 DPI
+    D2D1_RECT_F rcBtnBgMode = {};        // Bottom-right: cycle checkerboard / white / black
+    D2D1_RECT_F rcBtnSpreadMode = {};    // Bottom-right: cycle single / double / multi-page spread
+    int unitMode = -1;                   // -1=auto (mm for docs, px for images), 0=mm, 1=cm, 2=m, 3=px
+    int printDpiTarget = 300;            // 72 / 150 / 300 DPI reference
+    int canvasBgMode = 0;                // 0=default(auto), 1=checkerboard, 2=white, 3=black
+    int spreadMode = 1;                  // 1=single, 2=double paired, 3=multi continuous viewport-fit
+    struct SpreadHitItem { int pageIdx = -1; D2D1_RECT_F rcHit = {}; };
+    std::vector<SpreadHitItem> spreadHits;
+    bool spreadFocusVisible = false;     // Hidden until user clicks a page; cleared by clicking blank stage
+    float spreadScrollY = 0.0f;
+    float spreadMaxScrollY = 0.0f;
+    int spreadFirstVisible = 0;
+    int spreadLastVisible = 0;
+    bool spreadPendingScrollToSel = false;
+    int spreadClickedPage = -1;
     int hoverBtn = 0;
 
     int Px(float dip) const { return MulDiv(static_cast<int>(dip), static_cast<int>(dpi), 96); }
@@ -1167,6 +1195,16 @@ static void FreePdfOrganizer() {
     g_v.pdfDragIdx = g_v.pdfDropInsertIdx = -1;
     g_v.pdfDraggingActive = false;
     g_v.pdfDragInSidebar = false;
+    g_v.pdfMarqueePending = false;
+    g_v.pdfMarqueeActive = false;
+    g_v.pdfMarqueeAdditive = false;
+    g_v.pdfMarqueeBaseUids.clear();
+    g_v.spreadHits.clear();
+    g_v.spreadFocusVisible = false;
+    g_v.spreadScrollY = g_v.spreadMaxScrollY = 0.0f;
+    g_v.spreadFirstVisible = g_v.spreadLastVisible = 0;
+    g_v.spreadPendingScrollToSel = false;
+    g_v.spreadClickedPage = -1;
 }
 
 static void DiscardViewerGpuResources() {
@@ -1546,13 +1584,14 @@ static void StartLoadFolderGrid(const std::wstring &dirPath) {
 
 static bool IsPdfiumInstalled();
 
-static void LaunchThumbPoolForTasks(HWND hwnd, LONG deckGen, const std::vector<PdfOrgThumbTask> &tasks) {
+static void LaunchThumbPoolForTasks(HWND hwnd, LONG deckGen, const std::vector<PdfOrgThumbTask> &tasks, int maxSide = 340) {
     if (tasks.empty()) return;
     int workers = std::max(1, std::min(4, static_cast<int>(tasks.size())));
     auto *pool = new PdfOrgThumbPool();
     pool->targetWnd = hwnd;
     pool->pLiveGen = &g_v.pageDeckGen;
     pool->generation = deckGen;
+    pool->maxSide = maxSide;
     pool->tasks = tasks;
     pool->nextTask = 0;
     pool->refCount = workers;
@@ -1560,6 +1599,42 @@ static void LaunchThumbPoolForTasks(HWND hwnd, LONG deckGen, const std::vector<P
         HANDLE ht = CreateThread(nullptr, 0, PdfOrgWorkerProc, pool, 0, nullptr);
         if (ht) CloseHandle(ht);
         else if (InterlockedDecrement(&pool->refCount) == 0) { delete pool; break; }
+    }
+}
+
+static void EnsureSpreadPagesHighRes(HWND hwnd) {
+    if (!hwnd || g_v.spreadMode <= 1 || g_v.pdfCards.size() <= 1) return;
+    static LONG s_lastDeckGen = -1;
+    static std::unordered_set<int> s_reqUids;
+    if (s_lastDeckGen != g_v.pageDeckGen) {
+        s_lastDeckGen = g_v.pageDeckGen;
+        s_reqUids.clear();
+    }
+    int total = static_cast<int>(g_v.pdfCards.size());
+    int activeIdx = std::max(0, std::min(total - 1, g_v.pdfSelectedCard));
+    int startIdx = 0, endIdx = total - 1;
+    if (g_v.spreadMode == 2) {
+        startIdx = (activeIdx / 2) * 2;
+        endIdx = std::min(total - 1, startIdx + 1);
+    } else {
+        startIdx = std::max(0, g_v.spreadFirstVisible);
+        endIdx = std::min(total - 1, std::max(g_v.spreadLastVisible + 2, startIdx + 5));
+    }
+    std::vector<PdfOrgThumbTask> hdTasks;
+    for (int pi = startIdx; pi <= endIdx; ++pi) {
+        if (pi == activeIdx && g_v.current && g_v.current->d2dBmp) continue; // active page already has HD bitmap
+        const auto &c = g_v.pdfCards[static_cast<size_t>(pi)];
+        if (c.thumbW >= 1100 || c.thumbH >= 1100) continue; // already crisp HD
+        if (s_reqUids.count(c.cardUid) > 0) continue;
+        s_reqUids.insert(c.cardUid);
+        PdfOrgThumbTask t = {};
+        t.cardUid = c.cardUid;
+        t.pdfPath = c.sourcePdfPath;
+        t.origPageIdx = c.origPageIdx;
+        hdTasks.push_back(std::move(t));
+    }
+    if (!hdTasks.empty()) {
+        LaunchThumbPoolForTasks(hwnd, g_v.pageDeckGen, hdTasks, 1800);
     }
 }
 
@@ -1584,6 +1659,7 @@ static void StartLoadFile(const std::wstring &path, int pageIndex, bool forceTru
         g_v.viewRotateDeg = 0;
         g_v.viewFlipH = false;
         g_v.viewFlipV = false;
+        g_v.unitMode = -1;
         g_v.aiKnownPageCount = 1;
         g_v.aiAutoOverviewDonePath.clear();
     }
@@ -1667,6 +1743,10 @@ static void SelectDeckCardAndLoad(int cardIdx) {
     if (cardIdx < 0 || cardIdx >= static_cast<int>(g_v.pdfCards.size())) return;
     g_v.pdfSelectedCard = cardIdx;
     g_v.sidebarPendingScrollToSel = true;
+    if (g_v.spreadMode > 1) {
+        g_v.spreadFocusVisible = true;
+        g_v.spreadPendingScrollToSel = true;
+    }
     if (g_v.pdfCards.size() > 1 && !g_v.sidebarUserClosed && g_v.hwnd) {
         RECT rcW = {}; GetClientRect(g_v.hwnd, &rcW);
         if (g_v.Dip(rcW.right) >= 720.0f) g_v.sidebarOpen = true;
@@ -2112,6 +2192,85 @@ static bool SavePdfOrganizer(HWND hwnd, bool saveAs, bool skipConfirm = false) {
     return true;
 }
 
+// Lossless .ai -> .pdf conversion (preserves Illustrator PDF-compatible vector streams & artboards, strips private AI bloat)
+static bool ExportAiToPdfLossless(HWND hwnd, const std::wstring &aiPath) {
+    if (aiPath.empty()) return false;
+    // Quick header check: verify the .ai contains an Illustrator PDF-compatible stream (%PDF-)
+    {
+        HANDLE hf = CreateFileW(aiPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) {
+            MessageBoxW(hwnd, L"无法读取源 .ai 文件（文件不存在或被独占锁定）。", L"FlyLook .ai 转 PDF 失败", MB_ICONERROR);
+            return false;
+        }
+        char hdr[16] = {};
+        DWORD got = 0;
+        ReadFile(hf, hdr, sizeof(hdr), &got, nullptr);
+        CloseHandle(hf);
+        if (got < 5 || memcmp(hdr, "%PDF-", 5) != 0) {
+            MessageBoxW(hwnd, L"该 .ai 文件保存时未勾选「创建 PDF 兼容文件」，不包含 PDF 矢量流，无法无损转换。",
+                        L"FlyLook .ai 转 PDF", MB_ICONINFORMATION);
+            return false;
+        }
+    }
+    std::vector<FlyPdfEditor::PdfMergePageSpec> specs;
+    if (!g_v.pdfCards.empty() && _wcsicmp(g_v.pdfOrgPath.c_str(), aiPath.c_str()) == 0) {
+        specs.reserve(g_v.pdfCards.size());
+        for (const auto &c : g_v.pdfCards) {
+            FlyPdfEditor::PdfMergePageSpec s;
+            s.srcPath = c.sourcePdfPath.empty() ? aiPath : c.sourcePdfPath;
+            s.pageIndex = c.origPageIdx;
+            s.rotateDelta = c.rotateDeg;
+            specs.push_back(s);
+        }
+    } else {
+        int cnt = std::max(1, g_v.current ? std::max(g_v.current->visual.pageCount, g_v.aiKnownPageCount) : 1);
+        for (int p = 0; p < cnt; ++p) {
+            FlyPdfEditor::PdfMergePageSpec s;
+            s.srcPath = aiPath;
+            s.pageIndex = p;
+            s.rotateDelta = 0;
+            specs.push_back(s);
+        }
+    }
+    wchar_t fileBuf[MAX_PATH * 2] = {};
+    size_t dot = aiPath.find_last_of(L'.');
+    std::wstring defName = (dot != std::wstring::npos) ? (aiPath.substr(0, dot) + L".pdf") : (aiPath + L".pdf");
+    wcsncpy(fileBuf, defName.c_str(), ARRAYSIZE(fileBuf) - 1);
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"PDF 文档 (*.pdf)\0*.pdf\0\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = ARRAYSIZE(fileBuf);
+    ofn.lpstrDefExt = L"pdf";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&ofn)) return false;
+    std::wstring dstPath = fileBuf;
+    SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    std::wstring err;
+    bool ok = FlyPdfEditor::SaveMergedPdfLossless(specs, dstPath, GetInstallDir(), GetExeDir(), err, true);
+    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    if (!ok) {
+        MessageBoxW(hwnd, err.c_str(), L"FlyLook .ai 转 PDF 失败", MB_ICONERROR);
+        return false;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    std::wstring szText;
+    if (GetFileAttributesExW(dstPath.c_str(), GetFileExInfoStandard, &fad)) {
+        ULARGE_INTEGER u = {}; u.LowPart = fad.nFileSizeLow; u.HighPart = fad.nFileSizeHigh;
+        szText = FormatFileSizeW(u.QuadPart);
+    }
+    wchar_t toast[256] = {};
+    if (!szText.empty()) {
+        _snwprintf(toast, 255, L"已无损转为 PDF：%ls（%zu 页 · %ls）", FileNameOf(dstPath).c_str(), specs.size(), szText.c_str());
+    } else {
+        _snwprintf(toast, 255, L"已无损转为 PDF：%ls（%zu 页）", FileNameOf(dstPath).c_str(), specs.size());
+    }
+    ShowViewerToast(hwnd, toast);
+    return true;
+}
+
 // Unsaved PDF changes guard (triggered before closing window OR switching to another file!)
 // Returns true if safe to proceed (saved or explicitly discarded), false if user cancelled!
 static bool ConfirmSaveDirtyPdfBeforeLeave(HWND hwnd) {
@@ -2212,6 +2371,27 @@ static void DrawCheckerboardD2D(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br,
         }
     }
     rt->PopAxisAlignedClip();
+}
+
+static void DrawArtworkBackingD2D(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br,
+                                  D2D1_RECT_F dst, bool hasAlpha, bool isPdf, float tileSz) {
+    if (g_v.canvasBgMode == 1) {
+        DrawCheckerboardD2D(rt, br, dst, tileSz);
+    } else if (g_v.canvasBgMode == 2) {
+        br->SetColor(FlyTheme::Hex(0xFFFFFF));
+        rt->FillRectangle(dst, br);
+    } else if (g_v.canvasBgMode == 3) {
+        br->SetColor(FlyTheme::Hex(0x111318));
+        rt->FillRectangle(dst, br);
+    } else {
+        // Default mode: PDF renders on crisp white paper; AI/PNG/SVG transparent artwork shows checkerboard
+        if (isPdf) {
+            br->SetColor(FlyTheme::Hex(0xFFFFFF));
+            rt->FillRectangle(dst, br);
+        } else if (hasAlpha) {
+            DrawCheckerboardD2D(rt, br, dst, tileSz);
+        }
+    }
 }
 
 static void PaintFolderGridD2D(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br, D2D1_RECT_F rcStage) {
@@ -2320,12 +2500,14 @@ static void DrawRotatedBitmapFitted(ID2D1RenderTarget *rt, ID2D1SolidColorBrush 
     if (rot != 0) {
         rt->SetTransform(D2D1::Matrix3x2F::Rotation(static_cast<float>(rot), D2D1::Point2F(cx, cy)) * oldTf);
     }
-    if (hasAlpha) {
-        DrawCheckerboardD2D(rt, br, dst, 6.0f);
-    }
+    bool isPdfDoc = (!g_v.pdfOrgPath.empty() && LowerExt(g_v.pdfOrgPath) == L".pdf");
+    DrawArtworkBackingD2D(rt, br, dst, hasAlpha, isPdfDoc, 6.0f);
     rt->DrawBitmap(bmp, dst, alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     if (drawBorder) {
-        StrokeRoundRect(rt, br, dst, 2.0f, FlyTheme::Hex(0x000000, 0.22f * alpha), 1.0f);
+        D2D1_COLOR_F artBd = g_v.pal.isDark
+            ? FlyTheme::Hex(0xFFFFFF, 0.24f * alpha)
+            : FlyTheme::Hex(0x000000, 0.22f * alpha);
+        StrokeRoundRect(rt, br, dst, 2.0f, artBd, 1.0f);
     }
     if (rot != 0) rt->SetTransform(oldTf);
 }
@@ -2394,19 +2576,25 @@ static void PaintPdfOrganizerD2D(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br
         // Top artboard/page title header (Illustrator All-Artboards style + Merged PDF source tag!)
         bool fromOtherPdf = (!card.sourcePdfPath.empty() && !g_v.pdfOrgPath.empty() &&
                              _wcsicmp(card.sourcePdfPath.c_str(), g_v.pdfOrgPath.c_str()) != 0);
-        wchar_t pgLbl[128] = {};
+        wchar_t pgLbl[160] = {};
+        std::wstring srcTag = fromOtherPdf ? FileNameOf(card.sourcePdfPath) : FileNameOf(g_v.pdfOrgPath.empty() ? card.sourcePdfPath : g_v.pdfOrgPath);
+        wchar_t dimTag[48] = {};
+        if (card.thumbW > 0 && card.thumbH > 0) {
+            int dw = (card.rotateDeg == 90 || card.rotateDeg == 270) ? card.thumbH : card.thumbW;
+            int dh = (card.rotateDeg == 90 || card.rotateDeg == 270) ? card.thumbW : card.thumbH;
+            _snwprintf(dimTag, 47, L" · %d×%d", dw, dh);
+        }
         if (isAiFile) {
-            _snwprintf(pgLbl, 127, L"%02d - 画板 %d", i + 1, card.origPageIdx + 1);
+            _snwprintf(pgLbl, 159, L"%02d - 画板 %d%ls", i + 1, card.origPageIdx + 1, dimTag);
         } else if (fromOtherPdf) {
-            std::wstring sn = FileNameOf(card.sourcePdfPath);
-            if (card.rotateDeg != 0) _snwprintf(pgLbl, 127, L"%02d - %ls #%d · %d°", i + 1, sn.c_str(), card.origPageIdx + 1, card.rotateDeg);
-            else _snwprintf(pgLbl, 127, L"%02d - %ls #%d", i + 1, sn.c_str(), card.origPageIdx + 1);
+            if (card.rotateDeg != 0) _snwprintf(pgLbl, 159, L"%02d - %ls #%d · %d°%ls", i + 1, srcTag.c_str(), card.origPageIdx + 1, card.rotateDeg, dimTag);
+            else _snwprintf(pgLbl, 159, L"%02d - %ls #%d%ls", i + 1, srcTag.c_str(), card.origPageIdx + 1, dimTag);
         } else if (card.origPageIdx == i && card.rotateDeg == 0) {
-            _snwprintf(pgLbl, 127, L"%02d - 第 %d 页", i + 1, i + 1);
+            _snwprintf(pgLbl, 159, L"%02d - %ls #%d%ls", i + 1, srcTag.c_str(), i + 1, dimTag);
         } else if (card.rotateDeg != 0) {
-            _snwprintf(pgLbl, 127, L"%02d - 原第%d页 · %d°", i + 1, card.origPageIdx + 1, card.rotateDeg);
+            _snwprintf(pgLbl, 159, L"%02d - 原#%d · %d°%ls", i + 1, card.origPageIdx + 1, card.rotateDeg, dimTag);
         } else {
-            _snwprintf(pgLbl, 127, L"%02d - 第 %d 页 (原 %d)", i + 1, i + 1, card.origPageIdx + 1);
+            _snwprintf(pgLbl, 159, L"%02d - 第 %d 页 (原 %d)%ls", i + 1, i + 1, card.origPageIdx + 1, dimTag);
         }
         DrawTextBox(rt, br, g_v.tfSmall, pgLbl,
                     D2D1::RectF(x + 10.0f, y + 6.0f, x + cardW - (g_v.pdfCardsEditable ? (hov ? 112.0f : 34.0f) : 10.0f), y + 26.0f),
@@ -2481,6 +2669,21 @@ static void PaintPdfOrganizerD2D(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *br
             FillRoundRect(rt, br, badge, 10.0f, FlyTheme::Hex(0x10B981));
             DrawTextBox(rt, br, g_v.tfSmall, cntTxt, badge, FlyTheme::Hex(0xFFFFFF), DWRITE_TEXT_ALIGNMENT_CENTER);
         }
+    }
+
+    if (g_v.pdfMarqueeActive && g_v.pdfCardsEditable) {
+        float msY = g_v.pdfMarqueeStartY + (g_v.pdfMarqueeStartScrollY - g_v.pdfScrollY);
+        D2D1_RECT_F rcSel = D2D1::RectF(
+            std::min(g_v.pdfMarqueeStartX, g_v.pdfMarqueeCurX),
+            std::min(msY, g_v.pdfMarqueeCurY),
+            std::max(g_v.pdfMarqueeStartX, g_v.pdfMarqueeCurX),
+            std::max(msY, g_v.pdfMarqueeCurY));
+        D2D1_COLOR_F fillCol = g_v.pal.accent; fillCol.a = 0.16f;
+        D2D1_COLOR_F strokeCol = g_v.pal.accent; strokeCol.a = 0.85f;
+        br->SetColor(fillCol);
+        rt->FillRectangle(rcSel, br);
+        br->SetColor(strokeCol);
+        rt->DrawRectangle(rcSel, br, 1.25f);
     }
 
     if (g_v.pdfMaxScrollY > 0.0f) {
@@ -2775,6 +2978,16 @@ static void PaintViewerD2D(HWND hwnd) {
     rt->BeginDraw();
     rt->Clear(g_v.pal.viewerStage);
     g_v.lastArtRectDip = {};
+    g_v.spreadHits.clear();
+
+    bool isSpreadVisual = (g_v.current && g_v.spreadMode > 1 && g_v.pdfCards.size() > 1 &&
+                           (g_v.current->kind == PreviewContentKind::Visual || g_v.current->kind == PreviewContentKind::Loading));
+    bool isAnyVisual = (g_v.current && (g_v.current->kind == PreviewContentKind::Visual || isSpreadVisual));
+    bool curIsPdf = (g_v.current && LowerExt(g_v.current->filePath) == L".pdf");
+    if (isAnyVisual && g_v.canvasBgMode == 3) {
+        br->SetColor(FlyTheme::Hex(0x111318));
+        rt->FillRectangle(rcStage, br);
+    }
 
     // 1. Stage Content
     if (g_v.current) {
@@ -2782,7 +2995,7 @@ static void PaintViewerD2D(HWND hwnd) {
             PaintFolderGridD2D(rt, br, rcStage);
         } else if (g_v.current->kind == PreviewContentKind::PdfOrganizer) {
             PaintPdfOrganizerD2D(rt, br, rcStage);
-        } else if (g_v.current->kind == PreviewContentKind::Visual) {
+        } else if (g_v.current->kind == PreviewContentKind::Visual || isSpreadVisual) {
             if (!g_v.current->d2dBmp && g_v.current->visual.hBitmap) {
                 g_v.current->d2dBmp = CreateD2DBitmapFromHBitmap(rt, g_v.current->visual.hBitmap,
                                                                  g_v.current->visual.hasTransparency != FALSE);
@@ -2791,7 +3004,184 @@ static void PaintViewerD2D(HWND hwnd) {
                     g_v.current->visual.hBitmap = nullptr;
                 }
             }
-            if (g_v.current->d2dBmp) {
+            if (isSpreadVisual) {
+                int totalPages = static_cast<int>(g_v.pdfCards.size());
+                int activeIdx = std::max(0, std::min(totalPages - 1, g_v.pdfSelectedCard));
+                float stageW = std::max(40.0f, rcStage.right - rcStage.left);
+                float stageH = std::max(40.0f, rcStage.bottom - rcStage.top);
+                float pad = 14.0f, gap = 12.0f;
+
+                // Determine reference aspect ratio from active HD bitmap or first available card
+                D2D1_SIZE_F refSz = D2D1::SizeF(1000.0f, 1000.0f);
+                if (g_v.current->d2dBmp) {
+                    refSz = g_v.current->d2dBmp->GetSize();
+                } else {
+                    for (const auto &c : g_v.pdfCards) {
+                        if (c.thumbW > 0 && c.thumbH > 0) { refSz = D2D1::SizeF(static_cast<float>(c.thumbW), static_cast<float>(c.thumbH)); break; }
+                    }
+                }
+                float aspect = (refSz.height > 1.0f) ? (refSz.width / refSz.height) : 1.0f;
+                bool isLandscape = (aspect > 1.15f);
+                bool isUltraWide = (aspect > 2.2f);
+
+                double baseFitZ = ComputeFitZoom(hwnd);
+                double z = g_v.fitMode ? baseFitZ : g_v.zoom;
+                g_v.zoom = z;
+                float zFactor = g_v.fitMode ? 1.0f : static_cast<float>(std::max(0.2, std::min(16.0, z / std::max(0.01, baseFitZ))));
+                D2D1_POINT_2F stageCtr = D2D1::Point2F((rcStage.left + rcStage.right) * 0.5f, (rcStage.top + rcStage.bottom) * 0.5f);
+
+                auto transformRect = [&](D2D1_RECT_F r) -> D2D1_RECT_F {
+                    if (zFactor == 1.0f && g_v.panX == 0.0 && g_v.panY == 0.0) return r;
+                    auto xf = [&](float x, float y) -> D2D1_POINT_2F {
+                        return D2D1::Point2F(stageCtr.x + (x - stageCtr.x) * zFactor + static_cast<float>(g_v.panX),
+                                             stageCtr.y + (y - stageCtr.y) * zFactor + static_cast<float>(g_v.panY));
+                    };
+                    D2D1_POINT_2F p1 = xf(r.left, r.top), p2 = xf(r.right, r.bottom);
+                    return D2D1::RectF(std::min(p1.x, p2.x), std::min(p1.y, p2.y), std::max(p1.x, p2.x), std::max(p1.y, p2.y));
+                };
+
+                bool darkStage = (g_v.canvasBgMode == 3) || ((g_v.canvasBgMode == 0 || g_v.canvasBgMode == 1) && g_v.pal.isDark);
+                D2D1_COLOR_F idleBd = darkStage ? FlyTheme::Hex(0xFFFFFF, 0.24f) : FlyTheme::Hex(0x000000, 0.20f);
+
+                D2D1_MATRIX_3X2_F oldXform;
+                rt->GetTransform(&oldXform);
+                rt->PushAxisAlignedClip(rcStage, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                if (zFactor != 1.0f || g_v.panX != 0.0 || g_v.panY != 0.0) {
+                    rt->SetTransform(D2D1::Matrix3x2F::Scale(zFactor, zFactor, stageCtr) *
+                                     D2D1::Matrix3x2F::Translation(static_cast<float>(g_v.panX), static_cast<float>(g_v.panY)) *
+                                     oldXform);
+                }
+
+                if (g_v.spreadMode == 2) {
+                    // Paired dual-page spread: (1-2), (3-4), (5-6)... Selecting page 2 keeps page 1 in place!
+                    g_v.spreadScrollY = 0.0f;
+                    g_v.spreadMaxScrollY = 0.0f;
+                    int pairStart = (activeIdx / 2) * 2;
+                    int count = std::min(2, totalPages - pairStart);
+                    int cols = (count <= 1) ? 1 : (isLandscape ? 1 : 2);
+                    int rows = (count + cols - 1) / cols;
+                    float cellW = std::max(40.0f, (stageW - pad * 2.0f - gap * (cols - 1)) / static_cast<float>(cols));
+                    float cellH = std::max(40.0f, (stageH - pad * 2.0f - gap * (rows - 1)) / static_cast<float>(rows));
+                    g_v.spreadFirstVisible = pairStart;
+                    g_v.spreadLastVisible = pairStart + count - 1;
+                    g_v.spreadPendingScrollToSel = false;
+
+                    for (int s = 0; s < count; ++s) {
+                        int pi = pairStart + s;
+                        auto &card = g_v.pdfCards[static_cast<size_t>(pi)];
+                        if (!card.d2dBmp && card.hThumb) {
+                            card.d2dBmp = CreateD2DBitmapFromHBitmap(rt, card.hThumb, card.hasAlpha != FALSE);
+                            if (card.d2dBmp) { DeleteObject(card.hThumb); card.hThumb = nullptr; }
+                        }
+                        ID2D1Bitmap *bmp = (pi == activeIdx && g_v.current->d2dBmp) ? g_v.current->d2dBmp : card.d2dBmp;
+                        int r = s / cols, c = s % cols;
+                        float x = rcStage.left + pad + c * (cellW + gap);
+                        float y = rcStage.top + pad + r * (cellH + gap);
+                        bool showFocus = (g_v.spreadFocusVisible && pi == activeIdx);
+                        if (bmp) {
+                            D2D1_SIZE_F bsz = bmp->GetSize();
+                            if (bsz.width > 0 && bsz.height > 0) {
+                                float sc = std::min(cellW / bsz.width, cellH / bsz.height);
+                                float dw = std::max(1.0f, bsz.width * sc);
+                                float dh = std::max(1.0f, bsz.height * sc);
+                                float cx = x + cellW * 0.5f, cy = y + cellH * 0.5f;
+                                D2D1_RECT_F dst = D2D1::RectF(cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f);
+                                DrawArtworkBackingD2D(rt, br, dst, card.hasAlpha != FALSE, curIsPdf, 8.0f);
+                                rt->DrawBitmap(bmp, dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                                StrokeRoundRect(rt, br, dst, 1.5f, showFocus ? g_v.pal.accent : idleBd,
+                                                (showFocus ? 2.0f : 1.0f) / std::max(1.0f, zFactor));
+                                wchar_t pnum[32] = {};
+                                _snwprintf(pnum, 31, L"%d", pi + 1);
+                                D2D1_RECT_F badge = D2D1::RectF(dst.left + 6.0f, dst.top + 6.0f, dst.left + 26.0f, dst.top + 24.0f);
+                                FillRoundRect(rt, br, badge, 5.0f, showFocus ? g_v.pal.accent : FlyTheme::Hex(0x000000, 0.52f));
+                                DrawTextBox(rt, br, g_v.tfSmall, pnum, badge, FlyTheme::Hex(0xFFFFFF), DWRITE_TEXT_ALIGNMENT_CENTER);
+                                g_v.spreadHits.push_back({pi, transformRect(dst)});
+                            }
+                        }
+                    }
+                } else {
+                    // Multi-page viewport-adaptive continuous flow starting from page 1 (never drops page 1!)
+                    int cols = 2;
+                    if (isUltraWide) cols = 1;
+                    else if (isLandscape) cols = (stageW >= 920.0f && totalPages >= 2) ? 2 : 1;
+                    else cols = std::max(2, std::min(4, static_cast<int>((stageW - pad * 2.0f + gap) / 300.0f)));
+                    cols = std::max(1, std::min(cols, totalPages));
+                    int rows = (totalPages + cols - 1) / cols;
+
+                    float cellW = std::max(40.0f, (stageW - pad * 2.0f - gap * (cols - 1)) / static_cast<float>(cols));
+                    float naturalH = std::max(96.0f, std::min(stageH * 0.54f, cellW / std::max(0.25f, aspect)));
+                    float availH = std::max(80.0f, stageH - pad * 2.0f - gap * std::max(0, rows - 1));
+                    // If all pages fit cleanly on screen (e.g. 2-4 pages), fit them all inside the current window!
+                    float cellH = naturalH;
+                    if (rows <= 4 && (availH / static_cast<float>(rows)) >= 96.0f && rows * naturalH > availH) {
+                        cellH = availH / static_cast<float>(rows);
+                    }
+                    float contentH = pad * 2.0f + rows * cellH + std::max(0, rows - 1) * gap;
+                    g_v.spreadMaxScrollY = std::max(0.0f, contentH - stageH);
+                    g_v.spreadScrollY = std::max(0.0f, std::min(g_v.spreadMaxScrollY, g_v.spreadScrollY));
+
+                    if (g_v.spreadPendingScrollToSel) {
+                        g_v.spreadPendingScrollToSel = false;
+                        int selRow = activeIdx / cols;
+                        float rowTop = pad + selRow * (cellH + gap);
+                        float rowBot = rowTop + cellH;
+                        // ONLY scroll if the selected page is outside the currently visible viewport!
+                        if (rowTop < g_v.spreadScrollY + 4.0f) {
+                            g_v.spreadScrollY = std::max(0.0f, rowTop - pad);
+                        } else if (rowBot > g_v.spreadScrollY + stageH - 4.0f) {
+                            g_v.spreadScrollY = std::min(g_v.spreadMaxScrollY, rowBot - stageH + pad);
+                        }
+                    }
+
+                    float topOffset = (g_v.spreadMaxScrollY <= 0.5f) ? std::max(0.0f, (stageH - contentH) * 0.5f) : 0.0f;
+                    int firstVis = totalPages, lastVis = -1;
+
+                    for (int pi = 0; pi < totalPages; ++pi) {
+                        int r = pi / cols, c = pi % cols;
+                        float x = rcStage.left + pad + c * (cellW + gap);
+                        float y = rcStage.top + topOffset + pad + r * (cellH + gap) - g_v.spreadScrollY;
+                        if (y + cellH < rcStage.top - 40.0f || y > rcStage.bottom + 40.0f) continue;
+                        if (pi < firstVis) firstVis = pi;
+                        if (pi > lastVis) lastVis = pi;
+
+                        auto &card = g_v.pdfCards[static_cast<size_t>(pi)];
+                        if (!card.d2dBmp && card.hThumb) {
+                            card.d2dBmp = CreateD2DBitmapFromHBitmap(rt, card.hThumb, card.hasAlpha != FALSE);
+                            if (card.d2dBmp) { DeleteObject(card.hThumb); card.hThumb = nullptr; }
+                        }
+                        ID2D1Bitmap *bmp = (pi == activeIdx && g_v.current->d2dBmp) ? g_v.current->d2dBmp : card.d2dBmp;
+                        bool showFocus = (g_v.spreadFocusVisible && pi == activeIdx);
+                        if (bmp) {
+                            D2D1_SIZE_F bsz = bmp->GetSize();
+                            if (bsz.width > 0 && bsz.height > 0) {
+                                float sc = std::min(cellW / bsz.width, cellH / bsz.height);
+                                float dw = std::max(1.0f, bsz.width * sc);
+                                float dh = std::max(1.0f, bsz.height * sc);
+                                float cx = x + cellW * 0.5f, cy = y + cellH * 0.5f;
+                                D2D1_RECT_F dst = D2D1::RectF(cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f);
+                                DrawArtworkBackingD2D(rt, br, dst, card.hasAlpha != FALSE, curIsPdf, 8.0f);
+                                rt->DrawBitmap(bmp, dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                                StrokeRoundRect(rt, br, dst, 1.5f, showFocus ? g_v.pal.accent : idleBd,
+                                                (showFocus ? 2.0f : 1.0f) / std::max(1.0f, zFactor));
+                                wchar_t pnum[32] = {};
+                                _snwprintf(pnum, 31, L"%d", pi + 1);
+                                D2D1_RECT_F badge = D2D1::RectF(dst.left + 6.0f, dst.top + 6.0f, dst.left + 26.0f, dst.top + 24.0f);
+                                FillRoundRect(rt, br, badge, 5.0f, showFocus ? g_v.pal.accent : FlyTheme::Hex(0x000000, 0.52f));
+                                DrawTextBox(rt, br, g_v.tfSmall, pnum, badge, FlyTheme::Hex(0xFFFFFF), DWRITE_TEXT_ALIGNMENT_CENTER);
+                                g_v.spreadHits.push_back({pi, transformRect(dst)});
+                            }
+                        }
+                    }
+                    if (firstVis <= lastVis) {
+                        g_v.spreadFirstVisible = firstVis;
+                        g_v.spreadLastVisible = lastVis;
+                    }
+                }
+                EnsureSpreadPagesHighRes(hwnd);
+                rt->SetTransform(oldXform);
+                rt->PopAxisAlignedClip();
+                g_v.lastArtRectDip = {};
+            } else if (g_v.current->d2dBmp) {
                 double z = g_v.fitMode ? ComputeFitZoom(hwnd) : g_v.zoom;
                 g_v.zoom = z;
                 double bw = g_v.current->visual.renderedWidth;
@@ -2832,9 +3222,8 @@ static void PaintViewerD2D(HWND hwnd) {
                             static_cast<float>(std::min(bh,  (visB - artT) / drawH * bh)));
 
                         rt->PushAxisAlignedClip(rcStage, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                        if (g_v.current->visual.hasTransparency) {
-                            DrawCheckerboardD2D(rt, br, rcVisDst, 10.0f);
-                        } else if (artL >= rcStage.left - 2 && artR <= rcStage.right + 2 &&
+                        DrawArtworkBackingD2D(rt, br, rcVisDst, g_v.current->visual.hasTransparency != FALSE, curIsPdf, 10.0f);
+                        if (artL >= rcStage.left - 2 && artR <= rcStage.right + 2 &&
                                    artT >= rcStage.top - 2  && artB <= rcStage.bottom + 2) {
                             br->SetColor(g_v.pal.viewerBorder);
                             rt->DrawRectangle(D2D1::RectF(static_cast<float>(artL) - 0.5f, static_cast<float>(artT) - 0.5f,
@@ -2903,7 +3292,7 @@ static void PaintViewerD2D(HWND hwnd) {
                             static_cast<float>(std::max(0.0, (lT - artT) / drawH * bh)),
                             static_cast<float>(std::min(bw,  (lR - artL) / drawW * bw)),
                             static_cast<float>(std::min(bh,  (lB - artT) / drawH * bh)));
-                        if (g_v.current->visual.hasTransparency) DrawCheckerboardD2D(rt, br, rDst, 10.0f);
+                        DrawArtworkBackingD2D(rt, br, rDst, g_v.current->visual.hasTransparency != FALSE, curIsPdf, 10.0f);
                         rt->DrawBitmap(g_v.current->d2dBmp, rDst, 1.0f, interp, rSrc);
                     }
                     rt->SetTransform(oldTf);
@@ -3026,7 +3415,7 @@ static void PaintViewerD2D(HWND hwnd) {
         DrawTextBox(rt, br, g_v.tfSmall, txt, outRc, tc, DWRITE_TEXT_ALIGNMENT_CENTER);
     };
 
-    g_v.rcBtnPdfOrg = g_v.rcBtnPdfSaveAs = g_v.rcBtnPdfUndo = g_v.rcBtnPdfRedo = g_v.rcBtnPdfSelectAll = g_v.rcBtnPdfBatchRot = g_v.rcBtnPdfBatchDel = g_v.rcBtnPdfMerge = g_v.rcBtnOpen = g_v.rcBtnFit = g_v.rcBtnMin = {};
+    g_v.rcBtnPdfOrg = g_v.rcBtnPdfSaveAs = g_v.rcBtnPdfUndo = g_v.rcBtnPdfRedo = g_v.rcBtnPdfSelectAll = g_v.rcBtnPdfBatchRot = g_v.rcBtnPdfBatchDel = g_v.rcBtnPdfMerge = g_v.rcBtnAiToPdf = g_v.rcBtnOpen = g_v.rcBtnFit = g_v.rcBtnMin = {};
     g_v.rcBtnViewAll = {};
     placeTopBtn(g_v.rcBtnClose, 30.0f, L"✕", 4, true);
     placeTopBtn(g_v.rcBtnMax,   30.0f, IsZoomed(hwnd) ? L"❐" : L"□", 3, false);
@@ -3057,6 +3446,8 @@ static void PaintViewerD2D(HWND hwnd) {
             } else if (!g_v.pdfCards.empty()) {
                 placeTopBtn(g_v.rcBtnPdfSelectAll, 46.0f, L"全选", 29, false);
             }
+        } else if (!g_v.pdfOrgPath.empty() && LowerExt(g_v.pdfOrgPath) == L".ai") {
+            placeTopBtn(g_v.rcBtnAiToPdf, 58.0f, L"转 PDF", 36, false, true);
         }
         placeTopBtn(g_v.rcBtnViewAll, 52.0f, L"单页", 15, false);
     } else if (g_v.current) {
@@ -3066,6 +3457,9 @@ static void PaintViewerD2D(HWND hwnd) {
         } else if (!IsStandardRasterExt(ext)) {
             // Keep top bar ultra-clean for ordinary images (Locate/Open moved to Right-Click Menu!)
             placeTopBtn(g_v.rcBtnOpen, 64.0f, L"外部打开", 2, false);
+        }
+        if (g_v.current->kind == PreviewContentKind::Visual && ext == L".ai") {
+            placeTopBtn(g_v.rcBtnAiToPdf, 58.0f, L"转 PDF", 36, false);
         }
 
         // Multi-page / Multi-artboard files (.pdf / .ai / .cdr / .tif / .gif): unified crisp "总览" toggle!
@@ -3124,24 +3518,51 @@ static void PaintViewerD2D(HWND hwnd) {
         } else if (g_v.current->kind == PreviewContentKind::Visual) {
             const auto &v = g_v.current->visual;
             wchar_t tmp[128] = {};
-            if (v.pageWidthMm > 0.5f && v.pageHeightMm > 0.5f) {
-                std::wstring mmW = FormatExactDecimalW(v.pageWidthMm, 1);
-                std::wstring mmH = FormatExactDecimalW(v.pageHeightMm, 1);
-                if (v.pageWidthMm >= 1000.0f || v.pageHeightMm >= 1000.0f) {
-                    std::wstring mW = FormatExactDecimalW(static_cast<double>(v.pageWidthMm) / 1000.0, 3);
-                    std::wstring mH = FormatExactDecimalW(static_cast<double>(v.pageHeightMm) / 1000.0, 3);
-                    _snwprintf(tmp, 127, L"%ls × %ls mm (%ls × %ls m)",
-                               mmW.c_str(), mmH.c_str(), mW.c_str(), mH.c_str());
+            bool hasPhys = (v.pageWidthMm > 0.5f && v.pageHeightMm > 0.5f);
+            int natPxW = (v.sourceWidth > 0) ? v.sourceWidth : v.renderedWidth;
+            int natPxH = (v.sourceHeight > 0) ? v.sourceHeight : v.renderedHeight;
+            int effUnit = (g_v.unitMode >= 0) ? g_v.unitMode : (hasPhys ? 0 : 3); // 0=mm, 1=cm, 2=m, 3=px
+
+            auto formatDim = [&](double wMm, double hMm, int pxW, int pxH) -> std::wstring {
+                wchar_t buf[128] = {};
+                if (effUnit == 3) {
+                    _snwprintf(buf, 127, L"%d × %d px ↻", pxW, pxH);
+                } else if (effUnit == 1) {
+                    std::wstring cmW = FormatExactDecimalW(wMm / 10.0, 2);
+                    std::wstring cmH = FormatExactDecimalW(hMm / 10.0, 2);
+                    _snwprintf(buf, 127, L"%ls × %ls cm ↻", cmW.c_str(), cmH.c_str());
+                } else if (effUnit == 2) {
+                    std::wstring mW = FormatExactDecimalW(wMm / 1000.0, 2);
+                    std::wstring mH = FormatExactDecimalW(hMm / 1000.0, 2);
+                    _snwprintf(buf, 127, L"%ls × %ls m ↻", mW.c_str(), mH.c_str());
                 } else {
-                    _snwprintf(tmp, 127, L"%ls × %ls mm", mmW.c_str(), mmH.c_str());
+                    std::wstring mmW = FormatExactDecimalW(wMm, 0);
+                    std::wstring mmH = FormatExactDecimalW(hMm, 0);
+                    _snwprintf(buf, 127, L"%ls × %ls mm ↻", mmW.c_str(), mmH.c_str());
                 }
+                return buf;
+            };
+
+            if (hasPhys) {
+                // Design / Document file: native unit (mm default), linked directly with print DPI (no redundant px after DPI)
+                double wMm = static_cast<double>(v.pageWidthMm);
+                double hMm = static_cast<double>(v.pageHeightMm);
+                int linkedPxW = (v.sourceWidth > 0) ? v.sourceWidth : std::max(1, static_cast<int>(round(wMm / 25.4 * g_v.printDpiTarget)));
+                int linkedPxH = (v.sourceHeight > 0) ? v.sourceHeight : std::max(1, static_cast<int>(round(hMm / 25.4 * g_v.printDpiTarget)));
+                if (v.sourceWidth > 0) {
+                    // Raster-backed design file (e.g. PSD): recalculates physical size with selected print DPI
+                    wMm = static_cast<double>(v.sourceWidth) / static_cast<double>(g_v.printDpiTarget) * 25.4;
+                    hMm = static_cast<double>(v.sourceHeight) / static_cast<double>(g_v.printDpiTarget) * 25.4;
+                }
+                appendSep(formatDim(wMm, hMm, linkedPxW, linkedPxH));
+                _snwprintf(tmp, 127, L"%d DPI ↻", g_v.printDpiTarget);
                 appendSep(tmp);
-            }
-            if (v.sourceWidth > 0 && v.sourceHeight > 0) {
-                _snwprintf(tmp, 127, L"%d × %d px", v.sourceWidth, v.sourceHeight);
-                appendSep(tmp);
-            } else if (v.renderedWidth > 0 && v.renderedHeight > 0 && v.pageWidthMm <= 0.5f) {
-                _snwprintf(tmp, 127, L"%d × %d px", v.renderedWidth, v.renderedHeight);
+            } else if (natPxW > 0 && natPxH > 0) {
+                // Standard image: defaults to px, cycles px -> mm -> cm -> m, linked with print DPI
+                double calcWMm = static_cast<double>(natPxW) / static_cast<double>(g_v.printDpiTarget) * 25.4;
+                double calcHMm = static_cast<double>(natPxH) / static_cast<double>(g_v.printDpiTarget) * 25.4;
+                appendSep(formatDim(calcWMm, calcHMm, natPxW, natPxH));
+                _snwprintf(tmp, 127, L"%d DPI ↻", g_v.printDpiTarget);
                 appendSep(tmp);
             }
             if (v.colorInfo[0]) appendSep(v.colorInfo);
@@ -3154,6 +3575,10 @@ static void PaintViewerD2D(HWND hwnd) {
     g_v.rcBtnPrevPage = {};
     g_v.rcBtnNextPage = {};
     g_v.rcBtnRotL = g_v.rcBtnRotR = g_v.rcBtnFlipH = g_v.rcBtnFlipV = {};
+    g_v.rcHudUnit = {};
+    g_v.rcHudDpi = {};
+    g_v.rcBtnBgMode = {};
+    g_v.rcBtnSpreadMode = {};
     int pageCount = 1;
     int displayPageNum = 1;
     if (g_v.current && g_v.current->kind == PreviewContentKind::Visual) {
@@ -3214,9 +3639,38 @@ static void PaintViewerD2D(HWND hwnd) {
         drawHudTransformBtns(startX, topY, btnW, btnH);
     }
 
+    float leftEndX = std::max(180.0f, showToast ? (W - 14.0f) : centerLeftLimit);
     DrawTextBox(rt, br, g_v.tfSmall, leftInfo,
-                D2D1::RectF(14.0f, H - hudH, std::max(180.0f, showToast ? (W - 14.0f) : centerLeftLimit), H),
+                D2D1::RectF(14.0f, H - hudH, leftEndX, H),
                 showToast ? g_v.pal.accent : g_v.pal.viewerSubText, DWRITE_TEXT_ALIGNMENT_LEADING);
+    if (!showToast && g_v.current && g_v.current->kind == PreviewContentKind::Visual && !inPdfOrg && !leftInfo.empty()) {
+        auto measureW = [&](const std::wstring &s) -> float {
+            if (!g_v.dwFac || !g_v.tfSmall || s.empty()) return static_cast<float>(s.size()) * 6.5f;
+            IDWriteTextLayout *lay = nullptr;
+            float w = static_cast<float>(s.size()) * 6.5f;
+            if (SUCCEEDED(g_v.dwFac->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), g_v.tfSmall, 2000.0f, 32.0f, &lay)) && lay) {
+                DWRITE_TEXT_METRICS m = {};
+                if (SUCCEEDED(lay->GetMetrics(&m))) w = m.widthIncludingTrailingWhitespace;
+                lay->Release();
+            }
+            return w;
+        };
+        const std::wstring sep = L"  ·  ";
+        size_t p1 = leftInfo.find(sep);
+        if (p1 != std::wstring::npos) {
+            float x0 = 14.0f;
+            float w1 = measureW(leftInfo.substr(0, p1));
+            float wSep = measureW(sep);
+            size_t p2 = leftInfo.find(sep, p1 + sep.size());
+            std::wstring seg2 = (p2 != std::wstring::npos) ? leftInfo.substr(p1 + sep.size(), p2 - (p1 + sep.size())) : leftInfo.substr(p1 + sep.size());
+            float w2 = measureW(seg2);
+            g_v.rcHudUnit = D2D1::RectF(x0 - 2.0f, H - hudH, std::min(leftEndX, x0 + w1 + 4.0f), H);
+            float x2 = x0 + w1 + wSep;
+            if (x2 < leftEndX) {
+                g_v.rcHudDpi = D2D1::RectF(x2 - 2.0f, H - hudH, std::min(leftEndX, x2 + w2 + 4.0f), H);
+            }
+        }
+    }
 
     if (!showToast) {
         std::wstring rightInfo;
@@ -3237,7 +3691,41 @@ static void PaintViewerD2D(HWND hwnd) {
                 rightInfo += ibuf;
             }
         }
-        DrawTextBox(rt, br, g_v.tfSmall, rightInfo, D2D1::RectF(W - 165.0f, H - hudH, W - 14.0f, H), g_v.pal.viewerSubText, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        float bgRight = W - 14.0f;
+        if (!inPdfOrg && g_v.current && g_v.current->kind == PreviewContentKind::Visual) {
+            const float bgW = 48.0f, bgH = 20.0f;
+            float bgTop = H - hudH + (hudH - bgH) * 0.5f;
+            g_v.rcBtnBgMode = D2D1::RectF(W - 14.0f - bgW, bgTop, W - 14.0f, bgTop + bgH);
+            bool bgHov = (g_v.hoverBtn == 34);
+            D2D1_COLOR_F bgFill = (g_v.canvasBgMode == 3) ? FlyTheme::Hex(0x181B22)
+                                : (g_v.canvasBgMode == 2) ? FlyTheme::Hex(0xFFFFFF)
+                                : (g_v.canvasBgMode == 1) ? g_v.pal.accent
+                                : (bgHov ? g_v.pal.viewerBtnHover : g_v.pal.viewerBtnBg);
+            D2D1_COLOR_F bgTxt  = (g_v.canvasBgMode == 3 || g_v.canvasBgMode == 1) ? FlyTheme::Hex(0xFFFFFF)
+                                : (g_v.canvasBgMode == 2) ? FlyTheme::Hex(0x111827)
+                                : g_v.pal.viewerText;
+            const wchar_t *bgLabel = (g_v.canvasBgMode == 1) ? L"棋盘"
+                                   : (g_v.canvasBgMode == 2) ? L"白底"
+                                   : (g_v.canvasBgMode == 3) ? L"黑底" : L"默认";
+            FillRoundRect(rt, br, g_v.rcBtnBgMode, 5.0f, bgFill);
+            StrokeRoundRect(rt, br, g_v.rcBtnBgMode, 5.0f, bgHov ? g_v.pal.accent : g_v.pal.viewerBorder, 1.0f);
+            DrawTextBox(rt, br, g_v.tfSmall, bgLabel, g_v.rcBtnBgMode, bgTxt, DWRITE_TEXT_ALIGNMENT_CENTER);
+            bgRight = g_v.rcBtnBgMode.left - 8.0f;
+            if (g_v.pdfCards.size() > 1) {
+                const float spW = 48.0f;
+                g_v.rcBtnSpreadMode = D2D1::RectF(bgRight - spW, bgTop, bgRight, bgTop + bgH);
+                bool spHov = (g_v.hoverBtn == 35);
+                bool spOn = (g_v.spreadMode > 1);
+                D2D1_COLOR_F spFill = spOn ? g_v.pal.accent : (spHov ? g_v.pal.viewerBtnHover : g_v.pal.viewerBtnBg);
+                D2D1_COLOR_F spTxt = spOn ? FlyTheme::Hex(0xFFFFFF) : g_v.pal.viewerText;
+                const wchar_t *spLabel = (g_v.spreadMode == 2) ? L"双页" : (g_v.spreadMode == 3 ? L"多页" : L"单页");
+                FillRoundRect(rt, br, g_v.rcBtnSpreadMode, 5.0f, spFill);
+                StrokeRoundRect(rt, br, g_v.rcBtnSpreadMode, 5.0f, (spOn || spHov) ? g_v.pal.accent : g_v.pal.viewerBorder, 1.0f);
+                DrawTextBox(rt, br, g_v.tfSmall, spLabel, g_v.rcBtnSpreadMode, spTxt, DWRITE_TEXT_ALIGNMENT_CENTER);
+                bgRight = g_v.rcBtnSpreadMode.left - 8.0f;
+            }
+        }
+        DrawTextBox(rt, br, g_v.tfSmall, rightInfo, D2D1::RectF(W - 225.0f, H - hudH, bgRight, H), g_v.pal.viewerSubText, DWRITE_TEXT_ALIGNMENT_TRAILING);
     }
 
     br->SetColor(g_v.pal.viewerBorder);
@@ -3421,6 +3909,7 @@ static int HitTestButtonsDip(float x, float y) {
     if (InRectF(g_v.rcBtnPdfBatchRot, x, y))   return 30;
     if (InRectF(g_v.rcBtnPdfBatchDel, x, y))   return 31;
     if (InRectF(g_v.rcBtnPdfMerge, x, y))      return 25;
+    if (InRectF(g_v.rcBtnAiToPdf, x, y))       return 36;
     if (InRectF(g_v.rcBtnOpen, x, y))          return 2;
     if (InRectF(g_v.rcBtnSettings, x, y))      return 11;
     if (InRectF(g_v.rcBtnMin, x, y))           return 10;
@@ -3438,7 +3927,23 @@ static int HitTestButtonsDip(float x, float y) {
     if (InRectF(g_v.rcSbSaveAs, x, y))         return 23;
     if (InRectF(g_v.rcSbUndo, x, y))           return 24;
     if (InRectF(g_v.rcSbRedo, x, y))           return 28;
+    if (InRectF(g_v.rcHudUnit, x, y))          return 32;
+    if (InRectF(g_v.rcHudDpi, x, y))           return 33;
+    if (InRectF(g_v.rcBtnBgMode, x, y))        return 34;
+    if (InRectF(g_v.rcBtnSpreadMode, x, y))    return 35;
     return 0;
+}
+
+static int HitTestSpreadPageDip(float x, float y) {
+    if (g_v.spreadMode <= 1 || g_v.spreadHits.empty()) return -1;
+    D2D1_RECT_F st = GetCanvasRectDip(g_v.hwnd);
+    if (!InRectF(st, x, y)) return -1;
+    for (int i = static_cast<int>(g_v.spreadHits.size()) - 1; i >= 0; --i) {
+        if (InRectF(g_v.spreadHits[static_cast<size_t>(i)].rcHit, x, y)) {
+            return g_v.spreadHits[static_cast<size_t>(i)].pageIdx;
+        }
+    }
+    return -1;
 }
 
 static int HitTestFolderTileDip(float x, float y) {
@@ -3666,6 +4171,7 @@ static void ShowViewerContextMenu(HWND hwnd, POINT clientPt) {
         CMD_PDF_REDO,
         CMD_PDF_SAVE_AS,
         CMD_PDF_SAVE_OVERWRITE,
+        CMD_AI_TO_PDF,
         CMD_OPEN_EXT,
         CMD_LOCATE_FILE,
         CMD_COPY_PATH,
@@ -3739,6 +4245,12 @@ static void ShowViewerContextMenu(HWND hwnd, POINT clientPt) {
                 AppendMenuW(hMenu, MF_STRING, CMD_PDF_SAVE_OVERWRITE, L"无损覆盖保存当前 PDF");
             }
         }
+        hasTopGroup = true;
+    }
+
+    if (ext == L".ai" && (isVisual || isOverview)) {
+        if (hasTopGroup) AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(hMenu, MF_STRING, CMD_AI_TO_PDF, L"无损转为 PDF 导出…");
         hasTopGroup = true;
     }
 
@@ -3825,6 +4337,9 @@ static void ShowViewerContextMenu(HWND hwnd, POINT clientPt) {
             break;
         case CMD_PDF_SAVE_OVERWRITE:
             SavePdfOrganizer(hwnd, false);
+            break;
+        case CMD_AI_TO_PDF:
+            ExportAiToPdfLossless(hwnd, primaryPath);
             break;
         case CMD_OPEN_EXT:
             if (!g_v.current->filePath.empty()) {
@@ -4112,6 +4627,11 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 if (upd->generation == g_v.pageDeckGen && !g_v.pdfCards.empty()) {
                     for (auto &c : g_v.pdfCards) {
                         if (c.cardUid == upd->cardUid) {
+                            // Never downgrade an HD spread bitmap with a smaller sidebar thumbnail
+                            if ((c.hThumb || c.d2dBmp) && upd->thumbW < c.thumbW && upd->thumbH < c.thumbH) {
+                                matched = false;
+                                break;
+                            }
                             SafeRel(c.d2dBmp);
                             if (c.hThumb) DeleteObject(c.hThumb);
                             c.hThumb = upd->hThumb; c.thumbW = upd->thumbW; c.thumbH = upd->thumbH;
@@ -4161,6 +4681,36 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 }
                 return 0;
             }
+            if (g_v.pdfMarqueePending) {
+                if (!g_v.pdfMarqueeActive && g_v.pdfCardsEditable &&
+                    (fabs(dx - g_v.pdfMarqueeStartX) > 5.0f || fabs(dy - g_v.pdfMarqueeStartY) > 5.0f)) {
+                    g_v.pdfMarqueeActive = true;
+                }
+                if (g_v.pdfMarqueeActive) {
+                    g_v.pdfMarqueeCurX = dx;
+                    g_v.pdfMarqueeCurY = dy;
+                    D2D1_RECT_F st = GetCanvasRectDip(hwnd);
+                    if (dy < st.top + 36.0f) g_v.pdfScrollY = std::max(0.0f, g_v.pdfScrollY - 18.0f);
+                    else if (dy > st.bottom - 36.0f) g_v.pdfScrollY = std::min(g_v.pdfMaxScrollY, g_v.pdfScrollY + 18.0f);
+                    float msY = g_v.pdfMarqueeStartY + (g_v.pdfMarqueeStartScrollY - g_v.pdfScrollY);
+                    D2D1_RECT_F rcSel = D2D1::RectF(
+                        std::min(g_v.pdfMarqueeStartX, g_v.pdfMarqueeCurX),
+                        std::min(msY, g_v.pdfMarqueeCurY),
+                        std::max(g_v.pdfMarqueeStartX, g_v.pdfMarqueeCurX),
+                        std::max(msY, g_v.pdfMarqueeCurY));
+                    g_v.pdfSelectedUids = g_v.pdfMarqueeBaseUids;
+                    for (size_t k = 0; k < g_v.pdfCards.size(); ++k) {
+                        const auto &c = g_v.pdfCards[k];
+                        if (c.rcCard.left < rcSel.right && c.rcCard.right > rcSel.left &&
+                            c.rcCard.top < rcSel.bottom && c.rcCard.bottom > rcSel.top) {
+                            g_v.pdfSelectedUids.insert(c.cardUid);
+                            g_v.pdfSelectedCard = static_cast<int>(k);
+                        }
+                    }
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
             if (g_v.isPanning) {
                 g_v.panX = g_v.panStartX + g_v.Dip(pt.x - g_v.panStartPt.x);
                 g_v.panY = g_v.panStartY + g_v.Dip(pt.y - g_v.panStartPt.y);
@@ -4174,6 +4724,7 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             int th = (h == 0) ? HitTestFolderTileDip(dx, dy) : -1;
             int act = 0; bool inSb = false;
             int pc = (h == 0) ? HitTestPdfCardDip(dx, dy, act, inSb) : -1;
+            int sp = (h == 0 && th < 0 && pc < 0) ? HitTestSpreadPageDip(dx, dy) : -1;
             bool overSlider = (h == 0 && InRectF(g_v.rcSbSliderTrack, dx, dy));
 
             if (chevChanged || h != g_v.hoverBtn || th != g_v.hoverTileIdx || pc != g_v.pdfHoverCard || act != g_v.pdfHoverAction) {
@@ -4183,7 +4734,7 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 g_v.pdfHoverAction = act;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
-            SetCursor(LoadCursorW(nullptr, (h != 0 || th >= 0 || pc >= 0 || overSlider) ? IDC_HAND : IDC_ARROW));
+            SetCursor(LoadCursorW(nullptr, (h != 0 || th >= 0 || pc >= 0 || sp >= 0 || overSlider) ? IDC_HAND : IDC_ARROW));
             TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&tme);
             return 0;
@@ -4243,8 +4794,35 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 BatchRotateSelectedPdfCards(hwnd, +90);
             } else if (btn == 31) {
                 BatchDeleteSelectedPdfCards(hwnd);
+            } else if (btn == 32) {
+                bool hasPhys = (g_v.current && g_v.current->visual.pageWidthMm > 0.5f && g_v.current->visual.pageHeightMm > 0.5f);
+                int curUnit = (g_v.unitMode >= 0) ? g_v.unitMode : (hasPhys ? 0 : 3);
+                g_v.unitMode = (curUnit + 1) % 4; // mm -> cm -> m -> px -> mm
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (btn == 33) {
+                g_v.printDpiTarget = (g_v.printDpiTarget == 72) ? 150 : (g_v.printDpiTarget == 150 ? 300 : 72);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (btn == 34) {
+                g_v.canvasBgMode = (g_v.canvasBgMode + 1) % 4; // 默认 -> 棋盘 -> 白底 -> 黑底
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (btn == 35) {
+                g_v.spreadMode = (g_v.spreadMode % 3) + 1;
+                g_v.fitMode = true;
+                g_v.panX = g_v.panY = 0.0;
+                g_v.spreadFocusVisible = false;
+                g_v.spreadScrollY = 0.0f;
+                g_v.spreadPendingScrollToSel = true;
+                if (g_v.spreadMode > 1) EnsureSpreadPagesHighRes(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
             } else if (btn == 25) {
                 PickAndMergePdfsDialog(hwnd);
+            } else if (btn == 36) {
+                std::wstring aiPath = (!g_v.pdfOrgPath.empty() && LowerExt(g_v.pdfOrgPath) == L".ai")
+                    ? g_v.pdfOrgPath
+                    : (g_v.current ? g_v.current->filePath : L"");
+                if (!aiPath.empty() && LowerExt(aiPath) == L".ai") {
+                    ExportAiToPdfLossless(hwnd, aiPath);
+                }
             } else if (btn == 18) {
                 g_v.viewRotateDeg = (g_v.viewRotateDeg + 270) % 360;
                 g_v.fitMode = true; g_v.panX = g_v.panY = 0.0; ClearVectorTile();
@@ -4357,10 +4935,19 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     if (tileIdx >= 0) {
                         OpenFolderTile(tileIdx);
                     } else if (g_v.current && g_v.current->kind == PreviewContentKind::PdfOrganizer && InRectF(GetCanvasRectDip(hwnd), dx, dy)) {
-                        ToggleAllPagesOverviewMode();
-                    } else if (g_v.current && g_v.current->kind == PreviewContentKind::Visual && InRectF(GetCanvasRectDip(hwnd), dx, dy)) {
-                        g_v.clickedBlankStage = (g_v.lastArtRectDip.right > g_v.lastArtRectDip.left &&
-                                                 !InRectF(g_v.lastArtRectDip, dx, dy));
+                        g_v.pdfMarqueePending = true;
+                        g_v.pdfMarqueeActive = false;
+                        g_v.pdfMarqueeAdditive = ((GetKeyState(VK_CONTROL) & 0x8000) != 0 || (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+                        g_v.pdfMarqueeStartX = g_v.pdfMarqueeCurX = dx;
+                        g_v.pdfMarqueeStartY = g_v.pdfMarqueeCurY = dy;
+                        g_v.pdfMarqueeStartScrollY = g_v.pdfScrollY;
+                        g_v.pdfMarqueeBaseUids = g_v.pdfMarqueeAdditive ? g_v.pdfSelectedUids : std::unordered_set<int>{};
+                        SetCapture(hwnd);
+                    } else if (g_v.current && (g_v.current->kind == PreviewContentKind::Visual || (g_v.spreadMode > 1 && g_v.pdfCards.size() > 1)) && InRectF(GetCanvasRectDip(hwnd), dx, dy)) {
+                        g_v.spreadClickedPage = (g_v.spreadMode > 1 && g_v.pdfCards.size() > 1) ? HitTestSpreadPageDip(dx, dy) : -1;
+                        g_v.clickedBlankStage = (g_v.spreadMode > 1 && g_v.pdfCards.size() > 1)
+                            ? (g_v.spreadClickedPage < 0)
+                            : (g_v.lastArtRectDip.right > g_v.lastArtRectDip.left && !InRectF(g_v.lastArtRectDip, dx, dy));
                         g_v.isPanning = true;
                         g_v.panStartPt = pt;
                         g_v.panStartX = g_v.panX;
@@ -4429,14 +5016,51 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
+            if (g_v.pdfMarqueePending) {
+                bool wasMarquee = g_v.pdfMarqueeActive;
+                bool additive = g_v.pdfMarqueeAdditive;
+                g_v.pdfMarqueePending = false;
+                g_v.pdfMarqueeActive = false;
+                g_v.pdfMarqueeAdditive = false;
+                g_v.pdfMarqueeBaseUids.clear();
+                ReleaseCapture();
+                if (!wasMarquee) {
+                    if (g_v.pdfCardsEditable && !g_v.pdfSelectedUids.empty() && !additive) {
+                        g_v.pdfSelectedUids.clear();
+                    } else {
+                        ToggleAllPagesOverviewMode();
+                    }
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (g_v.isPanning) {
                 g_v.isPanning = false;
                 ReleaseCapture();
                 POINT upPt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                 bool pureClick = (abs(upPt.x - g_v.panStartPt.x) < 5 && abs(upPt.y - g_v.panStartPt.y) < 5);
                 bool wasBlank = g_v.clickedBlankStage;
+                int spClicked = g_v.spreadClickedPage;
                 g_v.clickedBlankStage = false;
-                if (wasBlank && pureClick && g_v.current && g_v.current->kind == PreviewContentKind::Visual) {
+                g_v.spreadClickedPage = -1;
+                if (pureClick && g_v.spreadMode > 1 && g_v.pdfCards.size() > 1) {
+                    if (spClicked >= 0 && spClicked < static_cast<int>(g_v.pdfCards.size())) {
+                        g_v.spreadFocusVisible = true;
+                        if (spClicked != g_v.pdfSelectedCard) {
+                            SelectDeckCardAndLoad(spClicked);
+                        } else {
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        }
+                    } else if (wasBlank) {
+                        if (g_v.spreadFocusVisible) {
+                            g_v.spreadFocusVisible = false;
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        } else {
+                            ToggleAllPagesOverviewMode();
+                            EnsureSelectedOverviewCardVisible(hwnd);
+                        }
+                    }
+                } else if (wasBlank && pureClick && g_v.current && g_v.current->kind == PreviewContentKind::Visual) {
                     std::wstring ext = LowerExt(g_v.current->filePath);
                     int knownPages = std::max(static_cast<int>(g_v.pdfCards.size()),
                                               std::max(g_v.current->visual.pageCount, (ext == L".ai") ? g_v.aiKnownPageCount : 1));
@@ -4458,6 +5082,17 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     SelectDeckCardAndLoad(ci);
                 }
                 return 0;
+            }
+            if (g_v.spreadMode > 1 && g_v.pdfCards.size() > 1 && InRectF(GetCanvasRectDip(hwnd), dx, dy)) {
+                int spIdx = HitTestSpreadPageDip(dx, dy);
+                if (spIdx >= 0 && spIdx < static_cast<int>(g_v.pdfCards.size())) {
+                    g_v.spreadMode = 1;
+                    g_v.spreadFocusVisible = false;
+                    g_v.fitMode = true;
+                    g_v.panX = g_v.panY = 0.0;
+                    SelectDeckCardAndLoad(spIdx);
+                    return 0;
+                }
             }
             if (dy >= 44.0f && g_v.current && g_v.current->kind == PreviewContentKind::Visual && InRectF(GetCanvasRectDip(hwnd), dx, dy)) {
                 g_v.fitMode = !g_v.fitMode;
@@ -4501,6 +5136,9 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 bool modPageFlip = ((GetKeyState(VK_SHIFT) & 0x8000) != 0) || ((GetKeyState(VK_MENU) & 0x8000) != 0);
                 if (modPageFlip && (g_v.pdfCards.size() > 1 || g_v.current->visual.pageCount > 1)) {
                     SwitchPage(delta < 0 ? +1 : -1);
+                } else if (g_v.spreadMode == 3 && g_v.spreadMaxScrollY > 0.5f && g_v.fitMode && !ctrlDown) {
+                    g_v.spreadScrollY = std::max(0.0f, std::min(g_v.spreadMaxScrollY, g_v.spreadScrollY - (delta > 0 ? 110.0f : -110.0f)));
+                    InvalidateRect(hwnd, nullptr, FALSE);
                 } else {
                     ZoomAroundPoint(hwnd, (delta > 0) ? 1.18 : (1.0 / 1.18), dx, dy);
                 }

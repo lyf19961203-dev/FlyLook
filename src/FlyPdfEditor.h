@@ -1431,7 +1431,8 @@ static bool SaveMergedPdfLossless(const std::vector<PdfMergePageSpec> &pages,
                                   const std::wstring &dstPath,
                                   const std::wstring &pdfiumHintDir1,
                                   const std::wstring &pdfiumHintDir2,
-                                  std::wstring &outErr) {
+                                  std::wstring &outErr,
+                                  bool preferCleanPdfiumRebuild = false) {
     outErr.clear();
     if (pages.empty()) {
         outErr = L"至少需要保留 1 个页面才能保存 PDF。";
@@ -1447,7 +1448,7 @@ static bool SaveMergedPdfLossless(const std::vector<PdfMergePageSpec> &pages,
             break;
         }
     }
-    if (singleSource) {
+    if (singleSource && !preferCleanPdfiumRebuild) {
         std::vector<int> order, rots;
         order.reserve(pages.size());
         rots.reserve(pages.size());
@@ -1462,11 +1463,25 @@ static bool SaveMergedPdfLossless(const std::vector<PdfMergePageSpec> &pages,
         // Fall through to PDFium rebuild if incremental update encountered an unusual PDF structure
     }
 
-    // Multi-PDF lossless merge via Google PDFium (pdfium.dll)
+    // Multi-PDF lossless merge / clean AI->PDF export via Google PDFium (pdfium.dll)
     HMODULE hMod = GetModuleHandleW(L"pdfium.dll");
     if (!hMod && !pdfiumHintDir1.empty()) hMod = LoadLibraryW((pdfiumHintDir1 + L"\\pdfium.dll").c_str());
     if (!hMod && !pdfiumHintDir2.empty()) hMod = LoadLibraryW((pdfiumHintDir2 + L"\\pdfium.dll").c_str());
     if (!hMod) hMod = LoadLibraryW(L"pdfium.dll");
+    if (!hMod && singleSource && preferCleanPdfiumRebuild) {
+        // Offline fallback when pdfium.dll is not yet downloaded: zero-dependency ISO 32000-1 lossless copy
+        std::vector<int> order, rots;
+        order.reserve(pages.size());
+        rots.reserve(pages.size());
+        for (const auto &p : pages) {
+            order.push_back(p.pageIndex);
+            rots.push_back(p.rotateDelta);
+        }
+        std::wstring incErr;
+        if (SaveReorderedPdfLossless(firstSrc, dstPath, order, incErr, &rots)) {
+            return true;
+        }
+    }
     if (!hMod) {
         outErr = L"合并多个 PDF 需要内置独立矢量引擎（pdfium.dll）。\n请等待数秒待其自动下载完成后重试保存。";
         return false;

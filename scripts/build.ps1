@@ -6,8 +6,9 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "v1.9.2",
-    [string]$ZigPath = ""
+    [string]$Version = "",
+    [string]$ZigPath = "",
+    [switch]$Launch
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,6 +17,16 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $SrcDir   = Join-Path $RepoRoot "src"
 $BuildDir = Join-Path $RepoRoot "build"
 $DistDir  = Join-Path $RepoRoot "dist"
+
+if (-not $Version) {
+    $appSrc = Get-Content (Join-Path $SrcDir "FlyLookApp.cpp") -Raw -Encoding UTF8
+    if ($appSrc -match 'kAppVersion\s*=\s*L"(v[0-9]+\.[0-9]+\.[0-9]+[^"]*)"') {
+        $Version = $Matches[1]
+    } else {
+        throw "Could not auto-detect kAppVersion from src\FlyLookApp.cpp. Pass -Version explicitly."
+    }
+}
+Write-Host "[FlyLook] Version: $Version" -ForegroundColor Cyan
 
 function Resolve-ZigExe {
     param([string]$ExplicitPath)
@@ -49,6 +60,12 @@ if ($LASTEXITCODE -ne 0) { throw "Failed to compile FlyLookDll.rc" }
 
 & $Zig rc /nologo /c 65001 /i $SrcDir /fo $AppRes (Join-Path $SrcDir "FlyLookApp.rc")
 if ($LASTEXITCODE -ne 0) { throw "Failed to compile FlyLookApp.rc" }
+
+# Close running FlyLook.exe BEFORE linking FlyLook.dll so neither DLL nor EXE is locked!
+if (Get-Process FlyLook -ErrorAction SilentlyContinue) {
+    taskkill /F /IM FlyLook.exe 2>$null | Out-Null
+    Start-Sleep -Milliseconds 200
+}
 
 # 2. Build 64-bit native Shell Extension & HD Render Engine DLL (FlyLook.dll)
 $OutDll = Join-Path $BuildDir "FlyLook.dll"
@@ -107,3 +124,12 @@ Write-Host "Build succeeded!" -ForegroundColor Green
 Write-Host ("  FlyLook.dll : {0:N1} KB" -f ($dllInfo.Length / 1KB))
 Write-Host ("  FlyLook.exe : {0:N1} KB" -f ($exeInfo.Length / 1KB))
 Write-Host ("  Release ZIP : {0} ({1:N1} KB)" -f $zipInfo.FullName, ($zipInfo.Length / 1KB))
+
+if ($Launch) {
+    if (Get-Process FlyLook -ErrorAction SilentlyContinue) {
+        taskkill /F /IM FlyLook.exe 2>$null | Out-Null
+        Start-Sleep -Milliseconds 150
+    }
+    Start-Process $OutExe
+    Write-Host "  Launched    : $OutExe" -ForegroundColor Green
+}
