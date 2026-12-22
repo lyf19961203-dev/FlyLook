@@ -51,7 +51,7 @@
 
 ## Quick Start
 
-1. Download the latest `FlyLook-v1.9.5-win64.zip` from the [Official Download Page](https://lyf19961203-dev.github.io/FlyLook/) (Windows / Android / iOS / Web PWA) or [Releases](../../releases/latest) and extract it.
+1. Download the latest `FlyLook-v1.9.6-win64.zip` from the [Official Download Page](https://lyf19961203-dev.github.io/FlyLook/) (Windows / Android / iOS / Web PWA) or [Releases](../../releases/latest) and extract it.
 2. Double-click **`FlyLook.exe`** and click **Save & Apply** (no administrator privileges required).
 
 Headless CLI flags:

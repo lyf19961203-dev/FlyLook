@@ -1363,6 +1363,230 @@ static bool TryPatchUntaggedCmykPdfPage(const uint8_t *pdfBytes, size_t pdfLen,
     return true;
 }
 
+// Zero-disk-write whole-document (or single-page) untagged DeviceCMYK incremental patch builder.
+// Returns ONLY the ISO 32000-1 incremental tail bytes to be virtually concatenated after [0, pdfLen),
+// sharing a single /ICCBased object across all patched pages with zero temporary files!
+static bool TryBuildUntaggedCmykPdfPatchTail(const uint8_t *pdfBytes, size_t pdfLen,
+                                             int targetPageIndex,
+                                             std::string &outPatchTail) {
+    outPatchTail.clear();
+    if (!pdfBytes || pdfLen < 64 || pdfLen > 64u * 1024u * 1024u) return false;
+    if (memcmp(pdfBytes, "%PDF-", 5) != 0) return false;
+
+    PdfDocumentIndex idx;
+    idx.data.assign(pdfBytes, pdfBytes + pdfLen);
+
+    size_t tailSz = std::min<size_t>(pdfLen, 2048u);
+    std::string tail(reinterpret_cast<const char *>(pdfBytes + pdfLen - tailSz), tailSz);
+    size_t sxPos = tail.rfind("startxref");
+    if (sxPos == std::string::npos) return false;
+    unsigned long long startXrefOff = 0;
+    if (sscanf(tail.c_str() + sxPos + 9, "%llu", &startXrefOff) != 1 || startXrefOff >= pdfLen) return false;
+    idx.lastStartXref = startXrefOff;
+    if (!ParseXRefAt(idx, startXrefOff) || idx.rootObj <= 0) return false;
+
+    std::string rootDict;
+    if (!LoadObjectDict(idx, idx.rootObj, rootDict)) return false;
+    int pagesObjId = -1;
+    if (!ReadDictRef(rootDict, "/Pages", pagesObjId) || pagesObjId <= 0) return false;
+
+    std::vector<int> leafPages;
+    std::unordered_set<int> needsParentFix;
+    std::unordered_set<int> visited;
+    CollectLeafPages(idx, pagesObjId, pagesObjId, leafPages, needsParentFix, visited);
+    if (leafPages.empty()) return false;
+
+    std::vector<uint8_t> iccBytes;
+    bool hasIccProfile = LoadPreferredPrintCmykIcc(iccBytes);
+
+    int startPg = 0;
+    int endPg = static_cast<int>(leafPages.size()) - 1;
+    if (targetPageIndex >= 0) {
+        startPg = endPg = std::max(0, std::min(targetPageIndex, endPg));
+    } else if (endPg >= 128) {
+        endPg = 127; // Cap whole-doc scan to 128 pages to bound memory & latency
+    }
+
+    int nextObjId = std::max(idx.sizeVal, 1);
+    for (const auto &kv : idx.xref) nextObjId = std::max(nextObjId, kv.first + 1);
+
+    std::map<int, std::string> rewrittenStreams;
+    std::map<int, std::string> updatedResOrPageObjs;
+    bool anyUsesIcc = false;
+    int iccStmObj = -1, iccArrObj = -1;
+    size_t totalRewrittenBytes = 0;
+    static constexpr size_t kMaxTotalRewrittenBytes = 24u * 1024u * 1024u;
+
+    for (int pi = startPg; pi <= endPg; ++pi) {
+        if (totalRewrittenBytes >= kMaxTotalRewrittenBytes) break;
+        int pageObjId = leafPages[static_cast<size_t>(pi)];
+        std::string pageDict;
+        if (!LoadObjectDict(idx, pageObjId, pageDict)) continue;
+
+        std::vector<int> contentIds;
+        int singleContentId = -1;
+        if (ReadDictRef(pageDict, "/Contents", singleContentId) && singleContentId > 0) {
+            contentIds.push_back(singleContentId);
+        } else {
+            ReadDictRefArray(pageDict, "/Contents", contentIds);
+        }
+        if (contentIds.empty() || contentIds.size() > 16) continue;
+
+        bool pageUseIcc = hasIccProfile;
+        int resRefId = -1;
+        std::string resInlineDict;
+        size_t resValPos = 0, resDictEnd = 0;
+        bool hasInlineRes = false;
+        if (pageUseIcc) {
+            if (ReadDictRef(pageDict, "/Resources", resRefId) && resRefId > 0) {
+                if (!LoadObjectDict(idx, resRefId, resInlineDict)) pageUseIcc = false;
+            } else if (FindTopLevelKey(pageDict, "/Resources", resValPos) &&
+                       ExtractDictAt(pageDict.data(), pageDict.size(), resValPos, resInlineDict, resDictEnd)) {
+                hasInlineRes = true;
+            } else {
+                pageUseIcc = false;
+            }
+            if (pageUseIcc) {
+                size_t csPos = 0;
+                if (FindTopLevelKey(resInlineDict, "/ColorSpace", csPos) &&
+                    !(csPos + 1 < resInlineDict.size() && resInlineDict[csPos] == '<' && resInlineDict[csPos + 1] == '<')) {
+                    pageUseIcc = false;
+                }
+            }
+        }
+
+        bool pageHadRewrite = false;
+        for (int cid : contentIds) {
+            if (rewrittenStreams.count(cid) > 0) { pageHadRewrite = true; continue; }
+            auto it = idx.xref.find(cid);
+            if (it == idx.xref.end() || it->second.type != 1 || it->second.field2 >= idx.data.size()) continue;
+            std::string stmDict;
+            size_t stmDictEnd = 0;
+            if (!ExtractDictAt(reinterpret_cast<const char *>(idx.data.data()), idx.data.size(),
+                               static_cast<size_t>(it->second.field2), stmDict, stmDictEnd)) continue;
+            std::vector<uint8_t> rawBytes;
+            if (!ExtractObjectStreamBytes(idx, stmDictEnd, stmDict, rawBytes) || rawBytes.empty()) continue;
+            if (rawBytes.size() > 8u * 1024u * 1024u) continue;
+            std::string inText(reinterpret_cast<const char *>(rawBytes.data()), rawBytes.size());
+            std::string outText;
+            if (RewriteDeviceCmykContentStream(inText, pageUseIcc, outText)) {
+                totalRewrittenBytes += outText.size();
+                rewrittenStreams[cid] = std::move(outText);
+                pageHadRewrite = true;
+            }
+        }
+
+        if (pageHadRewrite && pageUseIcc) {
+            if (!anyUsesIcc) {
+                iccStmObj = nextObjId++;
+                iccArrObj = nextObjId++;
+                anyUsesIcc = true;
+            }
+            std::string newRes = InjectColorSpaceInResDict(resInlineDict, iccArrObj);
+            if (!newRes.empty()) {
+                if (hasInlineRes) {
+                    updatedResOrPageObjs[pageObjId] = pageDict.substr(0, resValPos) + newRes + pageDict.substr(resDictEnd);
+                } else {
+                    updatedResOrPageObjs[resRefId] = std::move(newRes);
+                }
+            }
+        }
+    }
+
+    if (rewrittenStreams.empty()) return false;
+
+    std::string patch = "\n";
+    std::map<int, uint64_t> updatedOffsets;
+    const uint64_t baseOff = static_cast<uint64_t>(idx.data.size());
+
+    if (anyUsesIcc) {
+        updatedOffsets[iccStmObj] = baseOff + patch.size();
+        char ihdr[96] = {};
+        _snprintf(ihdr, sizeof(ihdr) - 1, "%d 0 obj\n<</N 4/Length %zu>>\nstream\n", iccStmObj, iccBytes.size());
+        patch += ihdr;
+        patch.append(reinterpret_cast<const char *>(iccBytes.data()), iccBytes.size());
+        patch += "\nendstream\nendobj\n";
+
+        updatedOffsets[iccArrObj] = baseOff + patch.size();
+        char ahdr[96] = {};
+        _snprintf(ahdr, sizeof(ahdr) - 1, "%d 0 obj\n[/ICCBased %d 0 R]\nendobj\n", iccArrObj, iccStmObj);
+        patch += ahdr;
+
+        for (const auto &kv : updatedResOrPageObjs) {
+            updatedOffsets[kv.first] = baseOff + patch.size();
+            char ohdr[48] = {};
+            _snprintf(ohdr, sizeof(ohdr) - 1, "%d 0 obj\n", kv.first);
+            patch += ohdr;
+            patch += kv.second;
+            patch += "\nendobj\n";
+        }
+    }
+
+    for (const auto &kv : rewrittenStreams) {
+        updatedOffsets[kv.first] = baseOff + patch.size();
+        char chdr[96] = {};
+        _snprintf(chdr, sizeof(chdr) - 1, "%d 0 obj\n<</Length %zu>>\nstream\n", kv.first, kv.second.size());
+        patch += chdr;
+        patch += kv.second;
+        patch += "\nendstream\nendobj\n";
+    }
+
+    int maxObjId = nextObjId;
+    for (const auto &kv : updatedOffsets) maxObjId = std::max(maxObjId, kv.first + 1);
+    uint64_t newXrefOff = baseOff + patch.size();
+
+    if (!idx.usesXRefStream) {
+        patch += "xref\n";
+        for (const auto &kv : updatedOffsets) {
+            char line[64] = {};
+            _snprintf(line, sizeof(line) - 1, "%d 1\n%010llu 00000 n \n",
+                      kv.first, static_cast<unsigned long long>(kv.second));
+            patch += line;
+        }
+        char trBuf[256] = {};
+        _snprintf(trBuf, sizeof(trBuf) - 1,
+                  "trailer\n<< /Size %d /Root %d 0 R /Prev %llu >>\nstartxref\n%llu\n%%%%EOF\n",
+                  maxObjId, idx.rootObj,
+                  static_cast<unsigned long long>(idx.lastStartXref),
+                  static_cast<unsigned long long>(newXrefOff));
+        patch += trBuf;
+    } else {
+        int xrefObjId = maxObjId;
+        updatedOffsets[xrefObjId] = newXrefOff;
+        int newSize = xrefObjId + 1;
+        std::string indexStr;
+        std::vector<uint8_t> xbin;
+        for (const auto &kv : updatedOffsets) {
+            char ib[32] = {};
+            _snprintf(ib, sizeof(ib) - 1, " %d 1", kv.first);
+            indexStr += ib;
+            uint32_t off32 = static_cast<uint32_t>(kv.second);
+            xbin.push_back(1);
+            xbin.push_back(static_cast<uint8_t>((off32 >> 24) & 0xFFu));
+            xbin.push_back(static_cast<uint8_t>((off32 >> 16) & 0xFFu));
+            xbin.push_back(static_cast<uint8_t>((off32 >> 8) & 0xFFu));
+            xbin.push_back(static_cast<uint8_t>(off32 & 0xFFu));
+            xbin.push_back(0);
+            xbin.push_back(0);
+        }
+        char xhdr[320] = {};
+        _snprintf(xhdr, sizeof(xhdr) - 1,
+                  "%d 0 obj\n<< /Type /XRef /Size %d /Root %d 0 R /Prev %llu /W [1 4 2] /Index [%s ] /Length %zu >>\nstream\n",
+                  xrefObjId, newSize, idx.rootObj,
+                  static_cast<unsigned long long>(idx.lastStartXref),
+                  indexStr.c_str(), xbin.size());
+        patch += xhdr;
+        patch.append(reinterpret_cast<const char *>(xbin.data()), xbin.size());
+        char xend[128] = {};
+        _snprintf(xend, sizeof(xend) - 1, "\nendstream\nendobj\nstartxref\n%llu\n%%%%EOF\n",
+                  static_cast<unsigned long long>(newXrefOff));
+        patch += xend;
+    }
+
+    outPatchTail = std::move(patch);
+    return true;
+}
+
 // ============================================================================
 // Lossless Multi-PDF Merge, Interleaved Reorder, Rotate & Delete (via PDFium)
 // Uses Chrome/Acrobat-grade FPDF_ImportPagesByIndex + FPDF_SaveAsCopy so fonts,

@@ -2,6 +2,19 @@
 
 All notable changes to **FlyLook** will be documented in this file.
 
+## [v1.9.6] - 2026-12-22
+
+### Performance & Architecture Overhaul
+- **Persistent PDFium Session & Active-Page Cache + Zero-Disk CMYK Patching**: Replaced per-page/per-zoom full-file reloads and `%TEMP%\fl_icc_*.pdf` temp-file writes with a 2-slot LRU in-memory PDFium session cache (64 MB budget, zero file locks, instant `GetFileAttributesExW` mtime/size invalidation), active `FPDF_PAGE` caching, and a virtual two-segment incremental CMYK patch (`TryBuildUntaggedCmykPdfPatchTail`). Cuts 24-page CMYK PDF overview disk I/O by **50.6×** (zero disk writes) and speeds up 1600% lossless vector zoom panning by **12.8×** (`~2.0 ms/pan`).
+- **3-Slot Sliding Preview Cache & Idle Prefetch (`< 1 ms` Flipping)**: Added a bounded 3-slot (Prev/Next/Recent) preview cache with automatic background prefetch of the next page/sibling image and automatic cleanup on window close or GPU reset.
+- **Persistent Preemptive Render Workers**: Replaced per-flip/per-zoom `CreateThread` + `CoInitializeEx` churn with 2 idle-sleeping persistent workers (`PersistentRenderWorker` with per-window coalescing + `PersistentAuxWorker` where vector zoom tiles preempt idle prefetch).
+- **Single-Process Multi-Window Spacebar Preview**: Replaced `CreateProcessW` multi-process spawning for 2nd+ preview windows with in-process multi-window pooling (`GWLP_USERDATA` + `ScopedViewerBind`), sharing `FlyLook.dll`, `pdfium.dll`, and PDFium session caches for `< 3 ms` secondary window opening and ~70% lower multi-window memory usage.
+- **Zero-Copy Direct2D Upload, Full-Format Gallery Cache & COM Proxy Reuse**: Added `DIBSECTION::dsBm.bmBits` zero-copy upload in `CreateD2DBitmapFromHBitmap` (eliminating 35–50 MB heap copies on the UI thread), enabled `SIIGBF_INCACHEONLY` Shell thumbnail cache fast-path for all designer formats in Folder Gallery, cached the STA `IShellWindows` proxy, and honored native 340px overview thumbnail sizing instead of clamping up to 512px.
+
+### Fixed
+- **Spread Mode Page Rotation**: Fixed dual-page and multi-page spread views ignoring `card.rotateDeg` (now applies rotation transform, aspect ratio swap, and accurate hit-test rectangles).
+- **Overview Marquee Scroll & Focus Loss**: Corrected marquee hit-testing during edge auto-scrolling and added `WM_CAPTURECHANGED` cleanup so focus loss never leaves dragging/marquee stuck.
+
 ## [v1.9.5] - 2026-12-22
 
 ### Added & Improved

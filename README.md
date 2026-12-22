@@ -60,7 +60,7 @@ Windows 10/11 资源管理器默认无法预览 `.ai`、`.psd`、`.eps`、`.cdr`
 
 ### 方式一：直接下载发布版（推荐）
 
-1. 打开 **[官方下载主页（国内直连，含 Windows / Android / iOS / 网页版）](https://lyf19961203-dev.github.io/FlyLook/)** 或前往 [GitHub Releases](../../releases/latest) 下载最新 `FlyLook-v1.9.5-win64.zip` 并解压。
+1. 打开 **[官方下载主页（国内直连，含 Windows / Android / iOS / 网页版）](https://lyf19961203-dev.github.io/FlyLook/)** 或前往 [GitHub Releases](../../releases/latest) 下载最新 `FlyLook-v1.9.6-win64.zip` 并解压。
 2. 双击运行 **`FlyLook.exe`**，点击 **「保存并应用设置 / 一键生效」** 即可启用；之后新版本直接在软件内点击 **「检查更新 → 一键热升级」** 即可在线更新！
 3. 点击 **「设为默认看图」** 可一键将常见图片双击关联至 FlyLook，支持多窗口同时开启预览与对比。
 

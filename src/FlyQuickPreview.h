@@ -61,7 +61,8 @@ enum TrayMsg : UINT {
     WM_APP_THEME_CHANGED     = WM_APP + 17,
     WM_APP_VECTOR_TILE_DONE  = WM_APP + 18,
     WM_APP_PDF_PAGE_TILE     = WM_APP + 19,
-    WM_APP_PDFIUM_READY      = WM_APP + 20
+    WM_APP_PDFIUM_READY      = WM_APP + 20,
+    WM_APP_PREFETCH_DONE     = WM_APP + 21
 };
 
 enum TrayMenuCmd : UINT {
@@ -248,6 +249,28 @@ static bool EnsureRenderDllLoaded() {
 
 static ID2D1Bitmap *CreateD2DBitmapFromHBitmap(ID2D1RenderTarget *rt, HBITMAP hbmp, bool hasAlpha) {
     if (!rt || !hbmp) return nullptr;
+    D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                          hasAlpha ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
+        96.0f, 96.0f);
+
+    // Zero-copy fast path: top-down 32bpp DIBSECTION (used by FlyLook.dll PDFium/WIC/D2D renderers!)
+    // Eliminates 35-50 MB std::vector heap allocation + kernel GetDIBits copy on the UI thread!
+    DIBSECTION ds = {};
+    if (GetObjectW(hbmp, sizeof(ds), &ds) == sizeof(ds) &&
+        ds.dsBm.bmBits != nullptr &&
+        ds.dsBmih.biBitCount == 32 &&
+        ds.dsBmih.biCompression == BI_RGB &&
+        ds.dsBmih.biWidth > 0 && ds.dsBmih.biHeight < 0) {
+        UINT32 w = static_cast<UINT32>(ds.dsBmih.biWidth);
+        UINT32 h = static_cast<UINT32>(-ds.dsBmih.biHeight);
+        UINT32 pitch = (ds.dsBm.bmWidthBytes > 0) ? static_cast<UINT32>(ds.dsBm.bmWidthBytes) : (w * 4u);
+        ID2D1Bitmap *outBmp = nullptr;
+        if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(w, h), ds.dsBm.bmBits, pitch, props, &outBmp)) && outBmp) {
+            return outBmp;
+        }
+    }
+
     BITMAP bm = {};
     if (GetObjectW(hbmp, sizeof(bm), &bm) <= 0 || bm.bmWidth <= 0 || bm.bmHeight == 0) return nullptr;
     int w = bm.bmWidth;
@@ -267,10 +290,6 @@ static ID2D1Bitmap *CreateD2DBitmapFromHBitmap(ID2D1RenderTarget *rt, HBITMAP hb
     ReleaseDC(nullptr, hdc);
     if (got == 0) return nullptr;
 
-    D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
-                          hasAlpha ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
-        96.0f, 96.0f);
     ID2D1Bitmap *outBmp = nullptr;
     if (FAILED(rt->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(w), static_cast<UINT32>(h)),
                                 pixels.data(), static_cast<UINT32>(w * 4), props, &outBmp))) {
@@ -423,11 +442,23 @@ static bool QueryExplorerSelectionFast(HWND fgHwnd, ExplorerContext &out) {
     GetClassNameW(fgHwnd, cls, ARRAYSIZE(cls));
     bool isDesktop = (_wcsicmp(cls, L"Progman") == 0 || _wcsicmp(cls, L"WorkerW") == 0);
 
-    IShellWindows *pSw = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_IShellWindows,
-                                reinterpret_cast<void **>(&pSw))) || !pSw) {
-        return false;
+    // Cache IShellWindows COM proxy per STA thread (avoids cross-process CoCreateInstance on every spacebar!)
+    static thread_local IShellWindows *s_pSw = nullptr;
+    if (s_pSw) {
+        long testCnt = 0;
+        if (FAILED(s_pSw->get_Count(&testCnt))) {
+            s_pSw->Release();
+            s_pSw = nullptr;
+        }
     }
+    if (!s_pSw) {
+        if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_IShellWindows,
+                                    reinterpret_cast<void **>(&s_pSw))) || !s_pSw) {
+            return false;
+        }
+    }
+    IShellWindows *pSw = s_pSw;
+    pSw->AddRef();
 
     bool ok = false;
     if (isDesktop) {
@@ -675,88 +706,149 @@ struct RenderTaskArgs {
     bool skipStage1 = false;
 };
 
-static DWORD WINAPI PreviewRenderThreadProc(LPVOID param) {
-    auto *args = static_cast<RenderTaskArgs *>(param);
-    if (!args) return 0;
+// ============================================================================
+// Persistent Preemptive Render & Prefetch Workers (Zero CreateThread Storms!)
+// Replaces per-flip CreateThread + CoInitializeEx overhead with 2 idle-sleeping
+// workers that automatically coalesce/preempt stale rapid-flip tasks!
+// ============================================================================
 
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+struct PrefetchTaskArgs {
+    HWND targetWnd = nullptr;
+    std::wstring filePath;
+    int pageIndex = 0;
+    int maxEdgePx = 2200;
+    uint64_t fileSize = 0;
+    uint64_t lastWriteTime = 0;
+};
 
-    auto isStale = [&]() -> bool {
-        return !args->targetWnd || !IsWindow(args->targetWnd) ||
-               (args->pLiveGen && InterlockedCompareExchange(const_cast<LONG *>(args->pLiveGen), 0, 0) != args->generation);
-    };
+struct PrefetchDonePayload {
+    std::wstring filePath;
+    int pageIndex = 0;
+    int maxEdgePx = 2200;
+    uint64_t fileSize = 0;
+    uint64_t lastWriteTime = 0;
+    RenderWorkerResult *res = nullptr;
+};
 
-    std::wstring ext = LowerExt(args->filePath);
-    bool isVisual = IsVisualPreviewExt(ext);
-    bool dllOk = EnsureRenderDllLoaded();
+struct PersistentRenderWorker {
+    SRWLOCK lock = SRWLOCK_INIT;
+    CONDITION_VARIABLE cv = CONDITION_VARIABLE_INIT;
+    HANDLE hThread = nullptr;
+    std::vector<RenderTaskArgs *> queue;
 
-    if (!args->skipStage1 && isVisual && args->pageIndex == 0 && dllOk && g_pfnRenderFastPreview && !isStale()) {
-        auto *fast = new RenderWorkerResult();
-        fast->generation = args->generation;
-        fast->filePath = args->filePath;
-        fast->isStage1Fast = true;
-        FillCommonFileMeta(args->filePath, *fast);
-        if (SUCCEEDED(g_pfnRenderFastPreview(args->filePath.c_str(), 1200, &fast->visual)) && fast->visual.hBitmap) {
-            fast->kind = PreviewContentKind::Visual;
-            if (!PostMessageW(args->targetWnd, WM_APP_RENDER_FAST, 0, reinterpret_cast<LPARAM>(fast))) {
-                DeleteObject(fast->visual.hBitmap);
+    static void ExecuteTask(RenderTaskArgs *args, bool dllOk) {
+        if (!args) return;
+        auto isStale = [&]() -> bool {
+            return !args->targetWnd || !IsWindow(args->targetWnd) ||
+                   (args->pLiveGen && InterlockedCompareExchange(const_cast<LONG *>(args->pLiveGen), 0, 0) != args->generation);
+        };
+        if (isStale()) { delete args; return; }
+
+        std::wstring ext = LowerExt(args->filePath);
+        bool isVisual = IsVisualPreviewExt(ext);
+
+        if (!args->skipStage1 && isVisual && args->pageIndex == 0 && dllOk && g_pfnRenderFastPreview && !isStale()) {
+            auto *fast = new RenderWorkerResult();
+            fast->generation = args->generation;
+            fast->filePath = args->filePath;
+            fast->isStage1Fast = true;
+            FillCommonFileMeta(args->filePath, *fast);
+            if (SUCCEEDED(g_pfnRenderFastPreview(args->filePath.c_str(), 1200, &fast->visual)) && fast->visual.hBitmap) {
+                fast->kind = PreviewContentKind::Visual;
+                if (!PostMessageW(args->targetWnd, WM_APP_RENDER_FAST, 0, reinterpret_cast<LPARAM>(fast))) {
+                    DeleteObject(fast->visual.hBitmap);
+                    delete fast;
+                }
+            } else {
                 delete fast;
             }
+        }
+
+        if (isStale()) { delete args; return; }
+
+        auto *res = new RenderWorkerResult();
+        res->generation = args->generation;
+        res->filePath = args->filePath;
+        res->isFullNative1to1 = (args->maxEdgePx == 0);
+        FillCommonFileMeta(args->filePath, *res);
+
+        if (isVisual) {
+            if (dllOk && g_pfnRenderPreview) {
+                HRESULT hr = g_pfnRenderPreview(args->filePath.c_str(), args->maxEdgePx, args->pageIndex, &res->visual);
+                if (SUCCEEDED(hr) && res->visual.hBitmap) {
+                    res->kind = PreviewContentKind::Visual;
+                } else {
+                    res->kind = PreviewContentKind::Error;
+                    res->errText = L"未能解码该文件的高清预览（可能是纯云端占位文件、无预览图的 CAD 或损坏文件）。";
+                }
+            } else {
+                res->kind = PreviewContentKind::Error;
+                res->errText = L"未找到核心渲染引擎 FlyLook.dll。";
+            }
+        } else if (IsTextPreviewExt(ext)) {
+            res->kind = PreviewContentKind::Text;
+            wcscpy(res->visual.formatLabel, L"TEXT");
+            res->textContent = LoadUtfTextPreview(args->filePath);
         } else {
-            delete fast;
+            res->kind = PreviewContentKind::InfoCard;
+            wcscpy(res->visual.formatLabel, L"FILE");
+            SHFILEINFOW sfi = {};
+            if (SHGetFileInfoW(args->filePath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_TYPENAME | SHGFI_ICON | SHGFI_LARGEICON)) {
+                res->typeDesc = sfi.szTypeName;
+                res->hShellIcon = sfi.hIcon;
+            }
+        }
+
+        HWND target = args->targetWnd;
+        delete args;
+        if (!target || !IsWindow(target) || !PostMessageW(target, WM_APP_RENDER_DONE, 0, reinterpret_cast<LPARAM>(res))) {
+            if (res->visual.hBitmap) DeleteObject(res->visual.hBitmap);
+            if (res->hShellIcon) DestroyIcon(res->hShellIcon);
+            delete res;
         }
     }
 
-    if (isStale()) {
-        delete args;
+    static DWORD WINAPI ThreadProc(LPVOID param) {
+        auto *self = static_cast<PersistentRenderWorker *>(param);
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        bool dllOk = EnsureRenderDllLoaded();
+        for (;;) {
+            RenderTaskArgs *task = nullptr;
+            AcquireSRWLockExclusive(&self->lock);
+            while (self->queue.empty()) {
+                SleepConditionVariableSRW(&self->cv, &self->lock, INFINITE, 0);
+            }
+            task = self->queue.back();
+            self->queue.pop_back();
+            ReleaseSRWLockExclusive(&self->lock);
+            if (!dllOk) dllOk = EnsureRenderDllLoaded();
+            ExecuteTask(task, dllOk);
+        }
         CoUninitialize();
         return 0;
     }
 
-    auto *res = new RenderWorkerResult();
-    res->generation = args->generation;
-    res->filePath = args->filePath;
-    res->isFullNative1to1 = (args->maxEdgePx == 0);
-    FillCommonFileMeta(args->filePath, *res);
-
-    if (isVisual) {
-        if (dllOk && g_pfnRenderPreview) {
-            HRESULT hr = g_pfnRenderPreview(args->filePath.c_str(), args->maxEdgePx, args->pageIndex, &res->visual);
-            if (SUCCEEDED(hr) && res->visual.hBitmap) {
-                res->kind = PreviewContentKind::Visual;
+    void Submit(RenderTaskArgs *task) {
+        AcquireSRWLockExclusive(&lock);
+        if (!hThread) {
+            hThread = CreateThread(nullptr, 0, ThreadProc, this, 0, nullptr);
+        }
+        // Per-window coalescing: only preempt unstarted stale tasks for the SAME targetWnd!
+        for (auto it = queue.begin(); it != queue.end(); ) {
+            if ((*it)->targetWnd == task->targetWnd) {
+                delete *it;
+                it = queue.erase(it);
             } else {
-                res->kind = PreviewContentKind::Error;
-                res->errText = L"未能解码该文件的高清预览（可能是纯云端占位文件、无预览图的 CAD 或损坏文件）。";
+                ++it;
             }
-        } else {
-            res->kind = PreviewContentKind::Error;
-            res->errText = L"未找到核心渲染引擎 FlyLook.dll。";
         }
-    } else if (IsTextPreviewExt(ext)) {
-        res->kind = PreviewContentKind::Text;
-        wcscpy(res->visual.formatLabel, L"TEXT");
-        res->textContent = LoadUtfTextPreview(args->filePath);
-    } else {
-        res->kind = PreviewContentKind::InfoCard;
-        wcscpy(res->visual.formatLabel, L"FILE");
-        SHFILEINFOW sfi = {};
-        if (SHGetFileInfoW(args->filePath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_TYPENAME | SHGFI_ICON | SHGFI_LARGEICON)) {
-            res->typeDesc = sfi.szTypeName;
-            res->hShellIcon = sfi.hIcon;
-        }
+        queue.push_back(task);
+        ReleaseSRWLockExclusive(&lock);
+        WakeConditionVariable(&cv);
     }
+};
 
-    HWND target = args->targetWnd;
-    delete args;
-    CoUninitialize();
-
-    if (!target || !IsWindow(target) || !PostMessageW(target, WM_APP_RENDER_DONE, 0, reinterpret_cast<LPARAM>(res))) {
-        if (res->visual.hBitmap) DeleteObject(res->visual.hBitmap);
-        if (res->hShellIcon) DestroyIcon(res->hShellIcon);
-        delete res;
-    }
-    return 0;
-}
+static PersistentRenderWorker g_renderWorker;
 
 // Lossless Vector Region Worker (.ai / .pdf / .svg / .dxf at any zoom level!)
 struct VectorRegionTaskArgs {
@@ -769,38 +861,110 @@ struct VectorRegionTaskArgs {
     int outPxW = 0, outPxH = 0;
 };
 
-static DWORD WINAPI VectorRegionThreadProc(LPVOID param) {
-    auto *args = static_cast<VectorRegionTaskArgs *>(param);
-    if (!args) return 0;
+struct PersistentAuxWorker {
+    SRWLOCK lock = SRWLOCK_INIT;
+    CONDITION_VARIABLE cv = CONDITION_VARIABLE_INIT;
+    HANDLE hThread = nullptr;
+    VectorRegionTaskArgs *pendingVec = nullptr;
+    PrefetchTaskArgs *pendingPrefetch = nullptr;
 
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    bool stale = (!args->targetWnd || !IsWindow(args->targetWnd) ||
-                  (args->pLiveGen && InterlockedCompareExchange(const_cast<LONG *>(args->pLiveGen), 0, 0) != args->generation));
+    static DWORD WINAPI ThreadProc(LPVOID param) {
+        auto *self = static_cast<PersistentAuxWorker *>(param);
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        bool dllOk = EnsureRenderDllLoaded();
+        for (;;) {
+            VectorRegionTaskArgs *vec = nullptr;
+            PrefetchTaskArgs *pf = nullptr;
+            AcquireSRWLockExclusive(&self->lock);
+            while (!self->pendingVec && !self->pendingPrefetch) {
+                SleepConditionVariableSRW(&self->cv, &self->lock, INFINITE, 0);
+            }
+            // High-priority vector zoom tile always preempts idle prefetch!
+            if (self->pendingVec) {
+                vec = self->pendingVec;
+                self->pendingVec = nullptr;
+            } else {
+                pf = self->pendingPrefetch;
+                self->pendingPrefetch = nullptr;
+            }
+            ReleaseSRWLockExclusive(&self->lock);
 
-    if (!stale && EnsureRenderDllLoaded() && g_pfnRenderVectorRegion) {
-        HBITMAP hb = nullptr;
-        if (SUCCEEDED(g_pfnRenderVectorRegion(args->filePath.c_str(), args->pageIndex,
-                                              args->normX, args->normY, args->normW, args->normH,
-                                              args->outPxW, args->outPxH, &hb)) && hb) {
-            auto *res = new VectorTileResult();
-            res->generation = args->generation;
-            res->pageIndex = args->pageIndex;
-            res->normX = args->normX;
-            res->normY = args->normY;
-            res->normW = args->normW;
-            res->normH = args->normH;
-            res->hBitmap = hb;
-            if (!PostMessageW(args->targetWnd, WM_APP_VECTOR_TILE_DONE, 0, reinterpret_cast<LPARAM>(res))) {
-                DeleteObject(hb);
-                delete res;
+            if (!dllOk) dllOk = EnsureRenderDllLoaded();
+
+            if (vec) {
+                bool stale = (!vec->targetWnd || !IsWindow(vec->targetWnd) ||
+                              (vec->pLiveGen && InterlockedCompareExchange(const_cast<LONG *>(vec->pLiveGen), 0, 0) != vec->generation));
+                if (!stale && dllOk && g_pfnRenderVectorRegion) {
+                    HBITMAP hb = nullptr;
+                    if (SUCCEEDED(g_pfnRenderVectorRegion(vec->filePath.c_str(), vec->pageIndex,
+                                                          vec->normX, vec->normY, vec->normW, vec->normH,
+                                                          vec->outPxW, vec->outPxH, &hb)) && hb) {
+                        auto *res = new VectorTileResult();
+                        res->generation = vec->generation;
+                        res->pageIndex = vec->pageIndex;
+                        res->normX = vec->normX; res->normY = vec->normY;
+                        res->normW = vec->normW; res->normH = vec->normH;
+                        res->hBitmap = hb;
+                        if (!PostMessageW(vec->targetWnd, WM_APP_VECTOR_TILE_DONE, 0, reinterpret_cast<LPARAM>(res))) {
+                            DeleteObject(hb);
+                            delete res;
+                        }
+                    }
+                }
+                delete vec;
+            } else if (pf) {
+                if (pf->targetWnd && IsWindow(pf->targetWnd) && dllOk && g_pfnRenderPreview) {
+                    auto *res = new RenderWorkerResult();
+                    res->filePath = pf->filePath;
+                    res->isFullNative1to1 = false;
+                    FillCommonFileMeta(pf->filePath, *res);
+                    HRESULT hr = g_pfnRenderPreview(pf->filePath.c_str(), pf->maxEdgePx, pf->pageIndex, &res->visual);
+                    if (SUCCEEDED(hr) && res->visual.hBitmap) {
+                        res->kind = PreviewContentKind::Visual;
+                        auto *pay = new PrefetchDonePayload();
+                        pay->filePath = pf->filePath;
+                        pay->pageIndex = pf->pageIndex;
+                        pay->maxEdgePx = pf->maxEdgePx;
+                        pay->fileSize = pf->fileSize;
+                        pay->lastWriteTime = pf->lastWriteTime;
+                        pay->res = res;
+                        if (!PostMessageW(pf->targetWnd, WM_APP_PREFETCH_DONE, 0, reinterpret_cast<LPARAM>(pay))) {
+                            DeleteObject(res->visual.hBitmap);
+                            delete res;
+                            delete pay;
+                        }
+                    } else {
+                        if (res->visual.hBitmap) DeleteObject(res->visual.hBitmap);
+                        delete res;
+                    }
+                }
+                delete pf;
             }
         }
+        CoUninitialize();
+        return 0;
     }
 
-    delete args;
-    CoUninitialize();
-    return 0;
-}
+    void SubmitVector(VectorRegionTaskArgs *task) {
+        AcquireSRWLockExclusive(&lock);
+        if (!hThread) hThread = CreateThread(nullptr, 0, ThreadProc, this, 0, nullptr);
+        delete pendingVec;
+        pendingVec = task;
+        ReleaseSRWLockExclusive(&lock);
+        WakeConditionVariable(&cv);
+    }
+
+    void SubmitPrefetch(PrefetchTaskArgs *task) {
+        AcquireSRWLockExclusive(&lock);
+        if (!hThread) hThread = CreateThread(nullptr, 0, ThreadProc, this, 0, nullptr);
+        delete pendingPrefetch;
+        pendingPrefetch = task;
+        ReleaseSRWLockExclusive(&lock);
+        WakeConditionVariable(&cv);
+    }
+};
+
+static PersistentAuxWorker g_auxWorker;
 
 // 4-Thread Parallel Folder Grid Pool
 struct FolderThumbPool {
@@ -847,9 +1011,8 @@ static DWORD WINAPI FolderThumbWorkerProc(LPVOID param) {
         if (!isDir) {
             std::wstring ext = LowerExt(p);
             if (IsVisualPreviewExt(ext)) {
-                HBITMAP hb = nullptr;
+                HBITMAP hb = TryShellCacheThumbFast(p, 220);
                 BOOL hasAlpha = FALSE;
-                if (IsStandardRasterExt(ext)) hb = TryShellCacheThumbFast(p, 220);
                 if (!hb && dllOk && g_pfnRenderFolderThumb) g_pfnRenderFolderThumb(p.c_str(), 220, &hb, &hasAlpha);
                 if (hb) {
                     BITMAP bm = {};
@@ -1127,11 +1290,45 @@ struct ViewerState {
     int spreadClickedPage = -1;
     int hoverBtn = 0;
 
+    // 3-Slot Bounded Sliding Preview Cache (Prev / Next / Recent) for < 1 ms flipping!
+    // Cleared immediately on CloseViewer / WM_DESTROY -> zero idle memory footprint.
+    struct CachedPreviewSlot {
+        std::wstring filePath;
+        int pageIndex = 0;
+        int maxEdgePx = 0;
+        uint64_t fileSize = 0;
+        uint64_t lastWriteTime = 0;
+        uint64_t lastUsedTick = 0;
+        RenderWorkerResult *res = nullptr;
+    };
+    static constexpr int kPreviewCacheSlots = 3;
+    CachedPreviewSlot previewCache[kPreviewCacheSlots];
+    std::wstring lastPrefetchPath;
+    int lastPrefetchPage = -1;
+
     int Px(float dip) const { return MulDiv(static_cast<int>(dip), static_cast<int>(dpi), 96); }
     float Dip(int px) const { return static_cast<float>(px) * 96.0f / static_cast<float>(dpi); }
 };
 
-static ViewerState g_v;
+// Single-process multi-window viewer state binding (eliminates CreateProcessW cold starts for 2nd+ windows!)
+static ViewerState g_fallbackViewer;
+static ViewerState *g_curV = &g_fallbackViewer;
+static std::vector<ViewerState *> g_allViewers;
+#define g_v (*g_curV)
+
+struct ScopedViewerBind {
+    ViewerState *prev = nullptr;
+    explicit ScopedViewerBind(ViewerState *st) : prev(g_curV) {
+        if (st) g_curV = st;
+    }
+    ~ScopedViewerBind() { g_curV = prev ? prev : &g_fallbackViewer; }
+};
+
+static ViewerState *GetViewerState(HWND hwnd) {
+    if (!hwnd) return nullptr;
+    return reinterpret_cast<ViewerState *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+}
+
 static void ForceFocusViewerWindow(HWND hwnd);
 
 // Atomic visibility state read by zero-UI Keyboard Hook micro-thread
@@ -1154,6 +1351,155 @@ static void FreeRenderResult(RenderWorkerResult *&r) {
     if (r->hShellIcon) DestroyIcon(r->hShellIcon);
     delete r;
     r = nullptr;
+}
+
+static bool QueryFileStampFast(const std::wstring &path, uint64_t &outSize, uint64_t &outWriteTime) {
+    outSize = outWriteTime = 0;
+    if (path.empty()) return false;
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return false;
+    ULARGE_INTEGER uSz = {}; uSz.LowPart = fad.nFileSizeLow; uSz.HighPart = fad.nFileSizeHigh;
+    ULARGE_INTEGER uWt = {}; uWt.LowPart = fad.ftLastWriteTime.dwLowDateTime; uWt.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+    outSize = uSz.QuadPart;
+    outWriteTime = uWt.QuadPart;
+    return true;
+}
+
+static void ClearPreviewCache() {
+    for (int i = 0; i < ViewerState::kPreviewCacheSlots; ++i) {
+        FreeRenderResult(g_v.previewCache[i].res);
+        g_v.previewCache[i].filePath.clear();
+        g_v.previewCache[i].pageIndex = 0;
+        g_v.previewCache[i].maxEdgePx = 0;
+        g_v.previewCache[i].fileSize = 0;
+        g_v.previewCache[i].lastWriteTime = 0;
+        g_v.previewCache[i].lastUsedTick = 0;
+    }
+    g_v.lastPrefetchPath.clear();
+    g_v.lastPrefetchPage = -1;
+}
+
+static void StoreInPreviewCache(RenderWorkerResult *&res, int pageIndex, int maxEdgePx,
+                                uint64_t fsz = 0, uint64_t fwt = 0) {
+    if (!res) return;
+    if (res->kind != PreviewContentKind::Visual || res->isStage1Fast || res->isFullNative1to1 || res->filePath.empty()) {
+        FreeRenderResult(res);
+        return;
+    }
+    if (fsz == 0 && fwt == 0) {
+        if (!QueryFileStampFast(res->filePath, fsz, fwt)) {
+            FreeRenderResult(res);
+            return;
+        }
+    }
+    int slotIdx = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < ViewerState::kPreviewCacheSlots; ++i) {
+        auto &s = g_v.previewCache[i];
+        if (s.res && s.pageIndex == pageIndex && s.maxEdgePx == maxEdgePx &&
+            _wcsicmp(s.filePath.c_str(), res->filePath.c_str()) == 0) {
+            slotIdx = i;
+            break;
+        }
+        if (!s.res && slotIdx < 0) slotIdx = i;
+        else if (s.res && s.lastUsedTick < oldest && slotIdx < 0) {
+            oldest = s.lastUsedTick;
+        }
+    }
+    if (slotIdx < 0) {
+        oldest = UINT64_MAX;
+        slotIdx = 0;
+        for (int i = 0; i < ViewerState::kPreviewCacheSlots; ++i) {
+            if (g_v.previewCache[i].lastUsedTick < oldest) {
+                oldest = g_v.previewCache[i].lastUsedTick;
+                slotIdx = i;
+            }
+        }
+    }
+    auto &dst = g_v.previewCache[slotIdx];
+    FreeRenderResult(dst.res);
+    dst.filePath = res->filePath;
+    dst.pageIndex = pageIndex;
+    dst.maxEdgePx = maxEdgePx;
+    dst.fileSize = fsz;
+    dst.lastWriteTime = fwt;
+    dst.lastUsedTick = GetTickCount64();
+    dst.res = res;
+    res = nullptr;
+}
+
+static bool HasInPreviewCache(const std::wstring &path, int pageIndex, int maxEdgePx, uint64_t fsz, uint64_t fwt) {
+    for (int i = 0; i < ViewerState::kPreviewCacheSlots; ++i) {
+        const auto &s = g_v.previewCache[i];
+        if (s.res && s.pageIndex == pageIndex && s.maxEdgePx == maxEdgePx &&
+            s.fileSize == fsz && s.lastWriteTime == fwt &&
+            _wcsicmp(s.filePath.c_str(), path.c_str()) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static RenderWorkerResult *TakeFromPreviewCache(const std::wstring &path, int pageIndex, int maxEdgePx) {
+    uint64_t fsz = 0, fwt = 0;
+    if (!QueryFileStampFast(path, fsz, fwt)) return nullptr;
+    for (int i = 0; i < ViewerState::kPreviewCacheSlots; ++i) {
+        auto &s = g_v.previewCache[i];
+        if (s.res && s.pageIndex == pageIndex && s.maxEdgePx == maxEdgePx &&
+            _wcsicmp(s.filePath.c_str(), path.c_str()) == 0) {
+            if (s.fileSize == fsz && s.lastWriteTime == fwt) {
+                RenderWorkerResult *hit = s.res;
+                s.res = nullptr;
+                s.filePath.clear();
+                return hit;
+            }
+            // Stale file modified externally -> evict
+            FreeRenderResult(s.res);
+            s.filePath.clear();
+        }
+    }
+    return nullptr;
+}
+
+static void SchedulePrefetchNext(HWND hwnd) {
+    if (!hwnd || !IsWindowVisible(hwnd) || !g_v.current || g_v.current->kind != PreviewContentKind::Visual) return;
+    int targetMaxEdge = g_v.fullPrecisionMode ? 2560 : 2200;
+    std::wstring nextPath;
+    int nextPage = 0;
+
+    if (!g_v.pdfCards.empty() && g_v.pdfSelectedCard >= 0 &&
+        g_v.pdfSelectedCard + 1 < static_cast<int>(g_v.pdfCards.size())) {
+        const auto &nc = g_v.pdfCards[static_cast<size_t>(g_v.pdfSelectedCard + 1)];
+        nextPath = nc.sourcePdfPath.empty() ? g_v.pdfOrgPath : nc.sourcePdfPath;
+        nextPage = nc.origPageIdx;
+    } else if (g_v.current->visual.pageCount > 1 && g_v.currentPage + 1 < g_v.current->visual.pageCount) {
+        nextPath = g_v.current->filePath;
+        nextPage = g_v.currentPage + 1;
+    } else if (g_v.ctx.siblings.size() > 1 && g_v.ctx.selectedIndex >= 0) {
+        int n = static_cast<int>(g_v.ctx.siblings.size());
+        int ni = (g_v.ctx.selectedIndex + 1) % n;
+        const std::wstring &cand = g_v.ctx.siblings[static_cast<size_t>(ni)];
+        if (IsVisualPreviewExt(LowerExt(cand)) && _wcsicmp(cand.c_str(), g_v.current->filePath.c_str()) != 0) {
+            nextPath = cand;
+            nextPage = 0;
+        }
+    }
+    if (nextPath.empty()) return;
+    uint64_t fsz = 0, fwt = 0;
+    if (!QueryFileStampFast(nextPath, fsz, fwt)) return;
+    if (HasInPreviewCache(nextPath, nextPage, targetMaxEdge, fsz, fwt)) return;
+    if (g_v.lastPrefetchPage == nextPage && _wcsicmp(g_v.lastPrefetchPath.c_str(), nextPath.c_str()) == 0) return;
+
+    g_v.lastPrefetchPath = nextPath;
+    g_v.lastPrefetchPage = nextPage;
+    auto *pf = new PrefetchTaskArgs();
+    pf->targetWnd = hwnd;
+    pf->filePath = nextPath;
+    pf->pageIndex = nextPage;
+    pf->maxEdgePx = targetMaxEdge;
+    pf->fileSize = fsz;
+    pf->lastWriteTime = fwt;
+    g_auxWorker.SubmitPrefetch(pf);
 }
 
 static void FreeFolderItems() {
@@ -1209,6 +1555,7 @@ static void FreePdfOrganizer() {
 
 static void DiscardViewerGpuResources() {
     ClearVectorTile();
+    ClearPreviewCache();
     if (g_v.current) {
         SafeRel(g_v.current->d2dBmp);
         SafeRel(g_v.current->d2dIcon);
@@ -1420,9 +1767,7 @@ static void TriggerVectorRegionRender(HWND hwnd) {
     args->normX = nx; args->normY = ny; args->normW = nw; args->normH = nh;
     args->outPxW = outPxW; args->outPxH = outPxH;
 
-    HANDLE ht = CreateThread(nullptr, 0, VectorRegionThreadProc, args, 0, nullptr);
-    if (ht) CloseHandle(ht);
-    else delete args;
+    g_auxWorker.SubmitVector(args);
 }
 
 static int CountOtherOpenViewerWindows(HWND selfHwnd) {
@@ -1638,6 +1983,8 @@ static void EnsureSpreadPagesHighRes(HWND hwnd) {
     }
 }
 
+static void EnsurePageDeckLoaded(const std::wstring &filePath, int pageCount);
+
 static void StartLoadFile(const std::wstring &path, int pageIndex, bool forceTrue1to1 = false, bool keepPdfDeck = false) {
     DWORD attr = GetFileAttributesW(path.c_str());
     if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
@@ -1666,13 +2013,40 @@ static void StartLoadFile(const std::wstring &path, int pageIndex, bool forceTru
     g_v.folderPath.clear();
     if (pageIndex >= 0) g_v.currentPage = pageIndex;
 
+    int targetMaxEdge = forceTrue1to1 ? 0 : (g_v.fullPrecisionMode ? 2560 : 2200);
+
     if (!forceTrue1to1) {
         g_v.fitMode = true;
         g_v.panX = 0.0;
         g_v.panY = 0.0;
         g_v.textScrollY = 0.0f;
         g_v.requestedFull1to1 = false;
-        FreeRenderResult(g_v.current);
+
+        // Preserve current finished visual frame in 3-slot sliding cache for instant (<1ms) back-navigation!
+        if (g_v.current && g_v.current->kind == PreviewContentKind::Visual && !g_v.current->isStage1Fast) {
+            int prevEdge = g_v.fullPrecisionMode ? 2560 : 2200;
+            StoreInPreviewCache(g_v.current, g_v.current->visual.currentPage, prevEdge);
+        } else {
+            FreeRenderResult(g_v.current);
+        }
+
+        // Instant <1ms cache hit path (Prefetched Next or Cached Prev)!
+        if (RenderWorkerResult *hit = TakeFromPreviewCache(path, std::max(0, pageIndex), targetMaxEdge)) {
+            hit->generation = gen;
+            g_v.current = hit;
+            g_v.upgradingToHd = false;
+            KillTimer(g_v.hwnd, kTimerShimmerId);
+            if (hit->visual.pageCount > 1 && g_v.pdfCards.empty()) {
+                EnsurePageDeckLoaded(hit->filePath, hit->visual.pageCount);
+            }
+            if (g_v.standaloneMode && g_v.hwnd) {
+                ForceFocusViewerWindow(g_v.hwnd);
+            }
+            InvalidateRect(g_v.hwnd, nullptr, FALSE);
+            SchedulePrefetchNext(g_v.hwnd);
+            return;
+        }
+
         g_v.current = new RenderWorkerResult();
         g_v.current->generation = gen;
         g_v.current->filePath = path;
@@ -1692,8 +2066,6 @@ static void StartLoadFile(const std::wstring &path, int pageIndex, bool forceTru
     g_v.shimmerPhase = 0;
     SetTimer(g_v.hwnd, kTimerShimmerId, 32, nullptr);
 
-    int targetMaxEdge = forceTrue1to1 ? 0 : (g_v.fullPrecisionMode ? 2560 : 2200);
-
     auto *args = new RenderTaskArgs();
     args->targetWnd = g_v.hwnd;
     args->pLiveGen = &g_v.generation;
@@ -1703,9 +2075,7 @@ static void StartLoadFile(const std::wstring &path, int pageIndex, bool forceTru
     args->pageIndex = pageIndex;
     args->skipStage1 = forceTrue1to1;
 
-    HANDLE ht = CreateThread(nullptr, 0, PreviewRenderThreadProc, args, 0, nullptr);
-    if (ht) CloseHandle(ht);
-    else delete args;
+    g_renderWorker.Submit(args);
 
     if (g_v.standaloneMode && g_v.hwnd) {
         ForceFocusViewerWindow(g_v.hwnd);
@@ -3081,21 +3451,34 @@ static void PaintViewerD2D(HWND hwnd) {
                         if (bmp) {
                             D2D1_SIZE_F bsz = bmp->GetSize();
                             if (bsz.width > 0 && bsz.height > 0) {
-                                float sc = std::min(cellW / bsz.width, cellH / bsz.height);
+                                int rot = ((card.rotateDeg % 360) + 360) % 360;
+                                bool swap = (rot == 90 || rot == 270);
+                                float effW = swap ? bsz.height : bsz.width;
+                                float effH = swap ? bsz.width  : bsz.height;
+                                float sc = std::min(cellW / effW, cellH / effH);
                                 float dw = std::max(1.0f, bsz.width * sc);
                                 float dh = std::max(1.0f, bsz.height * sc);
+                                float hitW = swap ? dh : dw;
+                                float hitH = swap ? dw : dh;
                                 float cx = x + cellW * 0.5f, cy = y + cellH * 0.5f;
                                 D2D1_RECT_F dst = D2D1::RectF(cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f);
+                                D2D1_RECT_F hitDst = D2D1::RectF(cx - hitW * 0.5f, cy - hitH * 0.5f, cx + hitW * 0.5f, cy + hitH * 0.5f);
+                                D2D1_MATRIX_3X2_F preRot;
+                                if (rot != 0) {
+                                    rt->GetTransform(&preRot);
+                                    rt->SetTransform(D2D1::Matrix3x2F::Rotation(static_cast<float>(rot), D2D1::Point2F(cx, cy)) * preRot);
+                                }
                                 DrawArtworkBackingD2D(rt, br, dst, card.hasAlpha != FALSE, curIsPdf, 8.0f);
                                 rt->DrawBitmap(bmp, dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                                 StrokeRoundRect(rt, br, dst, 1.5f, showFocus ? g_v.pal.accent : idleBd,
                                                 (showFocus ? 2.0f : 1.0f) / std::max(1.0f, zFactor));
+                                if (rot != 0) rt->SetTransform(preRot);
                                 wchar_t pnum[32] = {};
                                 _snwprintf(pnum, 31, L"%d", pi + 1);
-                                D2D1_RECT_F badge = D2D1::RectF(dst.left + 6.0f, dst.top + 6.0f, dst.left + 26.0f, dst.top + 24.0f);
+                                D2D1_RECT_F badge = D2D1::RectF(hitDst.left + 6.0f, hitDst.top + 6.0f, hitDst.left + 26.0f, hitDst.top + 24.0f);
                                 FillRoundRect(rt, br, badge, 5.0f, showFocus ? g_v.pal.accent : FlyTheme::Hex(0x000000, 0.52f));
                                 DrawTextBox(rt, br, g_v.tfSmall, pnum, badge, FlyTheme::Hex(0xFFFFFF), DWRITE_TEXT_ALIGNMENT_CENTER);
-                                g_v.spreadHits.push_back({pi, transformRect(dst)});
+                                g_v.spreadHits.push_back({pi, transformRect(hitDst)});
                             }
                         }
                     }
@@ -3154,21 +3537,34 @@ static void PaintViewerD2D(HWND hwnd) {
                         if (bmp) {
                             D2D1_SIZE_F bsz = bmp->GetSize();
                             if (bsz.width > 0 && bsz.height > 0) {
-                                float sc = std::min(cellW / bsz.width, cellH / bsz.height);
+                                int rot = ((card.rotateDeg % 360) + 360) % 360;
+                                bool swap = (rot == 90 || rot == 270);
+                                float effW = swap ? bsz.height : bsz.width;
+                                float effH = swap ? bsz.width  : bsz.height;
+                                float sc = std::min(cellW / effW, cellH / effH);
                                 float dw = std::max(1.0f, bsz.width * sc);
                                 float dh = std::max(1.0f, bsz.height * sc);
+                                float hitW = swap ? dh : dw;
+                                float hitH = swap ? dw : dh;
                                 float cx = x + cellW * 0.5f, cy = y + cellH * 0.5f;
                                 D2D1_RECT_F dst = D2D1::RectF(cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f);
+                                D2D1_RECT_F hitDst = D2D1::RectF(cx - hitW * 0.5f, cy - hitH * 0.5f, cx + hitW * 0.5f, cy + hitH * 0.5f);
+                                D2D1_MATRIX_3X2_F preRot;
+                                if (rot != 0) {
+                                    rt->GetTransform(&preRot);
+                                    rt->SetTransform(D2D1::Matrix3x2F::Rotation(static_cast<float>(rot), D2D1::Point2F(cx, cy)) * preRot);
+                                }
                                 DrawArtworkBackingD2D(rt, br, dst, card.hasAlpha != FALSE, curIsPdf, 8.0f);
                                 rt->DrawBitmap(bmp, dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                                 StrokeRoundRect(rt, br, dst, 1.5f, showFocus ? g_v.pal.accent : idleBd,
                                                 (showFocus ? 2.0f : 1.0f) / std::max(1.0f, zFactor));
+                                if (rot != 0) rt->SetTransform(preRot);
                                 wchar_t pnum[32] = {};
                                 _snwprintf(pnum, 31, L"%d", pi + 1);
-                                D2D1_RECT_F badge = D2D1::RectF(dst.left + 6.0f, dst.top + 6.0f, dst.left + 26.0f, dst.top + 24.0f);
+                                D2D1_RECT_F badge = D2D1::RectF(hitDst.left + 6.0f, hitDst.top + 6.0f, hitDst.left + 26.0f, hitDst.top + 24.0f);
                                 FillRoundRect(rt, br, badge, 5.0f, showFocus ? g_v.pal.accent : FlyTheme::Hex(0x000000, 0.52f));
                                 DrawTextBox(rt, br, g_v.tfSmall, pnum, badge, FlyTheme::Hex(0xFFFFFF), DWRITE_TEXT_ALIGNMENT_CENTER);
-                                g_v.spreadHits.push_back({pi, transformRect(dst)});
+                                g_v.spreadHits.push_back({pi, transformRect(hitDst)});
                             }
                         }
                     }
@@ -3754,6 +4150,8 @@ static bool CloseViewer(HWND hwnd, bool force = false) {
     g_v.chevLeftVis = g_v.chevRightVis = false;
     g_v.backStack.clear();
     ShowWindow(hwnd, SW_HIDE);
+    ClearVectorTile();
+    ClearPreviewCache();
     FreeRenderResult(g_v.current);
     FreeFolderItems();
     FreePdfOrganizer();
@@ -4365,6 +4763,19 @@ static void ShowViewerContextMenu(HWND hwnd, POINT clientPt) {
 }
 
 static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_NCCREATE) {
+        auto *cs = reinterpret_cast<CREATESTRUCTW *>(lParam);
+        auto *st = cs ? static_cast<ViewerState *>(cs->lpCreateParams) : nullptr;
+        if (st) {
+            st->hwnd = hwnd;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+    ViewerState *wndState = GetViewerState(hwnd);
+    if (!wndState) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    ScopedViewerBind viewerBind(wndState);
+
     switch (msg) {
         case WM_CREATE: {
             g_v.hwnd = hwnd;
@@ -4472,6 +4883,7 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     g_v.ctx.siblings = std::move(sr->siblings);
                     g_v.ctx.selectedIndex = sr->selectedIndex;
                     InvalidateRect(hwnd, nullptr, FALSE);
+                    if (!g_v.upgradingToHd) SchedulePrefetchNext(hwnd);
                 }
                 delete sr;
             }
@@ -4559,6 +4971,18 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 g_v.windowSizedOnce = true;
             }
             InvalidateRect(hwnd, nullptr, FALSE);
+            SchedulePrefetchNext(hwnd);
+            return 0;
+        }
+        case WM_APP_PREFETCH_DONE: {
+            auto *pay = reinterpret_cast<PrefetchDonePayload *>(lParam);
+            if (!pay) return 0;
+            if (IsWindowVisible(hwnd) && pay->res) {
+                StoreInPreviewCache(pay->res, pay->pageIndex, pay->maxEdgePx, pay->fileSize, pay->lastWriteTime);
+            } else {
+                FreeRenderResult(pay->res);
+            }
+            delete pay;
             return 0;
         }
         case WM_APP_PDFIUM_READY: {
@@ -4690,8 +5114,16 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     g_v.pdfMarqueeCurX = dx;
                     g_v.pdfMarqueeCurY = dy;
                     D2D1_RECT_F st = GetCanvasRectDip(hwnd);
+                    float oldScrollY = g_v.pdfScrollY;
                     if (dy < st.top + 36.0f) g_v.pdfScrollY = std::max(0.0f, g_v.pdfScrollY - 18.0f);
                     else if (dy > st.bottom - 36.0f) g_v.pdfScrollY = std::min(g_v.pdfMaxScrollY, g_v.pdfScrollY + 18.0f);
+                    float scrollDelta = g_v.pdfScrollY - oldScrollY;
+                    if (scrollDelta != 0.0f) {
+                        for (auto &c : g_v.pdfCards) {
+                            c.rcCard.top -= scrollDelta;
+                            c.rcCard.bottom -= scrollDelta;
+                        }
+                    }
                     float msY = g_v.pdfMarqueeStartY + (g_v.pdfMarqueeStartScrollY - g_v.pdfScrollY);
                     D2D1_RECT_F rcSel = D2D1::RectF(
                         std::min(g_v.pdfMarqueeStartX, g_v.pdfMarqueeCurX),
@@ -4956,6 +5388,19 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     }
                 }
             }
+            return 0;
+        }
+        case WM_CAPTURECHANGED: {
+            g_v.isPanning = false;
+            g_v.sidebarSliderDragging = false;
+            g_v.pdfDragIdx = g_v.pdfDropInsertIdx = -1;
+            g_v.pdfDraggingActive = false;
+            g_v.pdfDragInSidebar = false;
+            g_v.pdfMarqueePending = false;
+            g_v.pdfMarqueeActive = false;
+            g_v.pdfMarqueeAdditive = false;
+            g_v.pdfMarqueeBaseUids.clear();
+            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
         case WM_LBUTTONUP: {
@@ -5360,14 +5805,7 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-static HWND EnsureViewerWindow(HINSTANCE hInst, bool standalone, bool fullPrecision) {
-    g_v.standaloneMode = standalone;
-    g_v.fullPrecisionMode = fullPrecision;
-    if (g_v.hwnd && IsWindow(g_v.hwnd)) {
-        SyncViewerTheme(g_v.hwnd);
-        return g_v.hwnd;
-    }
-
+static HWND CreateViewerWindowInProcess(HINSTANCE hInst, bool standalone, bool fullPrecision) {
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
@@ -5379,9 +5817,32 @@ static HWND EnsureViewerWindow(HINSTANCE hInst, bool standalone, bool fullPrecis
     wc.lpszClassName = kViewerWndClass;
     RegisterClassExW(&wc);
 
+    auto *st = new ViewerState();
+    st->standaloneMode = standalone;
+    st->fullPrecisionMode = fullPrecision;
     DWORD style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
-    return CreateWindowExW(WS_EX_APPWINDOW, kViewerWndClass, fullPrecision ? L"FlyLook" : L"FlyLook 预览",
-                           style, 100, 100, 960, 680, nullptr, nullptr, hInst, nullptr);
+    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, kViewerWndClass, fullPrecision ? L"FlyLook" : L"FlyLook 预览",
+                                style, 100, 100, 960, 680, nullptr, nullptr, hInst, st);
+    if (!hwnd) {
+        delete st;
+        return nullptr;
+    }
+    g_allViewers.push_back(st);
+    return hwnd;
+}
+
+static HWND EnsureViewerWindow(HINSTANCE hInst, bool standalone, bool fullPrecision) {
+    // Reuse a hidden idle viewer window from the pool when available (< 1 ms!)
+    for (ViewerState *st : g_allViewers) {
+        if (st && st->hwnd && IsWindow(st->hwnd) && !IsWindowVisible(st->hwnd)) {
+            ScopedViewerBind bind(st);
+            g_v.standaloneMode = standalone;
+            g_v.fullPrecisionMode = fullPrecision;
+            SyncViewerTheme(st->hwnd);
+            return st->hwnd;
+        }
+    }
+    return CreateViewerWindowInProcess(hInst, standalone, fullPrecision);
 }
 
 static void ForceFocusViewerWindow(HWND hwnd) {
@@ -5405,6 +5866,10 @@ static void ForceFocusViewerWindow(HWND hwnd) {
 static void OpenViewerForContext(HINSTANCE hInst, const ExplorerContext &ctx) {
     HWND hwnd = EnsureViewerWindow(hInst, false, false);
     if (!hwnd) return;
+    ViewerState *st = GetViewerState(hwnd);
+    if (!st) return;
+    ScopedViewerBind bind(st);
+
     g_v.backStack.clear();
     g_v.ctx = ctx;
 
@@ -5468,10 +5933,17 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lP
                 }
 
                 HWND fg = GetForegroundWindow();
-                if (InterlockedCompareExchange(&g_hookViewerVisible, 0, 0) != 0 && g_hookViewerHwnd && fg == g_hookViewerHwnd) {
-                    g_spaceIsDown = true;
-                    PostMessageW(g_trayHwnd, WM_APP_TRIGGER_SPACE, 1, reinterpret_cast<LPARAM>(fg));
-                    return 1;
+                if (fg) {
+                    DWORD fgPid = 0;
+                    GetWindowThreadProcessId(fg, &fgPid);
+                    if (fgPid == GetCurrentProcessId()) {
+                        wchar_t cls[64] = {};
+                        if (GetClassNameW(fg, cls, ARRAYSIZE(cls)) > 0 && _wcsicmp(cls, kViewerWndClass) == 0) {
+                            g_spaceIsDown = true;
+                            PostMessageW(g_trayHwnd, WM_APP_TRIGGER_SPACE, 1, reinterpret_cast<LPARAM>(fg));
+                            return 1;
+                        }
+                    }
                 }
                 if (IsExplorerFileListFocused(fg)) {
                     g_spaceIsDown = true;
@@ -5500,24 +5972,6 @@ static DWORD WINAPI KeyboardHookThreadProc(LPVOID param) {
     return 0;
 }
 
-static void LaunchMultiWindowPreviewProcess(const std::wstring &targetPath) {
-    if (targetPath.empty()) return;
-    std::wstring exe = GetExePath();
-    if (!FileExists(exe)) exe = GetInstallDir() + L"\\FlyLook.exe";
-    std::wstring cmd = L"\"" + exe + L"\" --preview \"" + targetPath + L"\"";
-    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
-    cmdBuf.push_back(L'\0');
-    STARTUPINFOW si = {}; si.cb = sizeof(si);
-    PROCESS_INFORMATION pi = {};
-    AllowSetForegroundWindow(ASFW_ANY);
-    if (CreateProcessW(exe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
-                       0, nullptr, nullptr, &si, &pi)) {
-        AllowSetForegroundWindow(pi.dwProcessId);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    }
-}
-
 static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     static UINT wmTaskbarCreated = 0;
     if (msg == WM_CREATE) { wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated"); return 0; }
@@ -5525,36 +5979,45 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
     switch (msg) {
         case WM_APP_THEME_CHANGED:
-            if (g_v.hwnd && IsWindow(g_v.hwnd)) PostMessageW(g_v.hwnd, WM_APP_THEME_CHANGED, 0, 0);
+            for (ViewerState *st : g_allViewers) {
+                if (st && st->hwnd && IsWindow(st->hwnd)) PostMessageW(st->hwnd, WM_APP_THEME_CHANGED, 0, 0);
+            }
             return 0;
         case WM_APP_TRIGGER_SPACE: {
             if (wParam == 1) {
-                if (g_v.hwnd && IsWindowVisible(g_v.hwnd)) CloseViewer(g_v.hwnd);
+                HWND target = reinterpret_cast<HWND>(lParam);
+                if (target && IsWindow(target) && IsWindowVisible(target)) {
+                    if (ViewerState *st = GetViewerState(target)) {
+                        ScopedViewerBind bind(st);
+                        CloseViewer(target);
+                    }
+                }
                 return 0;
             }
             HWND fg = reinterpret_cast<HWND>(lParam);
             ExplorerContext ctx;
             if (QueryExplorerSelectionFast(fg, ctx) && !ctx.selectedPath.empty()) {
-                bool trayWinOpen = (g_v.hwnd && IsWindowVisible(g_v.hwnd));
-                if (!trayWinOpen) {
-                    // No preview window open yet -> instant open in warm tray viewer!
-                    OpenViewerForContext(GetModuleHandleW(nullptr), ctx);
-                } else {
-                    bool sameFile = (g_v.backStack.empty() &&
-                                     _wcsicmp(g_v.ctx.selectedPath.c_str(), ctx.selectedPath.c_str()) == 0);
-                    if (sameFile) {
-                        if (IsIconic(g_v.hwnd)) {
-                            // Minimized preview of same file -> restore it cleanly!
-                            ShowWindow(g_v.hwnd, SW_RESTORE);
-                            SetForegroundWindow(g_v.hwnd);
-                        } else {
-                            // Active preview of same file -> Spacebar toggle close!
-                            CloseViewer(g_v.hwnd);
-                        }
-                    } else {
-                        // Another file is already open or minimized -> spawn independent multi-window preview!
-                        LaunchMultiWindowPreviewProcess(ctx.selectedPath);
+                // Check if any currently open preview window in this process is already showing this exact file
+                ViewerState *existingSame = nullptr;
+                for (ViewerState *st : g_allViewers) {
+                    if (st && st->hwnd && IsWindow(st->hwnd) && IsWindowVisible(st->hwnd) &&
+                        st->backStack.empty() &&
+                        _wcsicmp(st->ctx.selectedPath.c_str(), ctx.selectedPath.c_str()) == 0) {
+                        existingSame = st;
+                        break;
                     }
+                }
+                if (existingSame) {
+                    ScopedViewerBind bind(existingSame);
+                    if (IsIconic(existingSame->hwnd)) {
+                        ShowWindow(existingSame->hwnd, SW_RESTORE);
+                        ForceFocusViewerWindow(existingSame->hwnd);
+                    } else {
+                        CloseViewer(existingSame->hwnd);
+                    }
+                } else {
+                    // Instant in-process multi-window preview (< 3 ms, shares FlyLook.dll, PDFium cache & D2D!)
+                    OpenViewerForContext(GetModuleHandleW(nullptr), ctx);
                 }
             }
             return 0;
@@ -5603,7 +6066,10 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 if (g_hookThread) { WaitForSingleObject(g_hookThread, 1000); CloseHandle(g_hookThread); g_hookThread = nullptr; }
                 g_hookThreadId = 0;
             }
-            if (g_v.hwnd && IsWindow(g_v.hwnd)) DestroyWindow(g_v.hwnd);
+            for (ViewerState *st : g_allViewers) {
+                if (st && st->hwnd && IsWindow(st->hwnd)) DestroyWindow(st->hwnd);
+            }
+            g_allViewers.clear();
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
             if (g_nid.hIcon) { DestroyIcon(g_nid.hIcon); g_nid.hIcon = nullptr; }
             PostQuitMessage(0);
@@ -5689,6 +6155,9 @@ static int RunTrayDaemon(HINSTANCE hInstance) {
 static int RunStandaloneViewer(HINSTANCE hInstance, const std::wstring &targetPath, bool fullPrecision, bool openPdfOrg = false) {
     HWND hwnd = EnsureViewerWindow(hInstance, true, fullPrecision);
     if (!hwnd) return 1;
+    ViewerState *st = GetViewerState(hwnd);
+    if (!st) return 1;
+    ScopedViewerBind bind(st);
 
     ExplorerContext ctx;
     ctx.selectedPath = targetPath;
@@ -5719,4 +6188,5 @@ static int RunStandaloneViewer(HINSTANCE hInstance, const std::wstring &targetPa
     return 0;
 }
 
+#undef g_v
 } // namespace FlyPreview

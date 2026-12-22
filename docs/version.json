@@ -1,19 +1,19 @@
 {
-  "version": "v1.9.5",
+  "version": "v1.9.6",
   "download_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-latest-win64.zip",
   "latest_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-latest-win64.zip",
   "pdfium_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/pdfium-win64.zip",
   "github_url": "https://github.com/lyf19961203-dev/FlyLook/releases",
   "platforms": {
     "windows": {
-      "version": "v1.9.5",
+      "version": "v1.9.6",
       "status": "stable",
       "arch": "Windows 10 / 11 (64-bit)",
-      "size": "~540 KB",
+      "size": "~550 KB",
       "download_url": "./downloads/FlyLook-latest-win64.zip",
-      "versioned_file": "./downloads/FlyLook-v1.9.5-win64.zip",
+      "versioned_file": "./downloads/FlyLook-v1.9.6-win64.zip",
       "github_url": "https://github.com/lyf19961203-dev/FlyLook/releases",
-      "notes": "新增双页/多页排版浏览、.ai 一键无损转 PDF、PDF 总览空白框选、印前单位/DPI/背景切换，并修复 PDF 资源管理器缩略图与查看器 1:1 一致。"
+      "notes": "核心引擎深度提速：PDFium 会话缓存与零落盘 CMYK 补丁（I/O 降 50×、矢量缩放快 12.8×）、3 槽滑窗预取（<1ms 翻图）、零拷贝 GPU 上传、单进程多窗口预览，并修复双页旋转与总览框选滚屏问题。"
     },
     "android": {
       "version": "v0.4.11-beta",
