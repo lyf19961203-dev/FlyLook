@@ -6333,7 +6333,8 @@ static HRESULT RenderPdfAiHighDef(const wchar_t *filePath, IStream *stm, int max
     if (fileSize == 0) return E_FAIL;
 
     // maxEdgePx == 0 => Full Precision Double-Click Mode (ultra-sharp 3600px vector rasterization!)
-    UINT cap = (maxEdgePx <= 0) ? 3600u : static_cast<UINT>(std::max(128, std::min(maxEdgePx, 3600)));
+    // Explicit maxEdgePx > 0 supports up to 12000px for high-resolution image export.
+    UINT cap = (maxEdgePx <= 0) ? 3600u : static_cast<UINT>(std::max(128, std::min(maxEdgePx, 12000)));
 
     // Special Pasteboard Mode (pageIndex == -2 for .ai): show full pasteboard including off-artboard elements!
     if (isAi && pageIndex == -2) {
@@ -6850,7 +6851,7 @@ static HRESULT RenderPsdHighDef(IStream *stm, int maxEdgePx, bool isPsb, FlyPrev
         }
     }
 
-    UINT cap = (maxEdgePx <= 0) ? 4096u : static_cast<UINT>(std::max(512, std::min(maxEdgePx, 4096)));
+    UINT cap = (maxEdgePx <= 0) ? 4096u : static_cast<UINT>(std::max(512, std::min(maxEdgePx, 12000)));
     HBITMAP hbmp = nullptr;
     bool usedIcc = false;
     uint64_t fileSize = StreamGetSize(stm);
@@ -6943,7 +6944,7 @@ static HRESULT RenderCdrHighDef(IStream *stm, int maxEdgePx, int pageIndex, FlyP
     if (!ok) ok = TryExtractRiffDispBmp(stm, imgBytes);
     if (!ok || imgBytes.size() < 16) return E_FAIL;
 
-    UINT cap = static_cast<UINT>(std::max(512, std::min(maxEdgePx, 2400)));
+    UINT cap = (maxEdgePx <= 0) ? 2400u : static_cast<UINT>(std::max(512, std::min(maxEdgePx, 12000)));
     HBITMAP hbmp = DecodeImageBytesWithWic(imgBytes.data(), imgBytes.size(), cap, false);
     if (!hbmp) return E_FAIL;
 
@@ -7011,7 +7012,7 @@ extern "C" HRESULT WINAPI FlyLookRenderPreviewW(
         // Fast zero-open path for AI/PDF via persistent PDFium session cache (avoids SHCreateStreamOnFileEx on cache hit!)
         if ((ext == L".ai" || ext == L".pdf") && !(ext == L".ai" && pageIndex == -2)) {
             bool isAi = (ext == L".ai");
-            UINT cap = (maxEdgePx <= 0) ? 3600u : static_cast<UINT>(std::max(128, std::min(maxEdgePx, 3600)));
+            UINT cap = (maxEdgePx <= 0) ? 3600u : static_cast<UINT>(std::max(128, std::min(maxEdgePx, 12000)));
             HBITMAP hPdfium = nullptr;
             BOOL hasTrans = FALSE;
             int pgCnt = 1, curPg = 0;
@@ -7120,7 +7121,7 @@ extern "C" HRESULT WINAPI FlyLookRenderPreviewW(
         }
         HBITMAP hbmp = nullptr;
         WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
-        UINT cap = (maxEdgePx <= 0) ? 3600u : static_cast<UINT>(std::max(128, std::min(maxEdgePx, 3600)));
+        UINT cap = (maxEdgePx <= 0) ? 3600u : static_cast<UINT>(std::max(128, std::min(maxEdgePx, 12000)));
         if (SUCCEEDED(hr)) {
             hr = tp->GetThumbnail(cap, &hbmp, &alpha);
         }

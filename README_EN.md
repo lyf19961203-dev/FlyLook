@@ -44,7 +44,7 @@
 - **Lossless Infinite Vector Zoom (`1600%`)**: Viewport source-rect cropping eliminates high-zoom black screens up to `1600%`, while `.ai`, `.pdf`, `.svg`, and `.dxf` re-render mathematically sharp vector tiles for any zoomed viewport.
 - **Lossless Multi-PDF Merge, Drag-Reorder & Unsaved Edit Guard**: Right-click or drag-and-drop additional `.pdf` files directly into the viewer to merge, reorder across documents, rotate, delete, undo (`Ctrl+Z`), and save losslessly with an unsaved-changes guard before closing or leaving.
 - **Multi-Artboard Overview, Auto-Synced Sidebar & Smart Navigation**: Multi-artboard `.ai` files open directly in Overview (`Ctrl`/Arrow/Numpad selectable); single-page view opens the auto-scrolling right page sidebar with a left-edge collapse handle; clicking blank stage space returns to Overview.
-- **Native CAD Preview (`.dwg` / `.dxf` / `.dwf`) & 26 Formats**: Zero-dependency AutoCAD DWG embedded preview parser + pure C++ Direct2D ASCII DXF vector renderer + PSD/PSB ICC color management + `Ctrl+C` high-res image copy + full native right-click menu.
+- **Native CAD Preview (`.dwg` / `.dxf` / `.dwf`) & 26 Formats**: Zero-dependency AutoCAD DWG embedded preview parser + pure C++ Direct2D ASCII DXF vector renderer + PSD/PSB ICC color management + `Ctrl+C` high-res image copy + **`Ctrl+E` configurable image export (PNG / JPEG / BMP, selectable `256–12000 px` max edge & JPEG quality `75%–100%`, Web PWA `v0.8` parity)** + full native right-click menu.
 - **Multi-Theme UI & In-App Hot-Updater**: Free-resize responsive settings window with 3 curated themes (`Atelier`, `Apple Light`, `Studio Dark`) + `Auto`, multi-window spacebar preview, and one-click in-app WinHTTP hot-updates.
 
 ---

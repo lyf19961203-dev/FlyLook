@@ -4,6 +4,10 @@ All notable changes to **FlyLook** will be documented in this file.
 
 ## [v1.9.6] - 2026-12-22
 
+### Added
+- **Configurable High-Res Image Export (`Ctrl+E`)**: Added a native export options dialog to Windows desktop preview (single-page & overview right-click menu + `Ctrl+E`). Supports **PNG** (lossless, preserves alpha), **JPEG** (white background, configurable quality `75% / 85% / 92% / 95% / 100%`), and **BMP**, with selectable max edge presets (`2048 / 3000 / 4096 / 6000 / 8000 / 10000 / 12000 px`) or custom pixel input (`256–12000 px`), preserving active rotation/mirror transforms and PDF page reorder/rotation. Lifted explicit `maxEdgePx > 0` render caps in `FlyLook.dll` up to `12000 px` without affecting fast-preview defaults.
+- **Web PWA `v0.8` Image Export**: Added an `导出图` modal to `docs/web/index.html` with selectable format (`PNG / JPEG / WebP`), size presets (`2048–8000 px` + custom `256–12000 px`), lossy quality (`75%–100%`), mobile canvas memory guard, and download/share support.
+
 ### Performance & Architecture Overhaul
 - **Persistent PDFium Session & Active-Page Cache + Zero-Disk CMYK Patching**: Replaced per-page/per-zoom full-file reloads and `%TEMP%\fl_icc_*.pdf` temp-file writes with a 2-slot LRU in-memory PDFium session cache (64 MB budget, zero file locks, instant `GetFileAttributesExW` mtime/size invalidation), active `FPDF_PAGE` caching, and a virtual two-segment incremental CMYK patch (`TryBuildUntaggedCmykPdfPatchTail`). Cuts 24-page CMYK PDF overview disk I/O by **50.6×** (zero disk writes) and speeds up 1600% lossless vector zoom panning by **12.8×** (`~2.0 ms/pan`).
 - **3-Slot Sliding Preview Cache & Idle Prefetch (`< 1 ms` Flipping)**: Added a bounded 3-slot (Prev/Next/Recent) preview cache with automatic background prefetch of the next page/sibling image and automatic cleanup on window close or GPU reset.

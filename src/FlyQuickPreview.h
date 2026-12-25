@@ -4527,6 +4527,456 @@ static bool CopyCurrentBitmapToClipboard(HWND hwnd) {
     return ok;
 }
 
+struct ExportImageOptions {
+    int maxEdgePx = 4096;  // 256..12000
+    int formatIdx = 0;     // 0=PNG, 1=JPEG, 2=BMP
+    int jpegQuality = 95;  // 1..100
+    bool accepted = false;
+};
+
+static ExportImageOptions g_lastExportOpts = { 4096, 0, 95, false };
+
+struct ExportDlgState {
+    ExportImageOptions opts;
+    HWND hFmt = nullptr;
+    HWND hPreset = nullptr;
+    HWND hCustomPx = nullptr;
+    HWND hQuality = nullptr;
+    HWND hQualityLbl = nullptr;
+    bool done = false;
+};
+
+static const int kExportSizePresets[] = { 2048, 3000, 4096, 6000, 8000, 10000, 12000 };
+static const wchar_t *kExportSizeLabels[] = {
+    L"2048 px（网页 / 微信预览）",
+    L"3000 px（高清）",
+    L"4096 px（4K 超清）",
+    L"6000 px（印刷级）",
+    L"8000 px（超大幅面 / 海报）",
+    L"10000 px（极清母版）",
+    L"12000 px（极限超清）",
+    L"自定义像素…"
+};
+static const int kExportQualityPresets[] = { 100, 95, 92, 85, 75 };
+static const wchar_t *kExportQualityLabels[] = {
+    L"100%（极高 · 近乎无损）",
+    L"95%（高 · 推荐印刷）",
+    L"92%（均衡高清）",
+    L"85%（标准分享）",
+    L"75%（轻巧体积）"
+};
+
+static LRESULT CALLBACK ExportOptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto *st = reinterpret_cast<ExportDlgState *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_NCCREATE: {
+            auto *cs = reinterpret_cast<CREATESTRUCTW *>(lParam);
+            st = cs ? static_cast<ExportDlgState *>(cs->lpCreateParams) : nullptr;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+            return TRUE;
+        }
+        case WM_COMMAND: {
+            if (!st) break;
+            int id = LOWORD(wParam);
+            int code = HIWORD(wParam);
+            if (id == 101 && code == CBN_SELCHANGE) {
+                int sel = static_cast<int>(SendMessageW(st->hFmt, CB_GETCURSEL, 0, 0));
+                bool isJpg = (sel == 1);
+                EnableWindow(st->hQuality, isJpg);
+                EnableWindow(st->hQualityLbl, isJpg);
+                return 0;
+            }
+            if (id == 102 && code == CBN_SELCHANGE) {
+                int sel = static_cast<int>(SendMessageW(st->hPreset, CB_GETCURSEL, 0, 0));
+                if (sel >= 0 && sel < static_cast<int>(ARRAYSIZE(kExportSizePresets))) {
+                    wchar_t buf[32] = {};
+                    _snwprintf(buf, 31, L"%d", kExportSizePresets[sel]);
+                    SetWindowTextW(st->hCustomPx, buf);
+                } else {
+                    SetFocus(st->hCustomPx);
+                    SendMessageW(st->hCustomPx, EM_SETSEL, 0, -1);
+                }
+                return 0;
+            }
+            if (id == IDOK) {
+                wchar_t buf[32] = {};
+                GetWindowTextW(st->hCustomPx, buf, 31);
+                int px = _wtoi(buf);
+                if (px < 256) px = 256;
+                if (px > 12000) px = 12000;
+                st->opts.maxEdgePx = px;
+                st->opts.formatIdx = std::max(0, std::min(2, static_cast<int>(SendMessageW(st->hFmt, CB_GETCURSEL, 0, 0))));
+                int qSel = static_cast<int>(SendMessageW(st->hQuality, CB_GETCURSEL, 0, 0));
+                if (qSel >= 0 && qSel < static_cast<int>(ARRAYSIZE(kExportQualityPresets))) {
+                    st->opts.jpegQuality = kExportQualityPresets[qSel];
+                }
+                st->opts.accepted = true;
+                st->done = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (id == IDCANCEL) {
+                st->opts.accepted = false;
+                st->done = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            if (st) {
+                st->opts.accepted = false;
+                st->done = true;
+            }
+            DestroyWindow(hwnd);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static bool ShowExportImageOptionsDialog(HWND owner, ExportImageOptions &outOpts) {
+    static bool s_reg = false;
+    const wchar_t *kCls = L"FlyLookExportOptionsDlg";
+    if (!s_reg) {
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = ExportOptionsDlgProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.lpszClassName = kCls;
+        RegisterClassW(&wc);
+        s_reg = true;
+    }
+
+    ExportDlgState st;
+    st.opts = g_lastExportOpts;
+    st.opts.accepted = false;
+
+    const int W = 400, H = 260;
+    RECT rcOwner = {};
+    GetWindowRect(owner, &rcOwner);
+    int x = rcOwner.left + ((rcOwner.right - rcOwner.left) - W) / 2;
+    int y = rcOwner.top + ((rcOwner.bottom - rcOwner.top) - H) / 2;
+
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, kCls, L"导出图片选项 — FlyLook",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        x, y, W, H, owner, nullptr, GetModuleHandleW(nullptr), &st);
+    if (!dlg) return false;
+
+    HFONT hFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+    auto setFont = [&](HWND h) { if (h && hFont) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE); };
+    HINSTANCE hi = GetModuleHandleW(nullptr);
+
+    HWND lbl1 = CreateWindowW(L"STATIC", L"导出格式：", WS_CHILD | WS_VISIBLE, 22, 24, 96, 22, dlg, nullptr, hi, nullptr);
+    st.hFmt = CreateWindowW(L"COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
+                            120, 20, 246, 160, dlg, reinterpret_cast<HMENU>(101), hi, nullptr);
+    SendMessageW(st.hFmt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"PNG（无损 · 保留透明通道）"));
+    SendMessageW(st.hFmt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"JPEG（高清压缩 · 自动白底）"));
+    SendMessageW(st.hFmt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"BMP（无损位图 · 自动白底）"));
+    SendMessageW(st.hFmt, CB_SETCURSEL, st.opts.formatIdx, 0);
+
+    HWND lbl2 = CreateWindowW(L"STATIC", L"预设尺寸：", WS_CHILD | WS_VISIBLE, 22, 64, 96, 22, dlg, nullptr, hi, nullptr);
+    st.hPreset = CreateWindowW(L"COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
+                               120, 60, 246, 260, dlg, reinterpret_cast<HMENU>(102), hi, nullptr);
+    int matchedPreset = static_cast<int>(ARRAYSIZE(kExportSizePresets));
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kExportSizeLabels)); ++i) {
+        SendMessageW(st.hPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kExportSizeLabels[i]));
+        if (i < static_cast<int>(ARRAYSIZE(kExportSizePresets)) && kExportSizePresets[i] == st.opts.maxEdgePx) {
+            matchedPreset = i;
+        }
+    }
+    SendMessageW(st.hPreset, CB_SETCURSEL, matchedPreset, 0);
+
+    HWND lbl3 = CreateWindowW(L"STATIC", L"最大边长：", WS_CHILD | WS_VISIBLE, 22, 104, 96, 22, dlg, nullptr, hi, nullptr);
+    st.hCustomPx = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"4096",
+                                   WS_CHILD | WS_VISIBLE | ES_NUMBER | WS_TABSTOP,
+                                   120, 100, 110, 24, dlg, reinterpret_cast<HMENU>(103), hi, nullptr);
+    wchar_t pxBuf[32] = {};
+    _snwprintf(pxBuf, 31, L"%d", st.opts.maxEdgePx);
+    SetWindowTextW(st.hCustomPx, pxBuf);
+    HWND lblUnit = CreateWindowW(L"STATIC", L"px（支持 256 – 12000）", WS_CHILD | WS_VISIBLE, 238, 104, 140, 22, dlg, nullptr, hi, nullptr);
+
+    st.hQualityLbl = CreateWindowW(L"STATIC", L"JPEG 精度：", WS_CHILD | WS_VISIBLE, 22, 144, 96, 22, dlg, nullptr, hi, nullptr);
+    st.hQuality = CreateWindowW(L"COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
+                                120, 140, 246, 200, dlg, reinterpret_cast<HMENU>(104), hi, nullptr);
+    int matchedQ = 1;
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kExportQualityLabels)); ++i) {
+        SendMessageW(st.hQuality, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kExportQualityLabels[i]));
+        if (kExportQualityPresets[i] == st.opts.jpegQuality) matchedQ = i;
+    }
+    SendMessageW(st.hQuality, CB_SETCURSEL, matchedQ, 0);
+    bool isJpg = (st.opts.formatIdx == 1);
+    EnableWindow(st.hQuality, isJpg);
+    EnableWindow(st.hQualityLbl, isJpg);
+
+    HWND btnOk = CreateWindowW(L"BUTTON", L"选择保存位置…", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
+                               160, 184, 120, 30, dlg, reinterpret_cast<HMENU>(IDOK), hi, nullptr);
+    HWND btnCancel = CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                   288, 184, 78, 30, dlg, reinterpret_cast<HMENU>(IDCANCEL), hi, nullptr);
+
+    setFont(lbl1); setFont(st.hFmt);
+    setFont(lbl2); setFont(st.hPreset);
+    setFont(lbl3); setFont(st.hCustomPx); setFont(lblUnit);
+    setFont(st.hQualityLbl); setFont(st.hQuality);
+    setFont(btnOk); setFont(btnCancel);
+
+    EnableWindow(owner, FALSE);
+    MSG msg = {};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            SendMessageW(dlg, WM_CLOSE, 0, 0);
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+            SendMessageW(dlg, WM_COMMAND, IDOK, 0);
+            continue;
+        }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    if (hFont) DeleteObject(hFont);
+
+    if (st.opts.accepted) {
+        g_lastExportOpts = st.opts;
+        outOpts = st.opts;
+        return true;
+    }
+    return false;
+}
+
+static bool ExportCurrentImageToFile(HWND hwnd) {
+    if (!g_v.current) return false;
+    bool isOverview = (g_v.current->kind == PreviewContentKind::PdfOrganizer);
+    if (g_v.current->kind != PreviewContentKind::Visual && !isOverview) return false;
+    std::wstring srcPath = isOverview ? g_v.pdfOrgPath : g_v.current->filePath;
+    if (srcPath.empty()) return false;
+    if (!EnsureRenderDllLoaded() || !g_pfnRenderPreview) return false;
+
+    ExportImageOptions opts;
+    if (!ShowExportImageOptionsDialog(hwnd, opts)) return false;
+
+    int pageIdx = isOverview ? std::max(0, g_v.pdfSelectedCard) : std::max(0, g_v.currentPage);
+    int renderPage = pageIdx;
+    if (g_v.pdfCardsEditable && pageIdx >= 0 && pageIdx < static_cast<int>(g_v.pdfCards.size()) &&
+        _wcsicmp(g_v.pdfOrgPath.c_str(), srcPath.c_str()) == 0) {
+        const auto &card = g_v.pdfCards[pageIdx];
+        if (!card.sourcePdfPath.empty()) srcPath = card.sourcePdfPath;
+        renderPage = card.origPageIdx;
+    }
+
+    const wchar_t *defExt = (opts.formatIdx == 1) ? L".jpg" : (opts.formatIdx == 2 ? L".bmp" : L".png");
+    const wchar_t *defExtNoDot = (opts.formatIdx == 1) ? L"jpg" : (opts.formatIdx == 2 ? L"bmp" : L"png");
+    std::wstring extLower = LowerExt(srcPath);
+    int pageCount = isOverview ? static_cast<int>(g_v.pdfCards.size())
+                               : std::max(static_cast<int>(g_v.pdfCards.size()),
+                                          std::max(g_v.current->visual.pageCount, (extLower == L".ai") ? g_v.aiKnownPageCount : 1));
+    size_t dot = srcPath.find_last_of(L'.');
+    std::wstring stem = (dot != std::wstring::npos) ? srcPath.substr(0, dot) : srcPath;
+    std::wstring defName = (pageCount > 1)
+                               ? (stem + L"_p" + std::to_wstring(pageIdx + 1) + defExt)
+                               : (stem + defExt);
+
+    wchar_t fileBuf[MAX_PATH * 2] = {};
+    wcsncpy(fileBuf, defName.c_str(), ARRAYSIZE(fileBuf) - 1);
+
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"PNG 图片 (*.png)\0*.png\0JPEG 图片 (*.jpg)\0*.jpg;*.jpeg\0BMP 位图 (*.bmp)\0*.bmp\0\0";
+    ofn.nFilterIndex = static_cast<DWORD>(opts.formatIdx + 1);
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = ARRAYSIZE(fileBuf);
+    ofn.lpstrDefExt = defExtNoDot;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&ofn)) return false;
+
+    std::wstring dstPath = fileBuf;
+    std::wstring outExt = LowerExt(dstPath);
+    GUID containerGuid = GUID_ContainerFormatPng;
+    bool isJpeg = false;
+    bool isBmp = false;
+    if (outExt == L".jpg" || outExt == L".jpeg") {
+        containerGuid = GUID_ContainerFormatJpeg;
+        isJpeg = true;
+    } else if (outExt == L".bmp") {
+        containerGuid = GUID_ContainerFormatBmp;
+        isBmp = true;
+    } else if (outExt != L".png") {
+        if (ofn.nFilterIndex == 2) {
+            containerGuid = GUID_ContainerFormatJpeg; isJpeg = true; dstPath += L".jpg";
+        } else if (ofn.nFilterIndex == 3) {
+            containerGuid = GUID_ContainerFormatBmp; isBmp = true; dstPath += L".bmp";
+        } else {
+            dstPath += L".png";
+        }
+    }
+
+    SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    FlyPreviewResult r = {};
+    if (FAILED(g_pfnRenderPreview(srcPath.c_str(), opts.maxEdgePx, renderPage, &r)) || !r.hBitmap) {
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        ShowViewerToast(hwnd, L"导出图片失败：无法渲染当前页面");
+        return false;
+    }
+
+    bool ok = false;
+    int outW = 0, outH = 0;
+    BITMAP bm = {};
+    if (GetObjectW(r.hBitmap, sizeof(bm), &bm) > 0 && bm.bmWidth > 0 && bm.bmHeight != 0) {
+        int w = bm.bmWidth;
+        int h = (bm.bmHeight < 0) ? -bm.bmHeight : bm.bmHeight;
+        outW = w; outH = h;
+        UINT stride = static_cast<UINT>(w) * 4u;
+        size_t pxBytes = static_cast<size_t>(stride) * static_cast<size_t>(h);
+        std::vector<uint8_t> px(pxBytes);
+
+        BITMAPINFO bmi = {};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h; // top-down DIB matches WIC row order
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        bmi.bmiHeader.biSizeImage = static_cast<DWORD>(pxBytes);
+
+        HDC hdc = GetDC(nullptr);
+        int got = GetDIBits(hdc, r.hBitmap, 0, static_cast<UINT>(h), px.data(), &bmi, DIB_RGB_COLORS);
+        ReleaseDC(nullptr, hdc);
+
+        if (got > 0) {
+            bool keepAlpha = (!isJpeg && !isBmp && r.hasTransparency);
+            const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+            if (!keepAlpha) {
+                if (r.hasTransparency) {
+                    for (size_t i = 0; i < n; ++i) {
+                        uint32_t a = px[i * 4 + 3];
+                        uint32_t inv = 255u - a;
+                        px[i * 4 + 0] = static_cast<uint8_t>(std::min<uint32_t>(255u, px[i * 4 + 0] + inv));
+                        px[i * 4 + 1] = static_cast<uint8_t>(std::min<uint32_t>(255u, px[i * 4 + 1] + inv));
+                        px[i * 4 + 2] = static_cast<uint8_t>(std::min<uint32_t>(255u, px[i * 4 + 2] + inv));
+                        px[i * 4 + 3] = 255u;
+                    }
+                } else {
+                    for (size_t i = 0; i < n; ++i) px[i * 4 + 3] = 255u;
+                }
+            }
+
+            IWICImagingFactory *wic = nullptr;
+            if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) && wic) {
+                IWICBitmap *wb = nullptr;
+                WICPixelFormatGUID srcFmt = keepAlpha ? GUID_WICPixelFormat32bppPBGRA : GUID_WICPixelFormat32bppBGRA;
+                if (SUCCEEDED(wic->CreateBitmapFromMemory(static_cast<UINT>(w), static_cast<UINT>(h),
+                                                          srcFmt, stride, static_cast<UINT>(pxBytes), px.data(), &wb)) && wb) {
+                    IWICBitmapSource *src = wb;
+                    IWICBitmapFlipRotator *rot = nullptr;
+                    IWICBitmapFlipRotator *flip = nullptr;
+                    int rotDeg = isOverview ? 0 : g_v.viewRotateDeg;
+                    if (g_v.pdfCardsEditable && pageIdx >= 0 && pageIdx < static_cast<int>(g_v.pdfCards.size()) &&
+                        _wcsicmp(g_v.pdfOrgPath.c_str(), (isOverview ? g_v.pdfOrgPath : g_v.current->filePath).c_str()) == 0) {
+                        rotDeg = (rotDeg + g_v.pdfCards[pageIdx].rotateDeg) % 360;
+                    }
+                    rotDeg = ((rotDeg % 360) + 360) % 360;
+                    if (rotDeg != 0) {
+                        WICBitmapTransformOptions opt = WICBitmapTransformRotate0;
+                        if (rotDeg == 90) opt = WICBitmapTransformRotate90;
+                        else if (rotDeg == 180) opt = WICBitmapTransformRotate180;
+                        else if (rotDeg == 270) opt = WICBitmapTransformRotate270;
+                        if (SUCCEEDED(wic->CreateBitmapFlipRotator(&rot)) && SUCCEEDED(rot->Initialize(src, opt))) {
+                            src = rot;
+                        }
+                    }
+                    if (!isOverview && (g_v.viewFlipH || g_v.viewFlipV)) {
+                        UINT fopt = WICBitmapTransformRotate0;
+                        if (g_v.viewFlipH) fopt |= WICBitmapTransformFlipHorizontal;
+                        if (g_v.viewFlipV) fopt |= WICBitmapTransformFlipVertical;
+                        if (SUCCEEDED(wic->CreateBitmapFlipRotator(&flip)) &&
+                            SUCCEEDED(flip->Initialize(src, static_cast<WICBitmapTransformOptions>(fopt)))) {
+                            src = flip;
+                        }
+                    }
+
+                    UINT fw = 0, fh = 0;
+                    if (SUCCEEDED(src->GetSize(&fw, &fh)) && fw > 0 && fh > 0) {
+                        outW = static_cast<int>(fw);
+                        outH = static_cast<int>(fh);
+                    }
+
+                    IWICFormatConverter *conv = nullptr;
+                    WICPixelFormatGUID encFmt = (isJpeg || isBmp) ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA;
+                    if (SUCCEEDED(wic->CreateFormatConverter(&conv)) &&
+                        SUCCEEDED(conv->Initialize(src, encFmt, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+                        src = conv;
+                    }
+
+                    IWICStream *stream = nullptr;
+                    IWICBitmapEncoder *enc = nullptr;
+                    IWICBitmapFrameEncode *frame = nullptr;
+                    IPropertyBag2 *props = nullptr;
+                    if (SUCCEEDED(wic->CreateStream(&stream)) &&
+                        SUCCEEDED(stream->InitializeFromFilename(dstPath.c_str(), GENERIC_WRITE)) &&
+                        SUCCEEDED(wic->CreateEncoder(containerGuid, nullptr, &enc)) &&
+                        SUCCEEDED(enc->Initialize(stream, WICBitmapEncoderNoCache)) &&
+                        SUCCEEDED(enc->CreateNewFrame(&frame, &props))) {
+                        if (isJpeg && props) {
+                            PROPBAG2 opt = {};
+                            opt.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
+                            VARIANT var = {};
+                            var.vt = VT_R4;
+                            var.fltVal = static_cast<float>(std::max(1, std::min(100, opts.jpegQuality))) / 100.0f;
+                            props->Write(1, &opt, &var);
+                        }
+                        if (SUCCEEDED(frame->Initialize(props))) {
+                            WICPixelFormatGUID outFmt = encFmt;
+                            frame->SetPixelFormat(&outFmt);
+                            if (SUCCEEDED(frame->WriteSource(src, nullptr)) &&
+                                SUCCEEDED(frame->Commit()) &&
+                                SUCCEEDED(enc->Commit())) {
+                                ok = true;
+                            }
+                        }
+                    }
+                    if (props) props->Release();
+                    if (frame) frame->Release();
+                    if (enc) enc->Release();
+                    if (stream) stream->Release();
+                    if (conv) conv->Release();
+                    if (flip) flip->Release();
+                    if (rot) rot->Release();
+                    wb->Release();
+                }
+                wic->Release();
+            }
+        }
+    }
+    DeleteObject(r.hBitmap);
+    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+
+    if (ok) {
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        std::wstring szText;
+        if (GetFileAttributesExW(dstPath.c_str(), GetFileExInfoStandard, &fad)) {
+            ULARGE_INTEGER u = {}; u.LowPart = fad.nFileSizeLow; u.HighPart = fad.nFileSizeHigh;
+            szText = FormatFileSizeW(u.QuadPart);
+        }
+        size_t sl = dstPath.find_last_of(L"\\/");
+        std::wstring fname = (sl != std::wstring::npos) ? dstPath.substr(sl + 1) : dstPath;
+        wchar_t dimBuf[64] = {};
+        _snwprintf(dimBuf, 63, L"%d×%d", outW, outH);
+        std::wstring msg = L"已导出：" + fname + L" (" + dimBuf + (szText.empty() ? L"" : (L" · " + szText)) + L")";
+        ShowViewerToast(hwnd, msg.c_str());
+    } else {
+        ShowViewerToast(hwnd, L"导出图片失败");
+    }
+    return ok;
+}
+
 static void ToggleAllPagesOverviewMode() {
     if (!g_v.current) return;
     if (g_v.current->kind == PreviewContentKind::PdfOrganizer) {
@@ -4553,6 +5003,7 @@ static void ShowViewerContextMenu(HWND hwnd, POINT clientPt) {
 
     enum CtxCmd : UINT {
         CMD_COPY_IMG = 5001,
+        CMD_EXPORT_IMG,
         CMD_TOGGLE_FIT,
         CMD_ROT_L,
         CMD_ROT_R,
@@ -4598,6 +5049,7 @@ static void ShowViewerContextMenu(HWND hwnd, POINT clientPt) {
     bool hasTopGroup = false;
     if (isVisual) {
         AppendMenuW(hMenu, MF_STRING, CMD_COPY_IMG, L"复制图片到剪贴板\tCtrl+C");
+        AppendMenuW(hMenu, MF_STRING, CMD_EXPORT_IMG, L"导出为图片…\tCtrl+E");
         AppendMenuW(hMenu, MF_STRING, CMD_TOGGLE_FIT, g_v.fitMode ? L"1:1 原始比例\t1" : L"适应窗口\t0");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING, CMD_ROT_L, L"向左旋转 90°\tL");
@@ -4612,6 +5064,9 @@ static void ShowViewerContextMenu(HWND hwnd, POINT clientPt) {
 
     if ((isVisual || isOverview) && knownPages > 1) {
         if (hasTopGroup) AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+        if (isOverview) {
+            AppendMenuW(hMenu, MF_STRING, CMD_EXPORT_IMG, L"导出当前选中页为图片…\tCtrl+E");
+        }
         AppendMenuW(hMenu, MF_STRING, CMD_TOGGLE_OVERVIEW, isOverview ? L"返回单页高清视图\tG" : L"切换到总览视图\tG");
         if (isVisual) {
             AppendMenuW(hMenu, MF_STRING, CMD_TOGGLE_SIDEBAR, g_v.sidebarOpen ? L"收起页面侧边栏" : L"展开页面侧边栏");
@@ -4669,6 +5124,9 @@ static void ShowViewerContextMenu(HWND hwnd, POINT clientPt) {
     switch (cmd) {
         case CMD_COPY_IMG:
             CopyCurrentBitmapToClipboard(hwnd);
+            break;
+        case CMD_EXPORT_IMG:
+            ExportCurrentImageToFile(hwnd);
             break;
         case CMD_TOGGLE_FIT:
             g_v.fitMode = !g_v.fitMode;
@@ -5593,6 +6051,10 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_KEYDOWN: {
             if (wParam == 'C' && (GetKeyState(VK_CONTROL) & 0x8000)) {
                 CopyCurrentBitmapToClipboard(hwnd);
+                return 0;
+            }
+            if (wParam == 'E' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                ExportCurrentImageToFile(hwnd);
                 return 0;
             }
             if ((GetKeyState(VK_CONTROL) & 0x8000)) {
