@@ -514,6 +514,70 @@ static void CleanupLegacyFlyPictureInstall() {
     }
 }
 
+static const wchar_t *kSyncRootBaseKey = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager";
+
+static int CountUnpatchedCloudSyncRoots() {
+    HKEY hRoot = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kSyncRootBaseKey, 0, KEY_READ, &hRoot) != ERROR_SUCCESS || !hRoot) return 0;
+    int missing = 0;
+    wchar_t sub[256] = {};
+    for (DWORD i = 0; ; ++i) {
+        DWORD sz = ARRAYSIZE(sub);
+        if (RegEnumKeyExW(hRoot, i, sub, &sz, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        HKEY hSub = nullptr;
+        if (RegOpenKeyExW(hRoot, sub, 0, KEY_READ, &hSub) == ERROR_SUCCESS && hSub) {
+            wchar_t val[128] = {};
+            DWORD valBytes = sizeof(val);
+            DWORD type = 0;
+            LONG rc = RegQueryValueExW(hSub, L"ThumbnailProvider", nullptr, &type, reinterpret_cast<BYTE *>(val), &valBytes);
+            if (rc != ERROR_SUCCESS || type != REG_SZ || val[0] == L'\0') {
+                ++missing;
+            }
+            RegCloseKey(hSub);
+        }
+    }
+    RegCloseKey(hRoot);
+    return missing;
+}
+
+static bool ApplyCloudSyncThumbProviders(const std::wstring &dllPath) {
+    if (dllPath.empty() || !FileExists(dllPath)) return false;
+    HKEY hRoot = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kSyncRootBaseKey, 0, KEY_READ, &hRoot) != ERROR_SUCCESS || !hRoot) return false;
+
+    std::wstring clsidBase = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + kUniversalThumbClsid;
+    bool clsidWritten = RegWriteString(HKEY_LOCAL_MACHINE, clsidBase.c_str(), nullptr, L"FlyLook Universal Thumbnail Provider") &&
+                        RegWriteString(HKEY_LOCAL_MACHINE, (clsidBase + L"\\InprocServer32").c_str(), nullptr, dllPath.c_str()) &&
+                        RegWriteString(HKEY_LOCAL_MACHINE, (clsidBase + L"\\InprocServer32").c_str(), L"ThreadingModel", L"Both");
+    int patched = 0;
+    if (clsidWritten) {
+        wchar_t sub[256] = {};
+        for (DWORD i = 0; ; ++i) {
+            DWORD sz = ARRAYSIZE(sub);
+            if (RegEnumKeyExW(hRoot, i, sub, &sz, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            std::wstring subKey = std::wstring(kSyncRootBaseKey) + L"\\" + sub;
+            HKEY hSub = nullptr;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subKey.c_str(), 0, KEY_READ | KEY_SET_VALUE, &hSub) == ERROR_SUCCESS && hSub) {
+                wchar_t val[128] = {};
+                DWORD valBytes = sizeof(val);
+                DWORD type = 0;
+                LONG rc = RegQueryValueExW(hSub, L"ThumbnailProvider", nullptr, &type, reinterpret_cast<BYTE *>(val), &valBytes);
+                if (rc != ERROR_SUCCESS || type != REG_SZ || val[0] == L'\0') {
+                    if (RegSetValueExW(hSub, L"ThumbnailProvider", 0, REG_SZ,
+                                       reinterpret_cast<const BYTE *>(kUniversalThumbClsid),
+                                       static_cast<DWORD>((wcslen(kUniversalThumbClsid) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS) {
+                        ++patched;
+                    }
+                }
+                RegCloseKey(hSub);
+            }
+        }
+    }
+    RegCloseKey(hRoot);
+    if (patched > 0) SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return patched > 0;
+}
+
 static void RegisterAsDefaultImageViewer(const std::wstring &dstExe, bool assocVectorPdf = false) {
     // 1. Register ProgID FlyLook.Image (double-clicking an image opens FlyLook Official Full-Precision Viewer!)
     std::wstring openCmd = L"\"" + dstExe + L"\" \"%1\"";
@@ -776,6 +840,12 @@ static bool DoInstallOrApply(const AppOptions &opt, bool doRefreshCache, std::ws
     CreateStartMenuShortcut(dstExe);
     FlyPreview::SetAutoStartTray(opt.enableSpacePreview && opt.autoStartTray, dstExe);
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+
+    // Universal cloud sync root fix (e.g. BaiduSyncdisk missing ThumbnailProvider in SyncRootManager):
+    // Silently apply if already elevated; otherwise skip automatic UAC unless user invokes --fix-cloud-thumbs.
+    if (CountUnpatchedCloudSyncRoots() > 0) {
+        ApplyCloudSyncThumbProviders(GetInstallDir() + L"\\FlyLook.dll");
+    }
 
     if (doRefreshCache) RefreshSystemThumbCache();
     if (opt.enableSpacePreview) {
@@ -2258,6 +2328,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
             RefreshSystemThumbCache();
             CoUninitialize();
             return 0;
+        }
+        if (cmd.find(L"--fix-cloud-thumbs") != std::wstring::npos) {
+            std::wstring dll = GetInstallDir() + L"\\FlyLook.dll";
+            if (!FileExists(dll)) dll = GetExeDir() + L"\\FlyLook.dll";
+            bool ok = ApplyCloudSyncThumbProviders(dll);
+            CoUninitialize();
+            return ok ? 0 : 1;
         }
     }
 
