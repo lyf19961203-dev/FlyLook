@@ -41,7 +41,7 @@ jobs:
           CMAKE_BIN="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
           NINJA_BIN="$ANDROID_HOME/cmake/3.22.1/bin/ninja"
           PREFIX="$GITHUB_WORKSPACE/plugins/cad-plugin/app/src/main/cpp/prebuilt/arm64-v8a"
-          mkdir -p /tmp/libredwg-build "$PREFIX"
+          mkdir -p /tmp/libredwg-build "$PREFIX/include" "$PREFIX/lib"
           cd /tmp/libredwg-build
           curl -fsSL -o libredwg.tar.xz https://github.com/LibreDWG/libredwg/releases/download/0.13.3/libredwg-0.13.3.tar.xz
           tar -xf libredwg.tar.xz
@@ -54,12 +54,13 @@ jobs:
             -DCMAKE_INSTALL_PREFIX="$PREFIX" \
             -DBUILD_SHARED_LIBS=OFF \
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-            -DLIBREDWG_DISABLE_BINDINGS=ON \
-            -DLIBREDWG_DISABLE_DOCS=ON \
-            -DLIBREDWG_DISABLE_PROGRAMS=ON \
+            -DLIBREDWG_LIBONLY=ON \
+            -DLIBREDWG_DISABLE_JSON=ON \
+            -DLIBREDWG_DISABLE_WRITE=OFF \
+            -DDISABLE_WERROR=ON \
+            -DENABLE_LTO=OFF \
             -DCMAKE_BUILD_TYPE=Release
-          "$CMAKE_BIN" --build build --target redwg -j$(nproc)
-          mkdir -p "$PREFIX/include" "$PREFIX/lib"
+          "$CMAKE_BIN" --build build -j$(nproc)
           cp include/*.h "$PREFIX/include/"
           find build -name "libredwg.a" -exec cp {} "$PREFIX/lib/libredwg.a" \;
           ls -lh "$PREFIX/lib/libredwg.a" "$PREFIX/include/dwg.h"
