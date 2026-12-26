@@ -878,6 +878,7 @@ enum HitId {
     HIT_LINK_ALL      = 10,
     HIT_LINK_COMMON   = 11,
     HIT_DRAWER_TOGGLE = 12,
+    HIT_LINK_WEBSITE  = 13,
     HIT_BTN_APPLY     = 20,
     HIT_BTN_REFRESH   = 21,
     HIT_BTN_UNINST    = 22,
@@ -975,6 +976,8 @@ struct State {
     D2D1_RECT_F rcThemeSeg[4] = {};
     D2D1_RECT_F rcBtnUpdate = {};
     D2D1_RECT_F rcBtnDefApp = {};
+    D2D1_RECT_F rcLinkLogo = {};
+    D2D1_RECT_F rcLinkSite = {};
     D2D1_RECT_F rcRow[6] = {};
     D2D1_RECT_F rcLinkAll = {};
     D2D1_RECT_F rcLinkCommon = {};
@@ -1358,6 +1361,7 @@ static void PaintMainWindow(HWND hwnd) {
     // ------------------------------------------------------------------------
     // 1. Editorial Brand Header + 4-Segment Theme Switcher
     // ------------------------------------------------------------------------
+    g_st.rcLinkLogo = D2D1::RectF(cardL, 14.0f, cardL + 132.0f, 60.0f);
     if (g_st.appIconBmp) {
         rt->DrawBitmap(g_st.appIconBmp, D2D1::RectF(cardL + 2.0f, 17.0f, cardL + 44.0f, 59.0f), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }
@@ -1366,7 +1370,7 @@ static void PaintMainWindow(HWND hwnd) {
     rt->DrawTextW(kAppName, static_cast<UINT32>(wcslen(kAppName)), g_st.tfBrand,
                   D2D1::RectF(cardL + 56.0f, 15.0f, cardL + 168.0f, 41.0f), br);
 
-    // Subtle version badge
+    // Subtle version badge + clickable website link pill
     D2D1_RECT_F rcVer = D2D1::RectF(cardL + 136.0f, 19.5f, cardL + 184.0f, 37.5f);
     br->SetColor(pal.subtlePillBg);
     rt->FillRoundedRectangle(D2D1::RoundedRect(rcVer, 8.5f, 8.5f), br);
@@ -1374,6 +1378,15 @@ static void PaintMainWindow(HWND hwnd) {
     rt->DrawRoundedRectangle(D2D1::RoundedRect(rcVer, 8.5f, 8.5f), br, 1.0f);
     br->SetColor(pal.textSecondary);
     rt->DrawTextW(kAppVersion, static_cast<UINT32>(wcslen(kAppVersion)), g_st.tfSmall, rcVer, br);
+
+    g_st.rcLinkSite = D2D1::RectF(cardL + 190.0f, 19.5f, cardL + 240.0f, 37.5f);
+    bool hovSite = (g_st.hoverId == HIT_LINK_WEBSITE);
+    br->SetColor(hovSite ? pal.subtlePillHover : pal.subtlePillBg);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(g_st.rcLinkSite, 8.5f, 8.5f), br);
+    br->SetColor(hovSite ? pal.accent : pal.subtlePillBorder);
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(g_st.rcLinkSite, 8.5f, 8.5f), br, 1.0f);
+    br->SetColor(hovSite ? pal.accentText : pal.textSecondary);
+    rt->DrawTextW(L"官网 ↗", 4, g_st.tfSmall, g_st.rcLinkSite, br);
 
     // Theme Segmented Control (纸艺 | 浅色 | 暗房 | 自动)
     D2D1_RECT_F rcSegTrack = D2D1::RectF(cardR - 184.0f, 16.0f, cardR, 46.0f);
@@ -1728,6 +1741,7 @@ static int HitTestDip(float x, float y) {
     for (int i = 0; i < 4; ++i) {
         if (PtInDip(g_st.rcThemeSeg[i], x, y)) return HIT_THEME_BASE + i;
     }
+    if (PtInDip(g_st.rcLinkLogo, x, y) || PtInDip(g_st.rcLinkSite, x, y)) return HIT_LINK_WEBSITE;
     if (PtInDip(g_st.rcBtnUpdate, x, y)) return HIT_BTN_UPDATE;
     if (PtInDip(g_st.rcBtnDefApp, x, y)) return HIT_BTN_DEFAPP;
     for (int i = 0; i < 6; ++i) {
@@ -1797,6 +1811,9 @@ static void HandleClick(HWND hwnd, int hit) {
                 ResizeWindowToContent(hwnd);
             }
             break;
+        case HIT_LINK_WEBSITE:
+            ShellExecuteW(hwnd, L"open", L"https://lyf19961203-dev.github.io/FlyLook/", nullptr, nullptr, SW_SHOWNORMAL);
+            return;
         case HIT_BTN_UPDATE: {
             if (g_st.updState == FlyUpdater::UpdateState::Checking ||
                 g_st.updState == FlyUpdater::UpdateState::Downloading ||

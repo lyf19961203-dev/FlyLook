@@ -299,15 +299,15 @@
         <article class="dl-card">
           <div class="dl-top">
             <div class="dl-title">Android 手机版</div>
-            <span class="badge badge-beta" id="andBadge">v0.4.12-beta · 测试版</span>
+            <span class="badge badge-beta" id="andBadge">v0.4.13-beta · 测试版</span>
           </div>
           <div class="dl-meta" id="andMeta">Android 8.0+ (APK / ZIP) · ~3.2 MB</div>
           <p class="dl-desc" id="andNotes">
-            新增 <strong>.dwg 内嵌预览图</strong>、<strong>导出图（可选 256–12000 px / PNG·JPEG·WebP / 精度）</strong>与直连官网 <code>version.json</code> 的应用内热更新；支持微信/QQ 分享直开、无损 PDF 合并排序、DPI/CMYK 检测与左右滑翻页。
+            修复首页版本号动态显示，新增首页「官网 ↗」入口；支持 <strong>.dwg 内嵌预览图</strong>、<strong>导出图（可选 256–12000 px / PNG·JPEG·WebP / 精度）</strong>与直连官网应用内热更新。
           </p>
           <div class="dl-actions">
-            <a id="andDlBtn" class="btn btn-primary btn-sm" href="./downloads/FlyLook-Android-v0.4.12-beta-debug-apk.zip" download="FlyLook-Android-v0.4.12-beta-debug-apk.zip">下载测试版</a>
-            <a id="andGhBtn" class="btn btn-secondary btn-sm" href="./downloads/FlyLook-Android-v0.4.12-beta.apk" download="FlyLook-Android-v0.4.12-beta.apk">直下 APK</a>
+            <a id="andDlBtn" class="btn btn-primary btn-sm" href="./downloads/FlyLook-Android-v0.4.13-beta.apk" download="FlyLook-Android-v0.4.13-beta.apk">下载 APK</a>
+            <a id="andGhBtn" class="btn btn-secondary btn-sm" href="https://github.com/lyf19961203-dev/FlyLook/releases" target="_blank">GitHub 下载</a>
           </div>
         </article>
 
@@ -514,13 +514,21 @@
             if (a.version) document.getElementById('andBadge').textContent = `${a.version} · 测试版`;
             if (a.arch && a.size) document.getElementById('andMeta').textContent = `${a.arch} · ${a.size}`;
             if (a.notes) document.getElementById('andNotes').textContent = a.notes;
-            if (a.download_url) {
+            const directApk = a.apk_url || a.download_url;
+            if (directApk) {
               const btn = document.getElementById('andDlBtn');
-              btn.href = a.download_url;
-              btn.setAttribute('download', a.download_url.split('/').pop());
+              btn.href = directApk;
+              btn.textContent = directApk.toLowerCase().endsWith('.apk') ? '下载 APK' : '下载测试版';
+              btn.setAttribute('download', directApk.split('/').pop());
               btn.classList.remove('btn-disabled');
             }
-            if (a.github_url) document.getElementById('andGhBtn').href = a.github_url;
+            if (a.github_url) {
+              const gh = document.getElementById('andGhBtn');
+              gh.href = a.github_url;
+              gh.textContent = 'GitHub 下载';
+              gh.setAttribute('target', '_blank');
+              gh.removeAttribute('download');
+            }
           }
           if (p.ios) {
             const i = p.ios;

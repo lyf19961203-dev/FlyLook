@@ -16,14 +16,14 @@
       "notes": "新增 Ctrl+E 高清导出图片（支持 PNG/JPEG/BMP、可选 256–12000 px 尺寸与 JPEG 精度，保留透明与旋转镜像），并包含 PDFium 会话缓存与零落盘 CMYK 补丁、3 槽滑窗预取、零拷贝 GPU 上传与单进程多窗口预览。"
     },
     "android": {
-      "version": "v0.4.12-beta",
+      "version": "v0.4.13-beta",
       "status": "beta",
       "arch": "Android 8.0+ (APK)",
       "size": "~3.2 MB",
-      "download_url": "./downloads/FlyLook-Android-v0.4.12-beta-debug-apk.zip",
-      "apk_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-Android-v0.4.12-beta.apk",
+      "download_url": "./downloads/FlyLook-Android-v0.4.13-beta-debug-apk.zip",
+      "apk_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-Android-v0.4.13-beta.apk",
       "github_url": "https://github.com/lyf19961203-dev/FlyLook/releases",
-      "notes": "新增 .dwg 内嵌预览图提取、底部栏「导出图」（PNG/JPEG/WebP、可选 256–12000 px 尺寸与精度，支持保存相册/系统转发），并升级直连官网 version.json 的应用内热更新。"
+      "notes": "修复首页版本号动态显示，新增首页「官网 ↗」入口；支持 .dwg 内嵌预览、导出图（PNG/JPEG/WebP、256–12000 px 与精度）及国内直连应用内热更新。"
     },
     "ios": {
       "version": "scaffold",
