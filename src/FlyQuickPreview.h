@@ -605,6 +605,46 @@ struct VectorTileResult {
     HBITMAP hBitmap = nullptr;
 };
 
+static bool TryConvertDwgToTempDxf(const std::wstring &dwgPath, std::wstring &outTempDxf);
+
+static SRWLOCK g_dwgCacheLock = SRWLOCK_INIT;
+static std::wstring g_dwgCacheSrc;
+static std::wstring g_dwgCacheDxf;
+static uint64_t g_dwgCacheSize = 0;
+static FILETIME g_dwgCacheMtime = {};
+
+static bool GetOrConvertDwgDxfCached(const std::wstring &dwgPath, std::wstring &outDxf) {
+    outDxf.clear();
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExW(dwgPath.c_str(), GetFileExInfoStandard, &fad)) return false;
+    ULARGE_INTEGER u = {}; u.LowPart = fad.nFileSizeLow; u.HighPart = fad.nFileSizeHigh;
+
+    AcquireSRWLockShared(&g_dwgCacheLock);
+    bool hit = (!g_dwgCacheDxf.empty() &&
+                _wcsicmp(g_dwgCacheSrc.c_str(), dwgPath.c_str()) == 0 &&
+                g_dwgCacheSize == u.QuadPart &&
+                CompareFileTime(&g_dwgCacheMtime, &fad.ftLastWriteTime) == 0 &&
+                GetFileAttributesW(g_dwgCacheDxf.c_str()) != INVALID_FILE_ATTRIBUTES);
+    if (hit) outDxf = g_dwgCacheDxf;
+    ReleaseSRWLockShared(&g_dwgCacheLock);
+    if (hit) return true;
+
+    std::wstring tmpDxf;
+    if (!TryConvertDwgToTempDxf(dwgPath, tmpDxf)) return false;
+
+    AcquireSRWLockExclusive(&g_dwgCacheLock);
+    if (!g_dwgCacheDxf.empty() && _wcsicmp(g_dwgCacheDxf.c_str(), tmpDxf.c_str()) != 0) {
+        DeleteFileW(g_dwgCacheDxf.c_str());
+    }
+    g_dwgCacheSrc = dwgPath;
+    g_dwgCacheDxf = tmpDxf;
+    g_dwgCacheSize = u.QuadPart;
+    g_dwgCacheMtime = fad.ftLastWriteTime;
+    outDxf = tmpDxf;
+    ReleaseSRWLockExclusive(&g_dwgCacheLock);
+    return true;
+}
+
 struct RenderWorkerResult {
     LONG generation = 0;
     std::wstring filePath;
@@ -774,9 +814,20 @@ struct PersistentRenderWorker {
 
         if (isVisual) {
             if (dllOk && g_pfnRenderPreview) {
-                HRESULT hr = g_pfnRenderPreview(args->filePath.c_str(), args->maxEdgePx, args->pageIndex, &res->visual);
+                std::wstring renderTarget = args->filePath;
+                std::wstring cachedDxf;
+                bool usedDwgVec = false;
+                if (ext == L".dwg" && GetOrConvertDwgDxfCached(args->filePath, cachedDxf)) {
+                    renderTarget = cachedDxf;
+                    usedDwgVec = true;
+                }
+                HRESULT hr = g_pfnRenderPreview(renderTarget.c_str(), args->maxEdgePx, args->pageIndex, &res->visual);
+                if (usedDwgVec && (FAILED(hr) || !res->visual.hBitmap)) {
+                    hr = g_pfnRenderPreview(args->filePath.c_str(), args->maxEdgePx, args->pageIndex, &res->visual);
+                }
                 if (SUCCEEDED(hr) && res->visual.hBitmap) {
                     res->kind = PreviewContentKind::Visual;
+                    if (usedDwgVec) wcscpy(res->visual.formatLabel, L"DWG");
                 } else {
                     res->kind = PreviewContentKind::Error;
                     res->errText = L"未能解码该文件的高清预览（可能是纯云端占位文件、无预览图的 CAD 或损坏文件）。";
@@ -1259,6 +1310,12 @@ struct ViewerState {
     D2D1_RECT_F rcBtnPdfMerge = {};      // "+ 合并PDF" in Overview top bar
     D2D1_RECT_F rcBtnAiToPdf = {};       // "转 PDF" in AI top bar (single-page & overview)
     D2D1_RECT_F rcBtnExportImg = {};     // "导出" in top bar for all visual & overview files
+    D2D1_RECT_F rcBtnCropExport = {};    // "框选" crop-export toggle in top bar
+    bool cropSelectMode = false;
+    bool cropDragging = false;
+    float cropStartX = 0.0f, cropStartY = 0.0f;
+    float cropCurX = 0.0f, cropCurY = 0.0f;
+    double lastArtL = 0.0, lastArtT = 0.0, lastArtR = 0.0, lastArtB = 0.0;
     D2D1_RECT_F rcBtnOpen = {};          // Context-smart: "编辑" / "定位" / "打开目录"
     D2D1_RECT_F rcBtnSettings = {};      // Direct "设置" button!
     D2D1_RECT_F rcBtnMin = {};
@@ -3695,6 +3752,18 @@ static void PaintViewerD2D(HWND hwnd) {
                     rt->SetTransform(oldTf);
                     rt->PopAxisAlignedClip();
                 }
+                g_v.lastArtL = artL; g_v.lastArtT = artT; g_v.lastArtR = artR; g_v.lastArtB = artB;
+                if (g_v.cropDragging) {
+                    float x0 = std::min(g_v.cropStartX, g_v.cropCurX);
+                    float y0 = std::min(g_v.cropStartY, g_v.cropCurY);
+                    float x1 = std::max(g_v.cropStartX, g_v.cropCurX);
+                    float y1 = std::max(g_v.cropStartY, g_v.cropCurY);
+                    D2D1_RECT_F cr = D2D1::RectF(x0, y0, x1, y1);
+                    br->SetColor(FlyTheme::Hex(0x38BDF8, 0.16f));
+                    rt->FillRectangle(cr, br);
+                    br->SetColor(FlyTheme::Hex(0x38BDF8, 0.95f));
+                    rt->DrawRectangle(cr, br, 1.8f);
+                }
             }
         } else if (g_v.current->kind == PreviewContentKind::Text) {
             rt->PushAxisAlignedClip(rcStage, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -3812,7 +3881,7 @@ static void PaintViewerD2D(HWND hwnd) {
         DrawTextBox(rt, br, g_v.tfSmall, txt, outRc, tc, DWRITE_TEXT_ALIGNMENT_CENTER);
     };
 
-    g_v.rcBtnPdfOrg = g_v.rcBtnPdfSaveAs = g_v.rcBtnPdfUndo = g_v.rcBtnPdfRedo = g_v.rcBtnPdfSelectAll = g_v.rcBtnPdfBatchRot = g_v.rcBtnPdfBatchDel = g_v.rcBtnPdfMerge = g_v.rcBtnAiToPdf = g_v.rcBtnExportImg = g_v.rcBtnOpen = g_v.rcBtnFit = g_v.rcBtnMin = {};
+    g_v.rcBtnPdfOrg = g_v.rcBtnPdfSaveAs = g_v.rcBtnPdfUndo = g_v.rcBtnPdfRedo = g_v.rcBtnPdfSelectAll = g_v.rcBtnPdfBatchRot = g_v.rcBtnPdfBatchDel = g_v.rcBtnPdfMerge = g_v.rcBtnAiToPdf = g_v.rcBtnExportImg = g_v.rcBtnCropExport = g_v.rcBtnOpen = g_v.rcBtnFit = g_v.rcBtnMin = {};
     g_v.rcBtnViewAll = {};
     placeTopBtn(g_v.rcBtnClose, 30.0f, L"✕", 4, true);
     placeTopBtn(g_v.rcBtnMax,   30.0f, IsZoomed(hwnd) ? L"❐" : L"□", 3, false);
@@ -3860,6 +3929,7 @@ static void PaintViewerD2D(HWND hwnd) {
             placeTopBtn(g_v.rcBtnAiToPdf, 58.0f, L"转 PDF", 36, false);
         }
         if (g_v.current->kind == PreviewContentKind::Visual) {
+            placeTopBtn(g_v.rcBtnCropExport, 48.0f, g_v.cropSelectMode ? L"取消" : L"框选", 38, g_v.cropSelectMode);
             placeTopBtn(g_v.rcBtnExportImg, 48.0f, L"导出", 37, false);
         }
 
@@ -4314,6 +4384,7 @@ static int HitTestButtonsDip(float x, float y) {
     if (InRectF(g_v.rcBtnPdfMerge, x, y))      return 25;
     if (InRectF(g_v.rcBtnAiToPdf, x, y))       return 36;
     if (InRectF(g_v.rcBtnExportImg, x, y))     return 37;
+    if (InRectF(g_v.rcBtnCropExport, x, y))    return 38;
     if (InRectF(g_v.rcBtnOpen, x, y))          return 2;
     if (InRectF(g_v.rcBtnSettings, x, y))      return 11;
     if (InRectF(g_v.rcBtnMin, x, y))           return 10;
@@ -5316,7 +5387,11 @@ static bool ShowExportImageOptionsDialog(HWND owner, const wchar_t *srcExt, doub
     return false;
 }
 
-static bool ExportCurrentImageToFile(HWND hwnd) {
+struct ExportCropRect {
+    float nx = 0.0f, ny = 0.0f, nw = 1.0f, nh = 1.0f;
+};
+
+static bool ExportCurrentImageToFile(HWND hwnd, const ExportCropRect *crop = nullptr) {
     if (!g_v.current) return false;
     bool isOverview = (g_v.current->kind == PreviewContentKind::PdfOrganizer);
     if (g_v.current->kind != PreviewContentKind::Visual && !isOverview) return false;
@@ -5327,6 +5402,14 @@ static bool ExportCurrentImageToFile(HWND hwnd) {
     std::wstring srcExtForTip = LowerExt(srcPath);
     double pageWMm = (!isOverview && g_v.current) ? static_cast<double>(g_v.current->visual.pageWidthMm) : 0.0;
     double pageHMm = (!isOverview && g_v.current) ? static_cast<double>(g_v.current->visual.pageHeightMm) : 0.0;
+    if (crop) {
+        if (crop->nw > 0.002f && crop->nh > 0.002f) {
+            if (pageWMm > 0.5 && pageHMm > 0.5) {
+                pageWMm *= static_cast<double>(crop->nw);
+                pageHMm *= static_cast<double>(crop->nh);
+            }
+        }
+    }
     ExportImageOptions opts;
     if (!ShowExportImageOptionsDialog(hwnd, srcExtForTip.c_str(), pageWMm, pageHMm, opts)) return false;
 
@@ -5388,10 +5471,10 @@ static bool ExportCurrentImageToFile(HWND hwnd) {
 
     SetCursor(LoadCursorW(nullptr, IDC_WAIT));
     std::wstring renderPath = srcPath;
-    std::wstring tempDxf;
     if (LowerExt(srcPath) == L".dwg") {
-        if (TryConvertDwgToTempDxf(srcPath, tempDxf)) {
-            renderPath = tempDxf;
+        std::wstring cachedDxf;
+        if (GetOrConvertDwgDxfCached(srcPath, cachedDxf)) {
+            renderPath = cachedDxf;
         }
     }
     int targetMaxPx = opts.maxEdgePx;
@@ -5420,13 +5503,30 @@ static bool ExportCurrentImageToFile(HWND hwnd) {
     }
 
     FlyPreviewResult r = {};
-    if (FAILED(g_pfnRenderPreview(renderPath.c_str(), targetMaxPx, renderPage, &r)) || !r.hBitmap) {
-        if (!tempDxf.empty()) DeleteFileW(tempDxf.c_str());
-        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-        ShowViewerToast(hwnd, L"导出图片失败：无法渲染当前页面");
-        return false;
+    bool usedVecCrop = false;
+    if (crop && g_pfnRenderVectorRegion && crop->nw > 0.002f && crop->nh > 0.002f) {
+        std::wstring rExt = LowerExt(renderPath);
+        if (rExt == L".pdf" || rExt == L".ai" || rExt == L".svg" || rExt == L".dxf") {
+            float aspect = crop->nw / std::max(0.001f, crop->nh);
+            if (pageWMm > 0.5 && pageHMm > 0.5) aspect = static_cast<float>(pageWMm / std::max(0.5, pageHMm));
+            int outW = targetMaxPx > 0 ? targetMaxPx : 2400;
+            int outH = targetMaxPx > 0 ? targetMaxPx : 2400;
+            if (aspect >= 1.0f) outH = std::max(16, static_cast<int>(std::lround(outW / aspect)));
+            else outW = std::max(16, static_cast<int>(std::lround(outH * aspect)));
+            if (SUCCEEDED(g_pfnRenderVectorRegion(renderPath.c_str(), renderPage,
+                                                  crop->nx, crop->ny, crop->nw, crop->nh,
+                                                  outW, outH, &r.hBitmap)) && r.hBitmap) {
+                usedVecCrop = true;
+            }
+        }
     }
-    if (!tempDxf.empty()) DeleteFileW(tempDxf.c_str());
+    if (!usedVecCrop) {
+        if (FAILED(g_pfnRenderPreview(renderPath.c_str(), targetMaxPx, renderPage, &r)) || !r.hBitmap) {
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            ShowViewerToast(hwnd, L"导出图片失败：无法渲染当前页面");
+            return false;
+        }
+    }
 
     bool ok = false;
     int outW = 0, outH = 0;
@@ -5477,6 +5577,17 @@ static bool ExportCurrentImageToFile(HWND hwnd) {
                 if (SUCCEEDED(wic->CreateBitmapFromMemory(static_cast<UINT>(w), static_cast<UINT>(h),
                                                           srcFmt, stride, static_cast<UINT>(pxBytes), px.data(), &wb)) && wb) {
                     IWICBitmapSource *src = wb;
+                    IWICBitmapClipper *clipper = nullptr;
+                    if (crop && !usedVecCrop && crop->nw > 0.002f && crop->nh > 0.002f) {
+                        WICRect wr = {};
+                        wr.X = std::max(0, std::min(w - 1, static_cast<int>(std::lround(crop->nx * w))));
+                        wr.Y = std::max(0, std::min(h - 1, static_cast<int>(std::lround(crop->ny * h))));
+                        wr.Width = std::max(1, std::min(w - wr.X, static_cast<int>(std::lround(crop->nw * w))));
+                        wr.Height = std::max(1, std::min(h - wr.Y, static_cast<int>(std::lround(crop->nh * h))));
+                        if (SUCCEEDED(wic->CreateBitmapClipper(&clipper)) && SUCCEEDED(clipper->Initialize(src, &wr))) {
+                            src = clipper;
+                        }
+                    }
                     IWICBitmapFlipRotator *rot = nullptr;
                     IWICBitmapFlipRotator *flip = nullptr;
                     int rotDeg = isOverview ? 0 : g_v.viewRotateDeg;
@@ -5550,6 +5661,7 @@ static bool ExportCurrentImageToFile(HWND hwnd) {
                     if (enc) enc->Release();
                     if (stream) stream->Release();
                     if (conv) conv->Release();
+                    if (clipper) clipper->Release();
                     if (flip) flip->Release();
                     if (rot) rot->Release();
                     wb->Release();
@@ -6144,6 +6256,12 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             g_v.mouseInsideWnd = true;
             bool chevChanged = UpdateChevronVisibility(hwnd);
 
+            if (g_v.cropDragging) {
+                g_v.cropCurX = dx;
+                g_v.cropCurY = dy;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (g_v.sidebarSliderDragging) {
                 UpdateSidebarSliderFromX(hwnd, dx);
                 return 0;
@@ -6264,6 +6382,13 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
 
             int btn = HitTestButtonsDip(dx, dy);
+            if (btn == 0 && g_v.cropSelectMode && g_v.current && g_v.current->kind == PreviewContentKind::Visual && dy >= 44.0f) {
+                g_v.cropDragging = true;
+                g_v.cropStartX = g_v.cropCurX = dx;
+                g_v.cropStartY = g_v.cropCurY = dy;
+                SetCapture(hwnd);
+                return 0;
+            }
             if (btn == 9) {
                 GoBackNav();
             } else if (btn == 11) {
@@ -6322,6 +6447,11 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 }
             } else if (btn == 37) {
                 ExportCurrentImageToFile(hwnd);
+            } else if (btn == 38) {
+                g_v.cropSelectMode = !g_v.cropSelectMode;
+                g_v.cropDragging = false;
+                ShowViewerToast(hwnd, g_v.cropSelectMode ? L"拖拽框选要导出的区域（Esc 取消）" : L"已取消框选模式");
+                InvalidateRect(hwnd, nullptr, FALSE);
             } else if (btn == 18) {
                 g_v.viewRotateDeg = (g_v.viewRotateDeg + 270) % 360;
                 g_v.fitMode = true; g_v.panX = g_v.panY = 0.0; ClearVectorTile();
@@ -6471,6 +6601,29 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return 0;
         }
         case WM_LBUTTONUP: {
+            if (g_v.cropDragging) {
+                g_v.cropDragging = false;
+                ReleaseCapture();
+                float x0 = std::min(g_v.cropStartX, g_v.cropCurX);
+                float y0 = std::min(g_v.cropStartY, g_v.cropCurY);
+                float x1 = std::max(g_v.cropStartX, g_v.cropCurX);
+                float y1 = std::max(g_v.cropStartY, g_v.cropCurY);
+                g_v.cropSelectMode = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                double aw = g_v.lastArtR - g_v.lastArtL;
+                double ah = g_v.lastArtB - g_v.lastArtT;
+                if (x1 - x0 > 12.0f && y1 - y0 > 12.0f && aw > 1.0 && ah > 1.0) {
+                    ExportCropRect cr;
+                    cr.nx = static_cast<float>(std::max(0.0, std::min(0.99, (x0 - g_v.lastArtL) / aw)));
+                    cr.ny = static_cast<float>(std::max(0.0, std::min(0.99, (y0 - g_v.lastArtT) / ah)));
+                    float nx1 = static_cast<float>(std::max(0.01, std::min(1.0, (x1 - g_v.lastArtL) / aw)));
+                    float ny1 = static_cast<float>(std::max(0.01, std::min(1.0, (y1 - g_v.lastArtT) / ah)));
+                    cr.nw = std::max(0.005f, nx1 - cr.nx);
+                    cr.nh = std::max(0.005f, ny1 - cr.ny);
+                    ExportCurrentImageToFile(hwnd, &cr);
+                }
+                return 0;
+            }
             if (g_v.sidebarSliderDragging) {
                 g_v.sidebarSliderDragging = false;
                 ReleaseCapture();

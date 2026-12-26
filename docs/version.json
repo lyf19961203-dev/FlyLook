@@ -9,11 +9,11 @@
       "version": "v1.9.6",
       "status": "stable",
       "arch": "Windows 10 / 11 (64-bit)",
-      "size": "~562 KB",
+      "size": "~572 KB",
       "download_url": "./downloads/FlyLook-latest-win64.zip",
       "versioned_file": "./downloads/FlyLook-v1.9.6-win64.zip",
       "github_url": "https://github.com/lyf19961203-dev/FlyLook/releases",
-      "notes": "新增 Ctrl+E 三模式导出（1:1 原精度 / 默认 72 DPI 元数据 / 最大边长最高 12000 px），导出 .dwg 时支持一键按需下载可选 LibreDWG 矢量模块（~32 MB，不膨胀主包）；含 PDFium 会话缓存与单进程多窗口预览。"
+      "notes": "新增「玻璃」液态玻璃皮肤、顶栏「框选」居中最大化高清导出、空格预览 .dwg 自动切真矢量（带 DXF 缓存）、IQR 抗噪点包围盒与 WinHTTP 下载进度条。"
     },
     "android": {
       "version": "v0.4.19-beta",

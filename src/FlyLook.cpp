@@ -5630,8 +5630,8 @@ static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
         double yq1 = pct(ys, 0.25), yq3 = pct(ys, 0.75);
         double xiqr = std::max(1e-3, xq3 - xq1);
         double yiqr = std::max(1e-3, yq3 - yq1);
-        double xLo = xq1 - 3.0 * xiqr, xHi = xq3 + 3.0 * xiqr;
-        double yLo = yq1 - 3.0 * yiqr, yHi = yq3 + 3.0 * yiqr;
+        double xLo = xq1 - 4.5 * xiqr, xHi = xq3 + 4.5 * xiqr;
+        double yLo = yq1 - 4.5 * yiqr, yHi = yq3 + 4.5 * yiqr;
         double rMinX = 1e30, rMinY = 1e30, rMaxX = -1e30, rMaxY = -1e30;
         size_t kept = 0;
         for (const auto &s : segs) {

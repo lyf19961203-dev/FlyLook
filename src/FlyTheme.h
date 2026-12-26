@@ -13,7 +13,8 @@ enum ThemeMode : int {
     THEME_ATELIER = 0, // 纸艺暖白 (Warm Architectural Paper — Taste Skill inspired)
     THEME_APPLE   = 1, // 极简浅色 (macOS Minimal Light)
     THEME_STUDIO  = 2, // 暗房深灰 (Pro Color-Neutral Darkroom)
-    THEME_AUTO    = 3  // 跟随系统 (Atelier in Light, Studio in Dark)
+    THEME_AUTO    = 3, // 跟随系统 (Atelier in Light, Studio in Dark)
+    THEME_GLASS   = 4  // 液态玻璃 (Apple Liquid Glass — frosted translucent slate + specular rim)
 };
 
 inline D2D1_COLOR_F Hex(uint32_t rgb, float a = 1.0f) {
@@ -92,7 +93,7 @@ inline int LoadSavedThemeMode() {
     DWORD val = THEME_ATELIER, type = 0, cb = sizeof(val);
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\FlyLook", 0, KEY_QUERY_VALUE, &hk) == ERROR_SUCCESS) {
         if (RegQueryValueExW(hk, L"ThemeMode", nullptr, &type, reinterpret_cast<BYTE *>(&val), &cb) != ERROR_SUCCESS ||
-            type != REG_DWORD || val > THEME_AUTO) {
+            type != REG_DWORD || val > THEME_GLASS) {
             val = THEME_ATELIER;
         }
         RegCloseKey(hk);
@@ -101,7 +102,7 @@ inline int LoadSavedThemeMode() {
 }
 
 inline void SaveThemeMode(int mode) {
-    if (mode < THEME_ATELIER || mode > THEME_AUTO) mode = THEME_ATELIER;
+    if (mode < THEME_ATELIER || mode > THEME_GLASS) mode = THEME_ATELIER;
     HKEY hk = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\FlyLook", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
         DWORD v = static_cast<DWORD>(mode);
@@ -114,6 +115,54 @@ inline Palette GetPalette(int mode) {
     int resolved = mode;
     if (resolved == THEME_AUTO) {
         resolved = IsWindowsSystemDark() ? THEME_STUDIO : THEME_ATELIER;
+    }
+
+    if (resolved == THEME_GLASS) {
+        Palette p = {};
+        p.isDark           = true;
+        p.name             = L"玻璃";
+        p.bgCanvas         = Hex(0x0F172A, 0.96f);
+        p.cardBg           = Hex(0x1E293B, 0.78f);
+        p.cardBgHover      = Hex(0x283548, 0.86f);
+        p.cardBorder       = Hex(0xBAE6FD, 0.24f); // crisp icy specular glass hairline
+        p.divider          = Hex(0xCBD5E1, 0.14f);
+        p.subtlePillBg     = Hex(0x334155, 0.56f);
+        p.subtlePillHover  = Hex(0x475569, 0.72f);
+        p.subtlePillBorder = Hex(0xE0F2FE, 0.22f);
+        p.segTrackBg       = Hex(0x0F172A, 0.60f);
+        p.segActiveBg      = Hex(0x38BDF8, 0.28f);
+
+        p.textPrimary      = Hex(0xF8FAFC);
+        p.textSecondary    = Hex(0xCBD5E1);
+        p.textMuted        = Hex(0x94A3B8);
+
+        p.primaryBtnBg     = Hex(0x38BDF8);
+        p.primaryBtnHover  = Hex(0x7DD3FC);
+        p.primaryBtnText   = Hex(0x082F49);
+        p.accent           = Hex(0x38BDF8);
+        p.accentSoftBg     = Hex(0x38BDF8, 0.18f);
+        p.accentText       = Hex(0x7DD3FC);
+        p.green            = Hex(0x34D399);
+        p.greenSoftBg      = Hex(0x34D399, 0.16f);
+        p.amber            = Hex(0xFBBF24);
+        p.red              = Hex(0xFB7185);
+        p.redSoftBg        = Hex(0xFB7185, 0.16f);
+        p.toggleOffTrack   = Hex(0x475569, 0.65f);
+        p.toggleKnob       = Hex(0xF8FAFC);
+
+        p.viewerStage      = Hex(0x0B1120);
+        p.viewerChrome     = Hex(0x131C30, 0.90f);
+        p.viewerBorder     = Hex(0xBAE6FD, 0.20f);
+        p.viewerBtnBg      = Hex(0x1E293B, 0.78f);
+        p.viewerBtnHover   = Hex(0x334155, 0.88f);
+        p.viewerText       = Hex(0xF8FAFC);
+        p.viewerSubText    = Hex(0x94A3B8);
+        p.tileBg           = Hex(0x162033);
+        p.tileHoverBg      = Hex(0x213049);
+        p.tileBorder       = Hex(0xBAE6FD, 0.18f);
+        p.checkerA         = Hex(0x162033);
+        p.checkerB         = Hex(0x1F2D45);
+        return p;
     }
 
     if (resolved == THEME_STUDIO) {

@@ -885,7 +885,7 @@ enum HitId {
     HIT_BTN_UNINST    = 22,
     HIT_BTN_DEFAPP    = 23,
     HIT_BTN_UPDATE    = 24,
-    HIT_THEME_BASE    = 30, // 30..33: Atelier, Apple, Studio, Auto
+    HIT_THEME_BASE    = 30, // 30..34: Atelier, Apple, Studio, Auto, Glass
     HIT_FMT_BASE      = 100
 };
 
@@ -930,7 +930,7 @@ static const int kCommonDesignIdx[4] = {0, 2, 1, 4};
 // Indices into kFormats[] for the remaining 14 specialized designer & CAD formats (shown in drawer)
 static const int kMoreDesignIdx[14]  = {15, 16, 17, 6, 5, 3, 7, 8, 9, 10, 11, 12, 13, 14};
 
-static const wchar_t *kThemeLabels[4] = {L"纸艺", L"浅色", L"暗房", L"自动"};
+static const wchar_t *kThemeLabels[5] = {L"纸艺", L"浅色", L"暗房", L"自动", L"玻璃"};
 
 struct State {
     HWND hwnd = nullptr;
@@ -975,7 +975,7 @@ struct State {
     IDWriteTextFormat *tfSmallLeft = nullptr;
 
     // Hit rects in DIPs
-    D2D1_RECT_F rcThemeSeg[4] = {};
+    D2D1_RECT_F rcThemeSeg[5] = {};
     D2D1_RECT_F rcBtnUpdate = {};
     D2D1_RECT_F rcBtnDefApp = {};
     D2D1_RECT_F rcLinkLogo = {};
@@ -1072,11 +1072,11 @@ static void ComputeLayoutRects() {
     g_st.cardL = cardL;
     g_st.cardR = cardR;
 
-    // 0. Top-right 4-segment theme control (width 184, height 28)
-    const float segTotalW = 184.0f;
+    // 0. Top-right 5-segment theme control (width 225, height 28)
+    const float segTotalW = 225.0f;
     const float segL = cardR - segTotalW;
-    const float segW = (segTotalW - 6.0f) / 4.0f;
-    for (int i = 0; i < 4; ++i) {
+    const float segW = (segTotalW - 6.0f) / 5.0f;
+    for (int i = 0; i < 5; ++i) {
         g_st.rcThemeSeg[i] = D2D1::RectF(segL + 3.0f + i * segW, 19.0f, segL + 3.0f + (i + 1) * segW, 43.0f);
     }
 
@@ -1390,11 +1390,11 @@ static void PaintMainWindow(HWND hwnd) {
     br->SetColor(hovSite ? pal.accentText : pal.textSecondary);
     rt->DrawTextW(L"官网 ↗", 4, g_st.tfSmall, g_st.rcLinkSite, br);
 
-    // Theme Segmented Control (纸艺 | 浅色 | 暗房 | 自动)
-    D2D1_RECT_F rcSegTrack = D2D1::RectF(cardR - 184.0f, 16.0f, cardR, 46.0f);
+    // Theme Segmented Control (纸艺 | 浅色 | 暗房 | 自动 | 玻璃)
+    D2D1_RECT_F rcSegTrack = D2D1::RectF(cardR - 225.0f, 16.0f, cardR, 46.0f);
     br->SetColor(pal.segTrackBg);
     rt->FillRoundedRectangle(D2D1::RoundedRect(rcSegTrack, 9.0f, 9.0f), br);
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         bool active = (g_st.themeMode == i);
         bool hov    = (g_st.hoverId == HIT_THEME_BASE + i);
         if (active) {
@@ -1747,7 +1747,7 @@ static void PaintMainWindow(HWND hwnd) {
 }
 
 static int HitTestDip(float x, float y) {
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         if (PtInDip(g_st.rcThemeSeg[i], x, y)) return HIT_THEME_BASE + i;
     }
     if (PtInDip(g_st.rcLinkLogo, x, y) || PtInDip(g_st.rcLinkSite, x, y)) return HIT_LINK_WEBSITE;
@@ -1785,7 +1785,7 @@ static void ShowToast(HWND hwnd, const wchar_t *msg) {
 
 static void HandleClick(HWND hwnd, int hit) {
     if (g_st.busy) return;
-    if (hit >= HIT_THEME_BASE && hit < HIT_THEME_BASE + 4) {
+    if (hit >= HIT_THEME_BASE && hit < HIT_THEME_BASE + 5) {
         int newMode = hit - HIT_THEME_BASE;
         if (newMode != g_st.themeMode) {
             g_st.themeMode = newMode;
@@ -2225,6 +2225,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
                     else if (_wcsicmp(argv[i + 1], L"apple") == 0)  AppleUi::g_st.themeMode = FlyTheme::THEME_APPLE;
                     else if (_wcsicmp(argv[i + 1], L"studio") == 0) AppleUi::g_st.themeMode = FlyTheme::THEME_STUDIO;
                     else if (_wcsicmp(argv[i + 1], L"auto") == 0)   AppleUi::g_st.themeMode = FlyTheme::THEME_AUTO;
+                    else if (_wcsicmp(argv[i + 1], L"glass") == 0)  AppleUi::g_st.themeMode = FlyTheme::THEME_GLASS;
                 }
             }
         }
