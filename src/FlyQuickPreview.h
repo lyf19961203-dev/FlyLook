@@ -5021,10 +5021,10 @@ static LRESULT CALLBACK DwgDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, L
                     std::wstring zipPath = std::wstring(tmpDir) + L"libredwg-0.15.9622-win64.zip";
 
                     // Streaming download via WinHTTP (supports system proxy automatically)
-                    HINTERNET hSess = WinHttpOpen(L"FlyLook/1.9.6", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    HINTERNET hSess = WinHttpOpen(L"FlyLook/1.9.7", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
                     if (!hSess) {
-                        hSess = WinHttpOpen(L"FlyLook/1.9.6", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                        hSess = WinHttpOpen(L"FlyLook/1.9.7", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
                     }
                     if (hSess) {

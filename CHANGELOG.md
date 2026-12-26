@@ -2,6 +2,14 @@
 
 All notable changes to **FlyLook** will be documented in this file.
 
+## [v1.9.7] - 2026-12-26
+
+### Added & Improved
+- **Lossless CAD/Vector Zoom up to `50000%` (`500×`)**: Raised vector max zoom from `1600%` to `50000%` (rasters remain `1600%`) and widened normalized viewport clamps across D2D PDF, WinRT PDF, PDFium, DXF, and SVG renderers.
+- **DXF In-Memory Geometry Cache & Fast Large-Image Thumbnails**: Cached parsed DXF segments, text labels, and IQR bounds by stream size + head/tail hash (`176.7 MB` DXF `500×` zoom tile drops to `~15 ms`, `0.5×0.5` crop to `~599 ms`). Added `WICBitmapInterpolationModeLinear` for `>12 MP` images and embedded EXIF/TIFF thumbnail reuse for `>4 MP` at `<=256 px`.
+- **Universal Cloud Sync Root Thumbnails (`IInitializeWithItem`)**: Implemented `IInitializeWithItem` in `NativeUniversalThumbnailProvider` and added universal `SyncRootManager` detection (`FlyLook.exe --fix-cloud-thumbs` + `scripts/enable-baidusync-thumbnails.ps1`) to fix Windows 11 Details Pane `>256 px` `0x8004B207` errors on BaiduSyncdisk and other sync roots missing `ThumbnailProvider`.
+- **Liquid Glass Theme & Multi-Platform Audit Fixes**: Added `THEME_GLASS` (`玻璃`) theme; fixed 1:1 crop-export aspect ratio (including rotated/flipped inverse mapping), `Esc` canceling crop mode, Web PWA `.dwg` open & non-PDF export `wPx`/`hPx`/rotation, website `CAD 插件` download card, and Android `<queries>` / `WRITE_EXTERNAL_STORAGE` / `ConvertDwgActivity` cache cleanup.
+
 ## [v1.9.6] - 2026-12-22
 
 ### Added

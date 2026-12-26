@@ -1,19 +1,19 @@
 {
-  "version": "v1.9.6",
+  "version": "v1.9.7",
   "download_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-latest-win64.zip",
   "latest_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-latest-win64.zip",
   "pdfium_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/pdfium-win64.zip",
   "github_url": "https://github.com/lyf19961203-dev/FlyLook/releases",
   "platforms": {
     "windows": {
-      "version": "v1.9.6",
+      "version": "v1.9.7",
       "status": "stable",
       "arch": "Windows 10 / 11 (64-bit)",
       "size": "~580 KB",
       "download_url": "./downloads/FlyLook-latest-win64.zip",
-      "versioned_file": "./downloads/FlyLook-v1.9.6-win64.zip",
+      "versioned_file": "./downloads/FlyLook-v1.9.7-win64.zip",
       "github_url": "https://github.com/lyf19961203-dev/FlyLook/releases",
-      "notes": "新增「玻璃」液态玻璃皮肤、顶栏「框选」居中最大化高清导出、空格预览 .dwg 自动切真矢量（带 DXF 缓存）、IQR 抗噪点包围盒与 WinHTTP 下载进度条。"
+      "notes": "v1.9.7：新增「玻璃」液态玻璃皮肤、DWG 真矢量预览与 50000% 无损放大、DXF 内存缓存（500× 瓦片 15ms）、框选导出 1:1 比例修复、旋转/镜像逆变换裁剪及云同步盘（百度网盘等）右侧详细信息面板通用缩略图支持。"
     },
     "android": {
       "version": "v0.4.19-beta",
