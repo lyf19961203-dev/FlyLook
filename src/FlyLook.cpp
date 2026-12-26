@@ -5435,7 +5435,7 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
     auto pushSeg = [&](double x1, double y1, double x2, double y2, uint32_t rgb) {
         if (!isfinite(x1) || !isfinite(y1) || !isfinite(x2) || !isfinite(y2)) return;
         if (fabs(x1) > 1e12 || fabs(y1) > 1e12 || fabs(x2) > 1e12 || fabs(y2) > 1e12) return;
-        if (segs.size() >= 180000) return;
+        if (segs.size() >= 600000) return;
         expandPt(x1, y1);
         expandPt(x2, y2);
         segs.push_back({x1, y1, x2, y2, rgb});
@@ -5602,7 +5602,7 @@ static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
     *outBitmap = nullptr;
 
     std::vector<uint8_t> raw;
-    if (!ReadStreamToVector(stm, 32u * 1024u * 1024u, raw) || raw.size() < 32) return E_FAIL;
+    if (!ReadStreamToVector(stm, 512u * 1024u * 1024u, raw) || raw.size() < 32) return E_FAIL;
 
     std::vector<DxfSeg> segs;
     double minX = 0, minY = 0, maxX = 0, maxY = 0;

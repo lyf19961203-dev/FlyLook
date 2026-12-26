@@ -4822,14 +4822,19 @@ static bool TryConvertDwgToTempDxf(const std::wstring &dwgPath, std::wstring &ou
                         CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         return false;
     }
-    WaitForSingleObject(pi.hProcess, 25000);
+    WaitForSingleObject(pi.hProcess, 60000);
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    if (code == 0 && GetFileAttributesW(tmpDxf.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        outTempDxf = tmpDxf;
-        return true;
+    // LibreDWG dwg2dxf returns non-zero warning bitmasks even when DXF export succeeds!
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (GetFileAttributesExW(tmpDxf.c_str(), GetFileExInfoStandard, &fad)) {
+        ULARGE_INTEGER u = {}; u.LowPart = fad.nFileSizeLow; u.HighPart = fad.nFileSizeHigh;
+        if (u.QuadPart > 256) {
+            outTempDxf = tmpDxf;
+            return true;
+        }
     }
     DeleteFileW(tmpDxf.c_str());
     return false;
