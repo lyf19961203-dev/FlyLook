@@ -5739,60 +5739,125 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
     return !segs.empty() && maxX >= minX && maxY >= minY;
 }
 
+struct DxfParsedCacheEntry {
+    uint64_t sizeBytes = 0;
+    uint64_t hash = 0;
+    std::vector<DxfSeg> segs;
+    std::vector<DxfText> texts;
+    double minX = 0, minY = 0, maxX = 0, maxY = 0;
+    bool valid = false;
+};
+static SRWLOCK g_dxfCacheLock = SRWLOCK_INIT;
+static DxfParsedCacheEntry g_dxfCache;
+
+static uint64_t HashStreamHeadTail(IStream *stm, uint64_t totalSize) {
+    uint64_t h = 14695981039346656037ull ^ totalSize;
+    auto mix = [&](const uint8_t *buf, size_t n) {
+        for (size_t i = 0; i < n; ++i) { h ^= buf[i]; h *= 1099511628211ull; }
+    };
+    const ULONG kChunk = 65536;
+    std::vector<uint8_t> buf(kChunk);
+    ULONG got = 0;
+    StreamSeekAbs(stm, 0);
+    if (SUCCEEDED(stm->Read(buf.data(), kChunk, &got)) && got > 0) mix(buf.data(), got);
+    if (totalSize > kChunk) {
+        LARGE_INTEGER pos; pos.QuadPart = static_cast<LONGLONG>(totalSize - kChunk);
+        if (SUCCEEDED(stm->Seek(pos, STREAM_SEEK_SET, nullptr))) {
+            got = 0;
+            if (SUCCEEDED(stm->Read(buf.data(), kChunk, &got)) && got > 0) mix(buf.data(), got);
+        }
+    }
+    StreamSeekAbs(stm, 0);
+    return h;
+}
+
 static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
                                         float normX, float normY, float normW, float normH,
                                         bool fitFromCap, UINT capEdge, HBITMAP *outBitmap) {
     if (!stm || !outBitmap) return E_INVALIDARG;
     *outBitmap = nullptr;
 
-    std::vector<uint8_t> raw;
-    if (!ReadStreamToVector(stm, 512u * 1024u * 1024u, raw) || raw.size() < 32) return E_FAIL;
+    STATSTG st = {};
+    uint64_t totalSize = 0;
+    if (SUCCEEDED(stm->Stat(&st, STATFLAG_NONAME))) totalSize = st.cbSize.QuadPart;
+    uint64_t keyHash = (totalSize >= 32) ? HashStreamHeadTail(stm, totalSize) : 0;
 
-    std::vector<DxfSeg> segs;
-    std::vector<DxfText> texts;
+    std::vector<DxfSeg> localSegs;
+    std::vector<DxfText> localTexts;
     double minX = 0, minY = 0, maxX = 0, maxY = 0;
-    if (!ParseAsciiDxfSegments(reinterpret_cast<const char *>(raw.data()), raw.size(), segs, minX, minY, maxX, maxY, &texts)) {
-        return E_FAIL;
+    bool cacheHit = false;
+
+    if (totalSize >= 32 && keyHash != 0) {
+        AcquireSRWLockShared(&g_dxfCacheLock);
+        if (g_dxfCache.valid && g_dxfCache.sizeBytes == totalSize && g_dxfCache.hash == keyHash) {
+            minX = g_dxfCache.minX; minY = g_dxfCache.minY;
+            maxX = g_dxfCache.maxX; maxY = g_dxfCache.maxY;
+            localSegs = g_dxfCache.segs;
+            localTexts = g_dxfCache.texts;
+            cacheHit = true;
+        }
+        ReleaseSRWLockShared(&g_dxfCacheLock);
     }
 
-    // Robust outlier rejection (IQR fence) so stray origin/annotation points never shrink the drawing into a corner!
-    if (segs.size() >= 32) {
-        std::vector<double> xs, ys;
-        size_t step = std::max<size_t>(1, segs.size() / 20000);
-        xs.reserve(segs.size() / step + 1);
-        ys.reserve(segs.size() / step + 1);
-        for (size_t i = 0; i < segs.size(); i += step) {
-            xs.push_back(0.5 * (segs[i].x1 + segs[i].x2));
-            ys.push_back(0.5 * (segs[i].y1 + segs[i].y2));
+    if (!cacheHit) {
+        std::vector<uint8_t> raw;
+        if (!ReadStreamToVector(stm, 512u * 1024u * 1024u, raw) || raw.size() < 32) return E_FAIL;
+        if (!ParseAsciiDxfSegments(reinterpret_cast<const char *>(raw.data()), raw.size(), localSegs, minX, minY, maxX, maxY, &localTexts)) {
+            return E_FAIL;
         }
-        std::sort(xs.begin(), xs.end());
-        std::sort(ys.begin(), ys.end());
-        auto pct = [](const std::vector<double> &v, double p) -> double {
-            size_t idx = std::min(v.size() - 1, static_cast<size_t>(p * (v.size() - 1)));
-            return v[idx];
-        };
-        double xq1 = pct(xs, 0.25), xq3 = pct(xs, 0.75);
-        double yq1 = pct(ys, 0.25), yq3 = pct(ys, 0.75);
-        double xiqr = std::max(1e-3, xq3 - xq1);
-        double yiqr = std::max(1e-3, yq3 - yq1);
-        double xLo = xq1 - 4.5 * xiqr, xHi = xq3 + 4.5 * xiqr;
-        double yLo = yq1 - 4.5 * yiqr, yHi = yq3 + 4.5 * yiqr;
-        double rMinX = 1e30, rMinY = 1e30, rMaxX = -1e30, rMaxY = -1e30;
-        size_t kept = 0;
-        for (const auto &s : segs) {
-            double mx = 0.5 * (s.x1 + s.x2);
-            double my = 0.5 * (s.y1 + s.y2);
-            if (mx < xLo || mx > xHi || my < yLo || my > yHi) continue;
-            rMinX = std::min(rMinX, std::min(s.x1, s.x2));
-            rMaxX = std::max(rMaxX, std::max(s.x1, s.x2));
-            rMinY = std::min(rMinY, std::min(s.y1, s.y2));
-            rMaxY = std::max(rMaxY, std::max(s.y1, s.y2));
-            ++kept;
+        // Robust outlier rejection (IQR fence) so stray origin/annotation points never shrink the drawing into a corner!
+        if (localSegs.size() >= 32) {
+            std::vector<double> xs, ys;
+            size_t step = std::max<size_t>(1, localSegs.size() / 20000);
+            xs.reserve(localSegs.size() / step + 1);
+            ys.reserve(localSegs.size() / step + 1);
+            for (size_t i = 0; i < localSegs.size(); i += step) {
+                xs.push_back(0.5 * (localSegs[i].x1 + localSegs[i].x2));
+                ys.push_back(0.5 * (localSegs[i].y1 + localSegs[i].y2));
+            }
+            std::sort(xs.begin(), xs.end());
+            std::sort(ys.begin(), ys.end());
+            auto pct = [](const std::vector<double> &v, double p) -> double {
+                size_t idx = std::min(v.size() - 1, static_cast<size_t>(p * (v.size() - 1)));
+                return v[idx];
+            };
+            double xq1 = pct(xs, 0.25), xq3 = pct(xs, 0.75);
+            double yq1 = pct(ys, 0.25), yq3 = pct(ys, 0.75);
+            double xiqr = std::max(1e-3, xq3 - xq1);
+            double yiqr = std::max(1e-3, yq3 - yq1);
+            double xLo = xq1 - 4.5 * xiqr, xHi = xq3 + 4.5 * xiqr;
+            double yLo = yq1 - 4.5 * yiqr, yHi = yq3 + 4.5 * yiqr;
+            double rMinX = 1e30, rMinY = 1e30, rMaxX = -1e30, rMaxY = -1e30;
+            size_t kept = 0;
+            for (const auto &s : localSegs) {
+                double mx = 0.5 * (s.x1 + s.x2);
+                double my = 0.5 * (s.y1 + s.y2);
+                if (mx < xLo || mx > xHi || my < yLo || my > yHi) continue;
+                rMinX = std::min(rMinX, std::min(s.x1, s.x2));
+                rMaxX = std::max(rMaxX, std::max(s.x1, s.x2));
+                rMinY = std::min(rMinY, std::min(s.y1, s.y2));
+                rMaxY = std::max(rMaxY, std::max(s.y1, s.y2));
+                ++kept;
+            }
+            if (kept >= localSegs.size() / 2 && rMaxX > rMinX && rMaxY > rMinY) {
+                minX = rMinX; maxX = rMaxX; minY = rMinY; maxY = rMaxY;
+            }
         }
-        if (kept >= segs.size() / 2 && rMaxX > rMinX && rMaxY > rMinY) {
-            minX = rMinX; maxX = rMaxX; minY = rMinY; maxY = rMaxY;
+        if (totalSize >= 32 && keyHash != 0) {
+            AcquireSRWLockExclusive(&g_dxfCacheLock);
+            g_dxfCache.sizeBytes = totalSize;
+            g_dxfCache.hash = keyHash;
+            g_dxfCache.segs = localSegs;
+            g_dxfCache.texts = localTexts;
+            g_dxfCache.minX = minX; g_dxfCache.minY = minY;
+            g_dxfCache.maxX = maxX; g_dxfCache.maxY = maxY;
+            g_dxfCache.valid = true;
+            ReleaseSRWLockExclusive(&g_dxfCacheLock);
         }
     }
+
+    const std::vector<DxfSeg> &segs = localSegs;
+    const std::vector<DxfText> &texts = localTexts;
 
     double spanX = std::max(1e-6, maxX - minX);
     double spanY = std::max(1e-6, maxY - minY);
@@ -6082,14 +6147,34 @@ public:
             UINT srcW = 0, srcH = 0;
             if (SUCCEEDED(hr) && frame) hr = frame->GetSize(&srcW, &srcH);
             if (SUCCEEDED(hr) && srcW > 0 && srcH > 0) {
+                IWICBitmapSource *baseSrc = frame;
+                IWICBitmapSource *embThumb = nullptr;
+                // Fast path: reuse high-enough embedded EXIF/TIFF thumbnail for large images (>4MP) at <=256px
+                if (cx <= 256 && static_cast<uint64_t>(srcW) * srcH > 4000000ull) {
+                    if (SUCCEEDED(frame->GetThumbnail(&embThumb)) && embThumb) {
+                        UINT tw = 0, th = 0;
+                        if (SUCCEEDED(embThumb->GetSize(&tw, &th)) && (tw >= cx || th >= cx) && th > 0 && srcH > 0) {
+                            double srcR = static_cast<double>(srcW) / srcH;
+                            double thR = static_cast<double>(tw) / th;
+                            if (std::fabs(srcR - thR) <= srcR * 0.06) {
+                                baseSrc = embThumb;
+                                srcW = tw; srcH = th;
+                            }
+                        }
+                        if (baseSrc != embThumb) { SafeRelease(embThumb); }
+                    }
+                }
                 int dstW = static_cast<int>(srcW), dstH = static_cast<int>(srcH);
                 if (srcW > cx || srcH > cx) {
                     FitDimensions(static_cast<float>(srcW), static_cast<float>(srcH), cx, dstW, dstH);
                 }
-                IWICBitmapSource *src = frame;
+                IWICBitmapSource *src = baseSrc;
                 if (static_cast<UINT>(dstW) != srcW || static_cast<UINT>(dstH) != srcH) {
+                    WICBitmapInterpolationMode interp = (static_cast<uint64_t>(srcW) * srcH > 12000000ull)
+                        ? WICBitmapInterpolationModeLinear
+                        : WICBitmapInterpolationModeFant;
                     if (SUCCEEDED(wic->CreateBitmapScaler(&scaler)) &&
-                        SUCCEEDED(scaler->Initialize(frame, static_cast<UINT>(dstW), static_cast<UINT>(dstH), WICBitmapInterpolationModeFant))) {
+                        SUCCEEDED(scaler->Initialize(baseSrc, static_cast<UINT>(dstW), static_cast<UINT>(dstH), interp))) {
                         src = scaler;
                     } else {
                         dstW = static_cast<int>(srcW); dstH = static_cast<int>(srcH);
@@ -6099,6 +6184,7 @@ public:
                 if (SUCCEEDED(hr)) {
                     hr = conv->Initialize(src, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
                 }
+                SafeRelease(embThumb);
                 if (SUCCEEDED(hr)) {
                     BITMAPINFO bmi = {};
                     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
