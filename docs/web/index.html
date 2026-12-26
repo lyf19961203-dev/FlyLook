@@ -288,17 +288,37 @@
         </select>
       </label>
       <label style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+        <span style="color:var(--sub);flex:0 0 72px;">尺寸模式</span>
+        <select id="expMode" style="flex:1;background:#10131A;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 10px;">
+          <option value="native">原精度 / 1:1 原始像素</option>
+          <option value="dpi" selected>按分辨率 (DPI · 常规 72)</option>
+          <option value="px">按最大边长 (px · 最高 12000)</option>
+        </select>
+      </label>
+      <label id="expDpiRow" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+        <span style="color:var(--sub);flex:0 0 72px;">分辨率</span>
+        <select id="expDpi" style="flex:1;background:#10131A;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 10px;">
+          <option value="72" selected>72 DPI（常规屏幕 / 网页 · 默认）</option>
+          <option value="96">96 DPI（标准）</option>
+          <option value="150">150 DPI（清晰预览）</option>
+          <option value="300">300 DPI（印刷标准）</option>
+          <option value="600">600 DPI（超精印刷）</option>
+        </select>
+      </label>
+      <label id="expSizeRow" style="display:none;align-items:center;justify-content:space-between;gap:10px;">
         <span style="color:var(--sub);flex:0 0 72px;">预设尺寸</span>
         <select id="expSizePreset" style="flex:1;background:#10131A;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 10px;">
+          <option value="1024">1024 px（小图 / 预览）</option>
           <option value="2048">2048 px（网页 / 微信）</option>
           <option value="3000">3000 px（高清）</option>
           <option value="4096" selected>4096 px（4K 超清）</option>
           <option value="6000">6000 px（印刷级）</option>
           <option value="8000">8000 px（超大幅面）</option>
+          <option value="12000">12000 px（极限超清）</option>
           <option value="custom">自定义像素…</option>
         </select>
       </label>
-      <label style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+      <label id="expMaxPxRow" style="display:none;align-items:center;justify-content:space-between;gap:10px;">
         <span style="color:var(--sub);flex:0 0 72px;">最大边长</span>
         <input id="expMaxPx" type="number" min="256" max="12000" step="1" value="4096" style="flex:1;background:#10131A;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 10px;" />
       </label>
@@ -1157,8 +1177,9 @@ async function shareLosslessPdf() {
   }
 }
 
-async function renderPageToExportBlob(p, mime, maxEdgePx, quality) {
+async function renderPageToExportBlob(p, mime, mode, dpi, maxEdgePx, quality) {
   const safeMax = Math.max(256, Math.min(12000, Number(maxEdgePx) || 4096));
+  const safeDpi = Math.max(36, Math.min(1200, Number(dpi) || 72));
   const canvas = document.createElement("canvas");
   const ctx = canvas.getContext("2d");
   const isJpeg = mime === "image/jpeg";
@@ -1170,7 +1191,8 @@ async function renderPageToExportBlob(p, mime, maxEdgePx, quality) {
     const totalRot = ((p.rotation || 0) + (p.rotateDelta || 0)) % 360;
     const baseVp = page.getViewport({ scale: 1, rotation: totalRot });
     const baseMax = Math.max(baseVp.width, baseVp.height) || 1;
-    let scale = safeMax / baseMax;
+    let scale = mode === "native" ? 1 : (mode === "dpi" ? (safeDpi / 72) : (safeMax / baseMax));
+    if (baseMax * scale > 12000) scale = 12000 / baseMax;
     const MAX_CANVAS_AREA = 64000000; // safe ceiling for mobile browsers
     if ((baseVp.width * scale) * (baseVp.height * scale) > MAX_CANVAS_AREA) {
       scale = Math.sqrt(MAX_CANVAS_AREA / Math.max(1, baseVp.width * baseVp.height));
@@ -1197,7 +1219,7 @@ async function renderPageToExportBlob(p, mime, maxEdgePx, quality) {
     });
     const natW = img.naturalWidth || img.width || 1;
     const natH = img.naturalHeight || img.height || 1;
-    let scale = safeMax / Math.max(natW, natH);
+    let scale = mode === "px" ? (safeMax / Math.max(natW, natH)) : 1; // native & dpi keep true source pixels
     const MAX_CANVAS_AREA = 64000000;
     if ((natW * scale) * (natH * scale) > MAX_CANVAS_AREA) {
       scale = Math.sqrt(MAX_CANVAS_AREA / Math.max(1, natW * natH));
@@ -1224,12 +1246,14 @@ async function runExportCurrentImage(shouldShare) {
   const p = state.pages[state.currentIndex];
   if (!p) return;
   const mime = $("expFmt").value;
+  const mode = $("expMode").value;
+  const dpi = Number($("expDpi").value) || 72;
   const maxPx = Number($("expMaxPx").value) || 4096;
-  const quality = Number($("expQuality").value) || 0.95;
+  const quality = Number($("expQuality").value) || 0.92;
   $("exportImgModal").classList.add("hidden");
-  toast("正在高清渲染导出…");
+  toast("正在渲染导出…");
   try {
-    const res = await renderPageToExportBlob(p, mime, maxPx, quality);
+    const res = await renderPageToExportBlob(p, mime, mode, dpi, maxPx, quality);
     if (shouldShare) {
       const file = new File([res.blob], res.outName, { type: mime });
       if (navigator.canShare && navigator.canShare({ files: [file] })) {
@@ -1341,6 +1365,12 @@ $("btnExportImg").onclick = () => {
 $("expFmt").onchange = () => {
   const isLossy = $("expFmt").value !== "image/png";
   $("expQualityRow").style.display = isLossy ? "flex" : "none";
+};
+$("expMode").onchange = () => {
+  const m = $("expMode").value;
+  $("expDpiRow").style.display = m === "dpi" ? "flex" : "none";
+  $("expSizeRow").style.display = m === "px" ? "flex" : "none";
+  $("expMaxPxRow").style.display = m === "px" ? "flex" : "none";
 };
 $("expSizePreset").onchange = () => {
   const v = $("expSizePreset").value;

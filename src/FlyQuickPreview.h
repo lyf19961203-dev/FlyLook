@@ -4528,34 +4528,52 @@ static bool CopyCurrentBitmapToClipboard(HWND hwnd) {
 }
 
 struct ExportImageOptions {
+    int sizeMode = 0;      // 0=原精度/1:1, 1=按分辨率(DPI), 2=按最大边长(px)
+    int dpi = 72;          // 36..1200 (default 72 for screen/non-print)
     int maxEdgePx = 4096;  // 256..12000
     int formatIdx = 0;     // 0=PNG, 1=JPEG, 2=BMP
-    int jpegQuality = 95;  // 1..100
+    int jpegQuality = 92;  // 1..100
     bool openFolder = false;
     bool accepted = false;
 };
 
-static ExportImageOptions g_lastExportOpts = { 4096, 0, 95, false, false };
+static ExportImageOptions g_lastExportOpts = { 1, 72, 4096, 0, 92, false, false };
 
 struct ExportDlgState {
     ExportImageOptions opts;
+    double pageWMm = 0.0;
+    double pageHMm = 0.0;
     HWND hFmt = nullptr;
+    HWND hMode = nullptr;
+    HWND hDpiPreset = nullptr;
+    HWND hDpiEdit = nullptr;
+    HWND hDpiLbl = nullptr;
     HWND hPreset = nullptr;
     HWND hCustomPx = nullptr;
+    HWND hPxLbl = nullptr;
+    HWND hCalcHint = nullptr;
     HWND hQuality = nullptr;
     HWND hQualityLbl = nullptr;
     HWND hOpenFolder = nullptr;
     bool done = false;
 };
 
-static const int kExportSizePresets[] = { 2048, 3000, 4096, 6000, 8000, 10000, 12000 };
+static const int kExportDpiPresets[] = { 72, 96, 150, 300, 600 };
+static const wchar_t *kExportDpiLabels[] = {
+    L"72 DPI（常规屏幕 / 网页 · 默认）",
+    L"96 DPI（Windows 标准）",
+    L"150 DPI（清晰预览）",
+    L"300 DPI（印刷标准）",
+    L"600 DPI（超精印刷）"
+};
+static const int kExportSizePresets[] = { 1024, 2048, 3000, 4096, 6000, 8000, 12000 };
 static const wchar_t *kExportSizeLabels[] = {
-    L"2048 px（网页 / 微信预览）",
+    L"1024 px（小图 / 预览）",
+    L"2048 px（网页 / 微信）",
     L"3000 px（高清）",
     L"4096 px（4K 超清）",
     L"6000 px（印刷级）",
-    L"8000 px（超大幅面 / 海报）",
-    L"10000 px（极清母版）",
+    L"8000 px（超大幅面）",
     L"12000 px（极限超清）",
     L"自定义像素…"
 };
@@ -4567,6 +4585,57 @@ static const wchar_t *kExportQualityLabels[] = {
     L"85%（标准分享）",
     L"75%（轻巧体积）"
 };
+
+static void UpdateExportDlgCalcHint(ExportDlgState *st) {
+    if (!st || !st->hCalcHint) return;
+    int mode = static_cast<int>(SendMessageW(st->hMode, CB_GETCURSEL, 0, 0));
+    bool hasPhys = (st->pageWMm > 0.5 && st->pageHMm > 0.5);
+    EnableWindow(st->hDpiPreset, mode == 1);
+    EnableWindow(st->hDpiEdit, mode == 1);
+    EnableWindow(st->hDpiLbl, mode == 1);
+    EnableWindow(st->hPreset, mode == 2);
+    EnableWindow(st->hCustomPx, mode == 2);
+    EnableWindow(st->hPxLbl, mode == 2);
+
+    wchar_t hint[160] = {};
+    if (mode == 0) {
+        if (hasPhys) {
+            int pw = std::max(1, static_cast<int>(std::lround(st->pageWMm / 25.4 * 72.0)));
+            int ph = std::max(1, static_cast<int>(std::lround(st->pageHMm / 25.4 * 72.0)));
+            _snwprintf(hint, 159, L"原精度 1:1：约 %d × %d px (72 DPI)", pw, ph);
+        } else {
+            wcscpy(hint, L"原精度 1:1：保留源文件原始像素尺寸");
+        }
+    } else if (mode == 1) {
+        wchar_t dbuf[32] = {};
+        GetWindowTextW(st->hDpiEdit, dbuf, 31);
+        int dpi = std::max(36, std::min(1200, _wtoi(dbuf) > 0 ? _wtoi(dbuf) : 72));
+        if (hasPhys) {
+            int pw = std::max(1, static_cast<int>(std::lround(st->pageWMm / 25.4 * dpi)));
+            int ph = std::max(1, static_cast<int>(std::lround(st->pageHMm / 25.4 * dpi)));
+            int maxE = std::max(pw, ph);
+            if (maxE > 12000) {
+                _snwprintf(hint, 159, L"换算约 %d × %d px（超过 12000px 将自动收窄）", pw, ph);
+            } else {
+                _snwprintf(hint, 159, L"换算约 %d × %d px（写入 %d DPI 元数据）", pw, ph, dpi);
+            }
+        } else {
+            _snwprintf(hint, 159, L"将写入 %d DPI 元数据（位图保留原始像素比例）", dpi);
+        }
+    } else {
+        wchar_t pbuf[32] = {};
+        GetWindowTextW(st->hCustomPx, pbuf, 31);
+        int px = std::max(256, std::min(12000, _wtoi(pbuf) > 0 ? _wtoi(pbuf) : 4096));
+        if (hasPhys) {
+            double maxMm = std::max(st->pageWMm, st->pageHMm);
+            int eqDpi = std::max(1, static_cast<int>(std::lround(px / (maxMm / 25.4))));
+            _snwprintf(hint, 159, L"最大边 %d px（当前物理尺寸 ≈ %d DPI）", px, eqDpi);
+        } else {
+            _snwprintf(hint, 159, L"最大边长 %d px（支持 256 – 12000 px）", px);
+        }
+    }
+    SetWindowTextW(st->hCalcHint, hint);
+}
 
 static LRESULT CALLBACK ExportOptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto *st = reinterpret_cast<ExportDlgState *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -4588,6 +4657,24 @@ static LRESULT CALLBACK ExportOptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
                 EnableWindow(st->hQualityLbl, isJpg);
                 return 0;
             }
+            if (id == 106 && code == CBN_SELCHANGE) {
+                UpdateExportDlgCalcHint(st);
+                return 0;
+            }
+            if (id == 107 && code == CBN_SELCHANGE) {
+                int sel = static_cast<int>(SendMessageW(st->hDpiPreset, CB_GETCURSEL, 0, 0));
+                if (sel >= 0 && sel < static_cast<int>(ARRAYSIZE(kExportDpiPresets))) {
+                    wchar_t buf[32] = {};
+                    _snwprintf(buf, 31, L"%d", kExportDpiPresets[sel]);
+                    SetWindowTextW(st->hDpiEdit, buf);
+                }
+                UpdateExportDlgCalcHint(st);
+                return 0;
+            }
+            if ((id == 108 || id == 103) && code == EN_CHANGE) {
+                UpdateExportDlgCalcHint(st);
+                return 0;
+            }
             if (id == 102 && code == CBN_SELCHANGE) {
                 int sel = static_cast<int>(SendMessageW(st->hPreset, CB_GETCURSEL, 0, 0));
                 if (sel >= 0 && sel < static_cast<int>(ARRAYSIZE(kExportSizePresets))) {
@@ -4598,15 +4685,25 @@ static LRESULT CALLBACK ExportOptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
                     SetFocus(st->hCustomPx);
                     SendMessageW(st->hCustomPx, EM_SETSEL, 0, -1);
                 }
+                UpdateExportDlgCalcHint(st);
                 return 0;
             }
             if (id == IDOK) {
+                st->opts.sizeMode = std::max(0, std::min(2, static_cast<int>(SendMessageW(st->hMode, CB_GETCURSEL, 0, 0))));
+                wchar_t dbuf[32] = {};
+                GetWindowTextW(st->hDpiEdit, dbuf, 31);
+                int dpi = _wtoi(dbuf);
+                if (dpi < 36) dpi = 72;
+                if (dpi > 1200) dpi = 1200;
+                st->opts.dpi = dpi;
+
                 wchar_t buf[32] = {};
                 GetWindowTextW(st->hCustomPx, buf, 31);
                 int px = _wtoi(buf);
                 if (px < 256) px = 256;
                 if (px > 12000) px = 12000;
                 st->opts.maxEdgePx = px;
+
                 st->opts.formatIdx = std::max(0, std::min(2, static_cast<int>(SendMessageW(st->hFmt, CB_GETCURSEL, 0, 0))));
                 int qSel = static_cast<int>(SendMessageW(st->hQuality, CB_GETCURSEL, 0, 0));
                 if (qSel >= 0 && qSel < static_cast<int>(ARRAYSIZE(kExportQualityPresets))) {
@@ -4637,7 +4734,53 @@ static LRESULT CALLBACK ExportOptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-static bool ShowExportImageOptionsDialog(HWND owner, const wchar_t *srcExt, ExportImageOptions &outOpts) {
+static bool TryConvertDwgToTempDxf(const std::wstring &dwgPath, std::wstring &outTempDxf) {
+    outTempDxf.clear();
+    std::wstring candidates[2];
+    candidates[0] = GetInstallDir() + L"\\engines\\dwg2dxf.exe";
+    wchar_t localApp[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", localApp, MAX_PATH) > 0) {
+        candidates[1] = std::wstring(localApp) + L"\\FlyLook\\engines\\dwg2dxf.exe";
+    }
+    std::wstring exePath;
+    for (const auto &c : candidates) {
+        if (!c.empty() && GetFileAttributesW(c.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            exePath = c;
+            break;
+        }
+    }
+    if (exePath.empty()) return false;
+
+    wchar_t tmpDir[MAX_PATH] = {};
+    if (GetTempPathW(MAX_PATH, tmpDir) == 0) return false;
+    std::wstring tmpDxf = std::wstring(tmpDir) + L"flylook_dwg_" + std::to_wstring(GetTickCount64()) + L".dxf";
+    std::wstring cmd = L"\"" + exePath + L"\" -y -o \"" + tmpDxf + L"\" \"" + dwgPath + L"\"";
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(L'\0');
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(exePath.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, 25000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (code == 0 && GetFileAttributesW(tmpDxf.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        outTempDxf = tmpDxf;
+        return true;
+    }
+    DeleteFileW(tmpDxf.c_str());
+    return false;
+}
+
+static bool ShowExportImageOptionsDialog(HWND owner, const wchar_t *srcExt, double pageWMm, double pageHMm, ExportImageOptions &outOpts) {
     static bool s_reg = false;
     const wchar_t *kCls = L"FlyLookExportOptionsDlg";
     if (!s_reg) {
@@ -4654,8 +4797,10 @@ static bool ShowExportImageOptionsDialog(HWND owner, const wchar_t *srcExt, Expo
     ExportDlgState st;
     st.opts = g_lastExportOpts;
     st.opts.accepted = false;
+    st.pageWMm = pageWMm;
+    st.pageHMm = pageHMm;
 
-    const int W = 420, H = 315;
+    const int W = 450, H = 415;
     RECT rcOwner = {};
     GetWindowRect(owner, &rcOwner);
     int x = rcOwner.left + ((rcOwner.right - rcOwner.left) - W) / 2;
@@ -4681,9 +4826,33 @@ static bool ShowExportImageOptionsDialog(HWND owner, const wchar_t *srcExt, Expo
     SendMessageW(st.hFmt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"BMP（无损位图 · 自动白底）"));
     SendMessageW(st.hFmt, CB_SETCURSEL, st.opts.formatIdx, 0);
 
-    HWND lbl2 = CreateWindowW(L"STATIC", L"预设尺寸：", WS_CHILD | WS_VISIBLE, 22, 64, 96, 22, dlg, nullptr, hi, nullptr);
+    HWND lblMode = CreateWindowW(L"STATIC", L"尺寸模式：", WS_CHILD | WS_VISIBLE, 22, 62, 96, 22, dlg, nullptr, hi, nullptr);
+    st.hMode = CreateWindowW(L"COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
+                             120, 58, 286, 160, dlg, reinterpret_cast<HMENU>(106), hi, nullptr);
+    SendMessageW(st.hMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"按原精度 / 1:1 原始像素导出"));
+    SendMessageW(st.hMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"按分辨率 (DPI) 导出（常规 72 DPI）"));
+    SendMessageW(st.hMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"按最大边长 (px) 导出（最高 12000）"));
+    SendMessageW(st.hMode, CB_SETCURSEL, st.opts.sizeMode, 0);
+
+    st.hDpiLbl = CreateWindowW(L"STATIC", L"分辨率 (DPI)：", WS_CHILD | WS_VISIBLE, 22, 102, 96, 22, dlg, nullptr, hi, nullptr);
+    st.hDpiPreset = CreateWindowW(L"COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
+                                  120, 98, 204, 200, dlg, reinterpret_cast<HMENU>(107), hi, nullptr);
+    int matchedDpi = 0;
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kExportDpiLabels)); ++i) {
+        SendMessageW(st.hDpiPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kExportDpiLabels[i]));
+        if (kExportDpiPresets[i] == st.opts.dpi) matchedDpi = i;
+    }
+    SendMessageW(st.hDpiPreset, CB_SETCURSEL, matchedDpi, 0);
+    st.hDpiEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"72",
+                                  WS_CHILD | WS_VISIBLE | ES_NUMBER | WS_TABSTOP,
+                                  332, 98, 74, 24, dlg, reinterpret_cast<HMENU>(108), hi, nullptr);
+    wchar_t dpiBuf[32] = {};
+    _snwprintf(dpiBuf, 31, L"%d", st.opts.dpi);
+    SetWindowTextW(st.hDpiEdit, dpiBuf);
+
+    st.hPxLbl = CreateWindowW(L"STATIC", L"最大边长：", WS_CHILD | WS_VISIBLE, 22, 142, 96, 22, dlg, nullptr, hi, nullptr);
     st.hPreset = CreateWindowW(L"COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
-                               120, 60, 246, 260, dlg, reinterpret_cast<HMENU>(102), hi, nullptr);
+                               120, 138, 204, 260, dlg, reinterpret_cast<HMENU>(102), hi, nullptr);
     int matchedPreset = static_cast<int>(ARRAYSIZE(kExportSizePresets));
     for (int i = 0; i < static_cast<int>(ARRAYSIZE(kExportSizeLabels)); ++i) {
         SendMessageW(st.hPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kExportSizeLabels[i]));
@@ -4692,20 +4861,19 @@ static bool ShowExportImageOptionsDialog(HWND owner, const wchar_t *srcExt, Expo
         }
     }
     SendMessageW(st.hPreset, CB_SETCURSEL, matchedPreset, 0);
-
-    HWND lbl3 = CreateWindowW(L"STATIC", L"最大边长：", WS_CHILD | WS_VISIBLE, 22, 104, 96, 22, dlg, nullptr, hi, nullptr);
     st.hCustomPx = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"4096",
                                    WS_CHILD | WS_VISIBLE | ES_NUMBER | WS_TABSTOP,
-                                   120, 100, 110, 24, dlg, reinterpret_cast<HMENU>(103), hi, nullptr);
+                                   332, 138, 74, 24, dlg, reinterpret_cast<HMENU>(103), hi, nullptr);
     wchar_t pxBuf[32] = {};
     _snwprintf(pxBuf, 31, L"%d", st.opts.maxEdgePx);
     SetWindowTextW(st.hCustomPx, pxBuf);
-    HWND lblUnit = CreateWindowW(L"STATIC", L"px（支持 256 – 12000）", WS_CHILD | WS_VISIBLE, 238, 104, 140, 22, dlg, nullptr, hi, nullptr);
 
-    st.hQualityLbl = CreateWindowW(L"STATIC", L"JPEG 精度：", WS_CHILD | WS_VISIBLE, 22, 144, 96, 22, dlg, nullptr, hi, nullptr);
+    st.hCalcHint = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 120, 170, 290, 20, dlg, nullptr, hi, nullptr);
+
+    st.hQualityLbl = CreateWindowW(L"STATIC", L"JPEG 精度：", WS_CHILD | WS_VISIBLE, 22, 204, 96, 22, dlg, nullptr, hi, nullptr);
     st.hQuality = CreateWindowW(L"COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
-                                120, 140, 246, 200, dlg, reinterpret_cast<HMENU>(104), hi, nullptr);
-    int matchedQ = 1;
+                                120, 200, 286, 200, dlg, reinterpret_cast<HMENU>(104), hi, nullptr);
+    int matchedQ = 2;
     for (int i = 0; i < static_cast<int>(ARRAYSIZE(kExportQualityLabels)); ++i) {
         SendMessageW(st.hQuality, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kExportQualityLabels[i]));
         if (kExportQualityPresets[i] == st.opts.jpegQuality) matchedQ = i;
@@ -4720,24 +4888,27 @@ static bool ShowExportImageOptionsDialog(HWND owner, const wchar_t *srcExt, Expo
                        extCheck == L".sketch" || extCheck == L".fig" ||
                        extCheck == L".afdesign" || extCheck == L".afphoto" || extCheck == L".afpub");
     const wchar_t *tipTxt = isEmbedded
-        ? L"🔒 纯本地处理 · 零上传 | 提示：当前格式仅内嵌预览图，放大导出不会提升清晰度"
-        : L"🔒 纯本地处理 · 零上传 | 矢量文件（PDF/AI/SVG/DXF）按所选像素重新渲染";
-    HWND lblTip = CreateWindowW(L"STATIC", tipTxt, WS_CHILD | WS_VISIBLE, 22, 180, 366, 22, dlg, nullptr, hi, nullptr);
+        ? L"🔒 纯本地处理 · 零上传\n提示：当前格式仅内嵌预览图（若已装可选模块 dwg2dxf.exe 将自动矢量渲染）"
+        : L"🔒 纯本地处理 · 零上传\n矢量文件按所选 DPI/px 重新渲染，并写入真实 DPI 元数据";
+    HWND lblTip = CreateWindowW(L"STATIC", tipTxt, WS_CHILD | WS_VISIBLE, 22, 240, 392, 36, dlg, nullptr, hi, nullptr);
     st.hOpenFolder = CreateWindowW(L"BUTTON", L"导出完成后打开所在文件夹", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                                   22, 206, 220, 22, dlg, reinterpret_cast<HMENU>(105), hi, nullptr);
+                                   22, 284, 240, 22, dlg, reinterpret_cast<HMENU>(105), hi, nullptr);
     if (st.opts.openFolder) SendMessageW(st.hOpenFolder, BM_SETCHECK, BST_CHECKED, 0);
 
     HWND btnOk = CreateWindowW(L"BUTTON", L"选择保存位置…", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
-                               180, 236, 120, 30, dlg, reinterpret_cast<HMENU>(IDOK), hi, nullptr);
+                               200, 326, 122, 32, dlg, reinterpret_cast<HMENU>(IDOK), hi, nullptr);
     HWND btnCancel = CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                                   308, 236, 78, 30, dlg, reinterpret_cast<HMENU>(IDCANCEL), hi, nullptr);
+                                   330, 326, 78, 32, dlg, reinterpret_cast<HMENU>(IDCANCEL), hi, nullptr);
 
     setFont(lbl1); setFont(st.hFmt);
-    setFont(lbl2); setFont(st.hPreset);
-    setFont(lbl3); setFont(st.hCustomPx); setFont(lblUnit);
+    setFont(lblMode); setFont(st.hMode);
+    setFont(st.hDpiLbl); setFont(st.hDpiPreset); setFont(st.hDpiEdit);
+    setFont(st.hPxLbl); setFont(st.hPreset); setFont(st.hCustomPx);
+    setFont(st.hCalcHint);
     setFont(st.hQualityLbl); setFont(st.hQuality);
     setFont(lblTip); setFont(st.hOpenFolder);
     setFont(btnOk); setFont(btnCancel);
+    UpdateExportDlgCalcHint(&st);
 
     EnableWindow(owner, FALSE);
     MSG msg = {};
@@ -4776,8 +4947,10 @@ static bool ExportCurrentImageToFile(HWND hwnd) {
     if (!EnsureRenderDllLoaded() || !g_pfnRenderPreview) return false;
 
     std::wstring srcExtForTip = LowerExt(srcPath);
+    double pageWMm = (!isOverview && g_v.current) ? static_cast<double>(g_v.current->visual.pageWidthMm) : 0.0;
+    double pageHMm = (!isOverview && g_v.current) ? static_cast<double>(g_v.current->visual.pageHeightMm) : 0.0;
     ExportImageOptions opts;
-    if (!ShowExportImageOptionsDialog(hwnd, srcExtForTip.c_str(), opts)) return false;
+    if (!ShowExportImageOptionsDialog(hwnd, srcExtForTip.c_str(), pageWMm, pageHMm, opts)) return false;
 
     int pageIdx = isOverview ? std::max(0, g_v.pdfSelectedCard) : std::max(0, g_v.currentPage);
     int renderPage = pageIdx;
@@ -4836,12 +5009,46 @@ static bool ExportCurrentImageToFile(HWND hwnd) {
     }
 
     SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    std::wstring renderPath = srcPath;
+    std::wstring tempDxf;
+    if (LowerExt(srcPath) == L".dwg") {
+        if (TryConvertDwgToTempDxf(srcPath, tempDxf)) {
+            renderPath = tempDxf;
+        }
+    }
+    int targetMaxPx = opts.maxEdgePx;
+    double targetDpi = 72.0;
+    if (opts.sizeMode == 0) {
+        // Native 1:1 precision: 0 for raster/PSD/images, 72 DPI for physical vector docs
+        if (pageWMm > 0.5 && pageHMm > 0.5) {
+            targetMaxPx = std::max(64, std::min(12000, static_cast<int>(std::lround(std::max(pageWMm, pageHMm) / 25.4 * 72.0))));
+            targetDpi = 72.0;
+        } else {
+            targetMaxPx = 0;
+            targetDpi = 72.0;
+        }
+    } else if (opts.sizeMode == 1) {
+        targetDpi = static_cast<double>(std::max(36, std::min(1200, opts.dpi)));
+        if (pageWMm > 0.5 && pageHMm > 0.5) {
+            targetMaxPx = std::max(64, std::min(12000, static_cast<int>(std::lround(std::max(pageWMm, pageHMm) / 25.4 * targetDpi))));
+        } else {
+            targetMaxPx = 0; // raster keeps native pixels and stamps requested DPI metadata
+        }
+    } else {
+        targetMaxPx = std::max(256, std::min(12000, opts.maxEdgePx));
+        if (pageWMm > 0.5 && pageHMm > 0.5) {
+            targetDpi = std::max(1.0, static_cast<double>(targetMaxPx) / (std::max(pageWMm, pageHMm) / 25.4));
+        }
+    }
+
     FlyPreviewResult r = {};
-    if (FAILED(g_pfnRenderPreview(srcPath.c_str(), opts.maxEdgePx, renderPage, &r)) || !r.hBitmap) {
+    if (FAILED(g_pfnRenderPreview(renderPath.c_str(), targetMaxPx, renderPage, &r)) || !r.hBitmap) {
+        if (!tempDxf.empty()) DeleteFileW(tempDxf.c_str());
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         ShowViewerToast(hwnd, L"导出图片失败：无法渲染当前页面");
         return false;
     }
+    if (!tempDxf.empty()) DeleteFileW(tempDxf.c_str());
 
     bool ok = false;
     int outW = 0, outH = 0;
@@ -4950,6 +5157,7 @@ static bool ExportCurrentImageToFile(HWND hwnd) {
                             props->Write(1, &opt, &var);
                         }
                         if (SUCCEEDED(frame->Initialize(props))) {
+                            frame->SetResolution(targetDpi, targetDpi);
                             WICPixelFormatGUID outFmt = encFmt;
                             frame->SetPixelFormat(&outFmt);
                             if (SUCCEEDED(frame->WriteSource(src, nullptr)) &&

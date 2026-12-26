@@ -13,7 +13,7 @@
       "download_url": "./downloads/FlyLook-latest-win64.zip",
       "versioned_file": "./downloads/FlyLook-v1.9.6-win64.zip",
       "github_url": "https://github.com/lyf19961203-dev/FlyLook/releases",
-      "notes": "新增 Ctrl+E 高清导出图片（支持 PNG/JPEG/BMP、可选 256–12000 px 尺寸与 JPEG 精度，保留透明与旋转镜像），并包含 PDFium 会话缓存与零落盘 CMYK 补丁、3 槽滑窗预取、零拷贝 GPU 上传与单进程多窗口预览。"
+      "notes": "新增 Ctrl+E 三模式导出图片（1:1 原精度 / 按 DPI 分辨率默认 72 DPI 并写入真实元数据 / 按最大边长最高 12000 px），内置可选 dwg2dxf.exe 矢量转换接口；含 PDFium 会话缓存、零落盘 CMYK 补丁与单进程多窗口预览。"
     },
     "android": {
       "version": "v0.4.14-beta",
