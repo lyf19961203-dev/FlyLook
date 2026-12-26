@@ -5432,13 +5432,20 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
         if (y < minY) minY = y;
         if (y > maxY) maxY = y;
     };
-    auto pushSeg = [&](double x1, double y1, double x2, double y2, uint32_t rgb) {
+    auto pushSegTo = [&](std::vector<DxfSeg> &dst, double x1, double y1, double x2, double y2, uint32_t rgb, bool trackBounds) {
         if (!isfinite(x1) || !isfinite(y1) || !isfinite(x2) || !isfinite(y2)) return;
         if (fabs(x1) > 1e12 || fabs(y1) > 1e12 || fabs(x2) > 1e12 || fabs(y2) > 1e12) return;
-        if (segs.size() >= 600000) return;
-        expandPt(x1, y1);
-        expandPt(x2, y2);
-        segs.push_back({x1, y1, x2, y2, rgb});
+        if (trackBounds) {
+            if (dst.size() >= 600000) return;
+            expandPt(x1, y1);
+            expandPt(x2, y2);
+        } else {
+            if (dst.size() >= 8000) return;
+        }
+        dst.push_back({x1, y1, x2, y2, rgb});
+    };
+    auto pushSeg = [&](double x1, double y1, double x2, double y2, uint32_t rgb) {
+        pushSegTo(segs, x1, y1, x2, y2, rgb, true);
     };
 
     size_t pos = 0;
@@ -5455,10 +5462,15 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
         return true;
     };
 
+    std::unordered_map<std::string, std::vector<DxfSeg>> blocks;
+    std::string curBlockName;
+    bool inBlocks = false;
     bool inEntities = false;
     std::string curType;
+    std::string insName;
     double x1 = 0, y1 = 0, x2 = 0, y2 = 0, x3 = 0, y3 = 0, x4 = 0, y4 = 0;
     double radius = 0, startDeg = 0, endDeg = 360, ratio = 1.0;
+    double sx = 1.0, sy = 1.0;
     int colorAci = 7, flags = 0;
     bool hasX1 = false, hasY1 = false, hasX2 = false, hasY2 = false;
     std::vector<std::pair<double, double>> polyPts;
@@ -5468,18 +5480,46 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
     uint32_t polyColor = AciToRgb(7);
     std::vector<std::pair<double, double>> oldPolyPts;
 
+    auto emitBlockInsert = [&](const std::string &name, double ix, double iy, double scaleX, double scaleY, double rotDeg,
+                               std::vector<DxfSeg> &dst, bool trackBounds) {
+        auto it = blocks.find(name);
+        if (it == blocks.end() || it->second.empty()) return;
+        double rad = rotDeg * 3.14159265358979323846 / 180.0;
+        double cs = cos(rad), sn = sin(rad);
+        for (const auto &bs : it->second) {
+            double ax = bs.x1 * scaleX, ay = bs.y1 * scaleY;
+            double bx = bs.x2 * scaleX, by = bs.y2 * scaleY;
+            double rx1 = ix + ax * cs - ay * sn;
+            double ry1 = iy + ax * sn + ay * cs;
+            double rx2 = ix + bx * cs - by * sn;
+            double ry2 = iy + bx * sn + by * cs;
+            pushSegTo(dst, rx1, ry1, rx2, ry2, bs.rgb, trackBounds);
+            if (trackBounds && dst.size() >= 600000) break;
+        }
+    };
+
     auto flushEntity = [&]() {
+        bool trackBounds = inEntities && !inBlocks;
+        std::vector<DxfSeg> *target = trackBounds ? &segs : (inBlocks && !curBlockName.empty() ? &blocks[curBlockName] : nullptr);
+        if (!target) return;
+        auto emit = [&](double ax, double ay, double bx, double by, uint32_t c) {
+            pushSegTo(*target, ax, ay, bx, by, c, trackBounds);
+        };
         uint32_t col = AciToRgb(colorAci);
         if (curType == "LINE") {
-            if (hasX1 && hasY1 && hasX2 && hasY2) pushSeg(x1, y1, x2, y2, col);
-        } else if (curType == "LWPOLYLINE" || curType == "SPLINE") {
+            if (hasX1 && hasY1 && hasX2 && hasY2) emit(x1, y1, x2, y2, col);
+        } else if (curType == "LWPOLYLINE" || curType == "SPLINE" || curType == "HATCH") {
             if (polyPts.size() >= 2) {
                 for (size_t i = 0; i + 1 < polyPts.size(); ++i) {
-                    pushSeg(polyPts[i].first, polyPts[i].second, polyPts[i + 1].first, polyPts[i + 1].second, col);
+                    emit(polyPts[i].first, polyPts[i].second, polyPts[i + 1].first, polyPts[i + 1].second, col);
                 }
-                if ((flags & 1) && polyPts.size() >= 3) {
-                    pushSeg(polyPts.back().first, polyPts.back().second, polyPts.front().first, polyPts.front().second, col);
+                if (((flags & 1) || curType == "HATCH") && polyPts.size() >= 3) {
+                    emit(polyPts.back().first, polyPts.back().second, polyPts.front().first, polyPts.front().second, col);
                 }
+            }
+        } else if (curType == "INSERT") {
+            if (hasX1 && hasY1 && !insName.empty()) {
+                emitBlockInsert(insName, x1, y1, sx, sy, startDeg, *target, trackBounds);
             }
         } else if (curType == "CIRCLE") {
             if (hasX1 && hasY1 && radius > 0.0) {
@@ -5488,7 +5528,7 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
                 for (int i = 1; i <= N; ++i) {
                     double a = (2.0 * 3.14159265358979323846 * i) / N;
                     double nx = x1 + radius * cos(a), ny = y1 + radius * sin(a);
-                    pushSeg(prevX, prevY, nx, ny, col);
+                    emit(prevX, prevY, nx, ny, col);
                     prevX = nx; prevY = ny;
                 }
             }
@@ -5502,7 +5542,7 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
                 for (int i = 1; i <= steps; ++i) {
                     double a = a0 + (a1 - a0) * i / steps;
                     double nx = x1 + radius * cos(a), ny = y1 + radius * sin(a);
-                    pushSeg(prevX, prevY, nx, ny, col);
+                    emit(prevX, prevY, nx, ny, col);
                     prevX = nx; prevY = ny;
                 }
             }
@@ -5518,26 +5558,26 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
                     double lx = majLen * cos(a), ly = minLen * sin(a);
                     double nx = x1 + lx * cos(rot) - ly * sin(rot);
                     double ny = y1 + lx * sin(rot) + ly * cos(rot);
-                    if (i > 0) pushSeg(px, py, nx, ny, col);
+                    if (i > 0) emit(px, py, nx, ny, col);
                     px = nx; py = ny;
                 }
             }
         } else if (curType == "SOLID" || curType == "3DFACE") {
             if (hasX1 && hasY1 && hasX2 && hasY2) {
-                pushSeg(x1, y1, x2, y2, col);
-                pushSeg(x2, y2, x3, y3, col);
-                pushSeg(x3, y3, x4, y4, col);
-                pushSeg(x4, y4, x1, y1, col);
+                emit(x1, y1, x2, y2, col);
+                emit(x2, y2, x3, y3, col);
+                emit(x3, y3, x4, y4, col);
+                emit(x4, y4, x1, y1, col);
             }
         } else if (curType == "VERTEX" && inPolyline) {
             if (hasX1 && hasY1) oldPolyPts.emplace_back(x1, y1);
         } else if (curType == "SEQEND" && inPolyline) {
             if (oldPolyPts.size() >= 2) {
                 for (size_t i = 0; i + 1 < oldPolyPts.size(); ++i) {
-                    pushSeg(oldPolyPts[i].first, oldPolyPts[i].second, oldPolyPts[i + 1].first, oldPolyPts[i + 1].second, polyColor);
+                    emit(oldPolyPts[i].first, oldPolyPts[i].second, oldPolyPts[i + 1].first, oldPolyPts[i + 1].second, polyColor);
                 }
                 if ((polyFlags & 1) && oldPolyPts.size() >= 3) {
-                    pushSeg(oldPolyPts.back().first, oldPolyPts.back().second, oldPolyPts.front().first, oldPolyPts.front().second, polyColor);
+                    emit(oldPolyPts.back().first, oldPolyPts.back().second, oldPolyPts.front().first, oldPolyPts.front().second, polyColor);
                 }
             }
             oldPolyPts.clear();
@@ -5548,17 +5588,32 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
     std::string codeStr, valStr;
     while (readLine(codeStr) && readLine(valStr)) {
         int code = atoi(codeStr.c_str());
-        if (code == 2 && !inEntities) {
-            if (valStr == "ENTITIES") inEntities = true;
+        if (code == 2 && !inEntities && !inBlocks) {
+            if (valStr == "BLOCKS") { inBlocks = true; curBlockName.clear(); }
+            else if (valStr == "ENTITIES") { inEntities = true; }
             continue;
         }
-        if (!inEntities) continue;
+        if (inBlocks && curType == "BLOCK" && code == 2 && curBlockName.empty()) {
+            curBlockName = valStr;
+            continue;
+        }
+        if (!inBlocks && !inEntities) continue;
         if (code == 0) {
             flushEntity();
-            if (valStr == "ENDSEC" || valStr == "EOF") break;
+            if (valStr == "ENDSEC") {
+                inBlocks = false;
+                inEntities = false;
+                curBlockName.clear();
+                curType.clear();
+                continue;
+            }
+            if (valStr == "EOF") break;
+            if (valStr == "ENDBLK") { curBlockName.clear(); curType.clear(); continue; }
             curType = valStr;
+            insName.clear();
             x1 = y1 = x2 = y2 = x3 = y3 = x4 = y4 = 0.0;
             radius = 0.0; startDeg = 0.0; endDeg = 360.0; ratio = 1.0;
+            sx = 1.0; sy = 1.0;
             colorAci = 7; flags = 0;
             hasX1 = hasY1 = hasX2 = hasY2 = false;
             polyPts.clear();
@@ -5571,11 +5626,18 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
             }
             continue;
         }
-        if (curType == "LWPOLYLINE" || curType == "SPLINE") {
+        if (curType == "LWPOLYLINE" || curType == "SPLINE" || curType == "HATCH") {
             if (code == 10 || code == 11) { pendingX = atof(valStr.c_str()); hasPendingX = true; }
             else if ((code == 20 || code == 21) && hasPendingX) { polyPts.emplace_back(pendingX, atof(valStr.c_str())); hasPendingX = false; }
             else if (code == 70) flags = atoi(valStr.c_str());
             else if (code == 62) colorAci = atoi(valStr.c_str());
+        } else if (curType == "INSERT") {
+            if (code == 2) insName = valStr;
+            else if (code == 10) { x1 = atof(valStr.c_str()); hasX1 = true; }
+            else if (code == 20) { y1 = atof(valStr.c_str()); hasY1 = true; }
+            else if (code == 41) { double v = atof(valStr.c_str()); if (fabs(v) > 1e-6) sx = v; }
+            else if (code == 42) { double v = atof(valStr.c_str()); if (fabs(v) > 1e-6) sy = v; }
+            else if (code == 50) startDeg = atof(valStr.c_str());
         } else {
             if (code == 10) { x1 = atof(valStr.c_str()); hasX1 = true; }
             else if (code == 20) { y1 = atof(valStr.c_str()); hasY1 = true; }
