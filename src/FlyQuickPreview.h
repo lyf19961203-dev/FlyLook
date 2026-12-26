@@ -5409,7 +5409,7 @@ static bool ExportCurrentImageToFile(HWND hwnd, const ExportCropRect *crop = nul
     double pageWMm = (!isOverview && g_v.current) ? static_cast<double>(g_v.current->visual.pageWidthMm) : 0.0;
     double pageHMm = (!isOverview && g_v.current) ? static_cast<double>(g_v.current->visual.pageHeightMm) : 0.0;
     if (crop) {
-        if (crop->nw > 0.002f && crop->nh > 0.002f) {
+        if (crop->nw > 0.00001f && crop->nh > 0.00001f) {
             if (pageWMm > 0.5 && pageHMm > 0.5) {
                 pageWMm *= static_cast<double>(crop->nw);
                 pageHMm *= static_cast<double>(crop->nh);
@@ -5510,15 +5510,23 @@ static bool ExportCurrentImageToFile(HWND hwnd, const ExportCropRect *crop = nul
 
     FlyPreviewResult r = {};
     bool usedVecCrop = false;
-    if (crop && g_pfnRenderVectorRegion && crop->nw > 0.002f && crop->nh > 0.002f) {
+    if (crop && g_pfnRenderVectorRegion && crop->nw > 0.00001f && crop->nh > 0.00001f) {
         std::wstring rExt = LowerExt(renderPath);
         if (rExt == L".pdf" || rExt == L".ai" || rExt == L".svg" || rExt == L".dxf") {
-            float aspect = crop->nw / std::max(0.001f, crop->nh);
-            if (pageWMm > 0.5 && pageHMm > 0.5) aspect = static_cast<float>(pageWMm / std::max(0.5, pageHMm));
-            int outW = targetMaxPx > 0 ? targetMaxPx : 2400;
-            int outH = targetMaxPx > 0 ? targetMaxPx : 2400;
-            if (aspect >= 1.0f) outH = std::max(16, static_cast<int>(std::lround(outW / aspect)));
-            else outW = std::max(16, static_cast<int>(std::lround(outH * aspect)));
+            // Use exact rendered pixel dimensions so normalized crop fractions map 1:1 to true visual aspect ratio!
+            double refFullW = (!isOverview && g_v.current && g_v.current->visual.renderedWidth > 0)
+                                  ? static_cast<double>(g_v.current->visual.renderedWidth)
+                                  : ((pageWMm > 0.5 && crop->nw > 0.00001f) ? (pageWMm / static_cast<double>(crop->nw)) : 1.0);
+            double refFullH = (!isOverview && g_v.current && g_v.current->visual.renderedHeight > 0)
+                                  ? static_cast<double>(g_v.current->visual.renderedHeight)
+                                  : ((pageHMm > 0.5 && crop->nh > 0.00001f) ? (pageHMm / static_cast<double>(crop->nh)) : 1.0);
+            double aspect = (static_cast<double>(crop->nw) * refFullW) /
+                            std::max(1e-6, static_cast<double>(crop->nh) * refFullH);
+            int maxEdge = targetMaxPx > 0 ? targetMaxPx : 2400;
+            int outW = maxEdge;
+            int outH = maxEdge;
+            if (aspect >= 1.0) outH = std::max(16, static_cast<int>(std::lround(maxEdge / aspect)));
+            else outW = std::max(16, static_cast<int>(std::lround(maxEdge * aspect)));
             if (SUCCEEDED(g_pfnRenderVectorRegion(renderPath.c_str(), renderPage,
                                                   crop->nx, crop->ny, crop->nw, crop->nh,
                                                   outW, outH, &r.hBitmap)) && r.hBitmap) {
@@ -6620,12 +6628,12 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 double ah = g_v.lastArtB - g_v.lastArtT;
                 if (x1 - x0 > 12.0f && y1 - y0 > 12.0f && aw > 1.0 && ah > 1.0) {
                     ExportCropRect cr;
-                    cr.nx = static_cast<float>(std::max(0.0, std::min(0.99, (x0 - g_v.lastArtL) / aw)));
-                    cr.ny = static_cast<float>(std::max(0.0, std::min(0.99, (y0 - g_v.lastArtT) / ah)));
-                    float nx1 = static_cast<float>(std::max(0.01, std::min(1.0, (x1 - g_v.lastArtL) / aw)));
-                    float ny1 = static_cast<float>(std::max(0.01, std::min(1.0, (y1 - g_v.lastArtT) / ah)));
-                    cr.nw = std::max(0.005f, nx1 - cr.nx);
-                    cr.nh = std::max(0.005f, ny1 - cr.ny);
+                    cr.nx = static_cast<float>(std::max(0.0, std::min(0.99999, (x0 - g_v.lastArtL) / aw)));
+                    cr.ny = static_cast<float>(std::max(0.0, std::min(0.99999, (y0 - g_v.lastArtT) / ah)));
+                    float nx1 = static_cast<float>(std::max(0.00001, std::min(1.0, (x1 - g_v.lastArtL) / aw)));
+                    float ny1 = static_cast<float>(std::max(0.00001, std::min(1.0, (y1 - g_v.lastArtT) / ah)));
+                    cr.nw = std::max(0.00001f, nx1 - cr.nx);
+                    cr.nh = std::max(0.00001f, ny1 - cr.ny);
                     ExportCurrentImageToFile(hwnd, &cr);
                 }
                 return 0;

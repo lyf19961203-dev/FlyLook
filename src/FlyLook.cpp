@@ -5815,6 +5815,21 @@ static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
     double vyTop = worldT - fullH * std::max(0.0f, std::min(0.99999f, normY));
     double vh  = fullH  * std::max(0.00001f, std::min(1.0f - normY, normH));
 
+    // Guarantee 1:1 isotropic scaling when rendering cropped regions so circles stay perfectly round!
+    if (!fitFromCap && vw > 1e-9 && vh > 1e-9) {
+        int maxEdge = std::max(artW, artH);
+        double worldAspect = vw / vh;
+        if (worldAspect >= 1.0) {
+            artW = maxEdge;
+            artH = std::max(16, static_cast<int>(std::lround(static_cast<double>(maxEdge) / worldAspect)));
+        } else {
+            artH = maxEdge;
+            artW = std::max(16, static_cast<int>(std::lround(static_cast<double>(maxEdge) * worldAspect)));
+        }
+        artW = std::max(16, std::min(artW, 12000));
+        artH = std::max(16, std::min(artH, 12000));
+    }
+
     struct D2DLockGuard {
         D2DLockGuard() { AcquireSRWLockExclusive(&g_d2dRenderLock); }
         ~D2DLockGuard() { ReleaseSRWLockExclusive(&g_d2dRenderLock); }
