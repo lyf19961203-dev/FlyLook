@@ -38,14 +38,14 @@ if ($oldVer -eq $newVer) {
 Write-Host ("Bumping FlyLook Windows version: v{0} -> v{1}{2}" -f $oldVer, $newVer, $(if ($DryRun) { " (DryRun)" } else { "" })) -ForegroundColor Cyan
 
 $targets = @(
-    @{ Path = "src\FlyLookApp.cpp";    Pairs = @(@("L`"v$oldVer`"", "L`"v$newVer`"")) }
+    @{ Path = "src\FlyLookApp.cpp";    Pairs = @(,@("L`"v$oldVer`"", "L`"v$newVer`"")) }
     @{ Path = "src\FlyLookApp.rc";     Pairs = @(@($oldComma, $newComma), @("`"$oldDot4\0`"", "`"$newDot4\0`""), @("`"$oldVer\0`"", "`"$newVer\0`"")) }
     @{ Path = "src\FlyLookDll.rc";     Pairs = @(@($oldComma, $newComma), @("`"$oldDot4\0`"", "`"$newDot4\0`""), @("`"$oldVer\0`"", "`"$newVer\0`"")) }
-    @{ Path = "src\FlyQuickPreview.h"; Pairs = @(@("FlyLook/$oldVer", "FlyLook/$newVer")) }
-    @{ Path = "docs\version.json";     Pairs = @(@("v$oldVer", "v$newVer")) }
-    @{ Path = "docs\index.html";       Pairs = @(@("v$oldVer", "v$newVer")) }
-    @{ Path = "README.md";             Pairs = @(@("FlyLook-v$oldVer-win64.zip", "FlyLook-v$newVer-win64.zip")) }
-    @{ Path = "README_EN.md";          Pairs = @(@("FlyLook-v$oldVer-win64.zip", "FlyLook-v$newVer-win64.zip")) }
+    @{ Path = "src\FlyQuickPreview.h"; Pairs = @(,@("FlyLook/$oldVer", "FlyLook/$newVer")) }
+    @{ Path = "docs\version.json";     Pairs = @(,@("v$oldVer", "v$newVer")) }
+    @{ Path = "docs\index.html";       Pairs = @(,@("v$oldVer", "v$newVer")) }
+    @{ Path = "README.md";             Pairs = @(,@("FlyLook-v$oldVer-win64.zip", "FlyLook-v$newVer-win64.zip")) }
+    @{ Path = "README_EN.md";          Pairs = @(,@("FlyLook-v$oldVer-win64.zip", "FlyLook-v$newVer-win64.zip")) }
 )
 
 foreach ($t in $targets) {
