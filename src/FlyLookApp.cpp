@@ -1982,8 +1982,13 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     }
                     g_st.updSilentCheck = false;
                 } else {
-                    g_st.updState = FlyUpdater::UpdateState::Error;
-                    g_st.updErr = res->errMsg;
+                    if (g_st.updSilentCheck) {
+                        g_st.updState = FlyUpdater::UpdateState::Idle;
+                    } else {
+                        g_st.updState = FlyUpdater::UpdateState::Error;
+                        g_st.updErr = res->errMsg;
+                    }
+                    g_st.updSilentCheck = false;
                 }
                 delete res;
                 ComputeLayoutRects();

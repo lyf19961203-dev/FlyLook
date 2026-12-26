@@ -9,7 +9,7 @@
       "version": "v1.9.6",
       "status": "stable",
       "arch": "Windows 10 / 11 (64-bit)",
-      "size": "~572 KB",
+      "size": "~580 KB",
       "download_url": "./downloads/FlyLook-latest-win64.zip",
       "versioned_file": "./downloads/FlyLook-v1.9.6-win64.zip",
       "github_url": "https://github.com/lyf19961203-dev/FlyLook/releases",
@@ -21,7 +21,7 @@
       "arch": "Android 8.0+ (APK)",
       "size": "~3.2 MB",
       "download_url": "./downloads/FlyLook-Android-v0.4.19-beta-debug-apk.zip",
-      "apk_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-Android-v0.4.19-beta.apk",
+      "apk_url": "./downloads/FlyLook-Android-v0.4.19-beta.apk",
       "github_url": "https://github.com/lyf19961203-dev/FlyLook/releases",
       "notes": "启动静默检查更新并自动亮起「检查更新」小红点；导出弹窗含实时 DPI/PX 换算提示与一键按需安装 CAD 插件入口，已修复微信/QQ .dwg 分享与真实 DPI 元数据写入。"
     },
@@ -29,7 +29,7 @@
       "version": "0.1.0",
       "status": "ready",
       "size": "~13.4 MB",
-      "apk_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-CAD-Plugin.apk",
+      "apk_url": "./downloads/FlyLook-CAD-Plugin.apk",
       "notes": "独立 GPLv3 CAD 插件（内置 GNU LibreDWG 0.13.3 arm64-v8a），支持真矢量 DWG 转 DXF。"
     },
     "ios": {

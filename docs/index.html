@@ -257,7 +257,7 @@
       <div class="eyebrow"><i></i>Windows / Android / iOS 多端生态 · 零强依赖 · 开源免费 · 国内直连</div>
       <h1>为设计师打造的极速缩略图、矢量无损看图与多 PDF 合并工具</h1>
       <p class="subtitle">
-        无需安装 Adobe 或 Ghostscript，Windows 主包仅约 550 KB。按空格 0.1 秒高清预览 AI、PSD、PDF、SVG、EPS、CDR、CAD 与常见图片；支持 1600% 矢量无损放大、多 PDF 无损合并与最高 12000 px 导出图片。<strong>🔒 纯本地处理 · 零上传 · 开源免费。</strong>
+        无需安装 Adobe 或 Ghostscript，Windows 主包仅约 580 KB。按空格 0.1 秒高清预览 AI、PSD、PDF、SVG、EPS、CDR、CAD 与常见图片；矢量/CAD 最高支持 50000% 无损放大（位图 1600%）、多 PDF 无损合并与最高 12000 px 导出图片。<strong>🔒 纯本地处理 · 零上传 · 开源免费。</strong>
       </p>
       <div class="cta-row">
         <a id="dlPrimary" class="btn btn-primary" href="./downloads/FlyLook-latest-win64.zip" download="FlyLook-latest-win64.zip">
@@ -286,9 +286,9 @@
             <div class="dl-title">Windows 桌面版</div>
             <span class="badge badge-stable" id="winBadge">v1.9.6 · 稳定版</span>
           </div>
-          <div class="dl-meta" id="winMeta">Windows 10 / 11 (64-bit) · ~550 KB</div>
+          <div class="dl-meta" id="winMeta">Windows 10 / 11 (64-bit) · ~580 KB</div>
           <p class="dl-desc" id="winNotes">
-            极速资源管理器缩略图 + 空格高清矢量预览。v1.9.6 新增 <strong>Ctrl+E 高清导出图片</strong>（可选 PNG/JPEG/BMP、最大边长最高 <strong>12000 px</strong> 与精度），并升级 PDFium 会话缓存、零落盘 CMYK 补丁、3 槽滑窗预取与单进程多窗口预览。
+            新增「玻璃」液态玻璃皮肤、顶栏「框选」居中最大化高清导出、空格预览 .dwg 自动切真矢量（最高 50000% 无损放大）、IQR 抗噪点包围盒与 WinHTTP 下载进度条。
           </p>
           <div class="dl-actions">
             <a id="winDlBtn" class="btn btn-primary btn-sm" href="./downloads/FlyLook-latest-win64.zip" download="FlyLook-latest-win64.zip">直接下载</a>
@@ -308,6 +308,7 @@
           </p>
           <div class="dl-actions">
             <a id="andDlBtn" class="btn btn-primary btn-sm" href="./downloads/FlyLook-Android-v0.4.19-beta.apk" download="FlyLook-Android-v0.4.19-beta.apk">下载 APK</a>
+            <a id="cadPluginBtn" class="btn btn-secondary btn-sm" href="./downloads/FlyLook-CAD-Plugin.apk" download="FlyLook-CAD-Plugin.apk">CAD 插件 (13.4 MB)</a>
             <a id="andGhBtn" class="btn btn-secondary btn-sm" href="https://github.com/lyf19961203-dev/FlyLook/releases" target="_blank">GitHub 备用</a>
           </div>
           <div style="margin-top:8px;font-size:11.5px;color:var(--muted);">推荐直接下载（国内直连）· 打不开时用 GitHub 备用</div>
@@ -618,6 +619,14 @@
               gh.textContent = 'GitHub 备用';
               gh.setAttribute('target', '_blank');
               gh.removeAttribute('download');
+            }
+          }
+          if (p.cad_plugin && p.cad_plugin.status === 'ready' && p.cad_plugin.apk_url) {
+            const cbtn = document.getElementById('cadPluginBtn');
+            if (cbtn) {
+              cbtn.href = p.cad_plugin.apk_url;
+              cbtn.setAttribute('download', p.cad_plugin.apk_url.split('/').pop() || 'FlyLook-CAD-Plugin.apk');
+              if (p.cad_plugin.size) cbtn.textContent = `CAD 插件 (${p.cad_plugin.size})`;
             }
           }
           if (p.ios) {

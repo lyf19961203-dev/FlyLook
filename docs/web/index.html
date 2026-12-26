@@ -767,6 +767,8 @@ async function loadFiles(fileList, append = false) {
           kind: "image",
           pageIndex: 0,
           rotateDelta: 0,
+          wPx: psd.wPx,
+          hPx: psd.hPx,
           wPt: psd.wPt,
           hPt: psd.hPt,
           thumbUrl: psd.url,
@@ -780,24 +782,22 @@ async function loadFiles(fileList, append = false) {
         const bytes = new Uint8Array(await file.arrayBuffer());
         const dwg = parseDwgPreview(bytes);
         const dims = await decodeImageDims(dwg.url);
+        state.sources.set(srcId, { id: srcId, name: file.name, kind: "dwg", badge: "DWG", badgeCls: "dwg" });
         state.pages.push({
           uid: state.uidSeq++,
           srcId,
-          kind: "dwg",
-          label: "DWG",
-          badgeCls: "dwg",
-          fileName: file.name,
+          kind: "image",
           pageIndex: 0,
+          rotateDelta: 0,
           wPx: dims.w,
           hPx: dims.h,
-          wPt: dims.w,
-          hPt: dims.h,
+          wPt: dims.w ? dims.w * 72 / 96 : 0,
+          hPt: dims.h ? dims.h * 72 / 96 : 0,
           thumbUrl: dwg.url,
           previewUrl: dwg.url,
           dimText: `${dims.w}×${dims.h}px`,
           extraInfo: dwg.extraInfo,
-          rotation: 0,
-          rotateDelta: 0
+          name: file.name
         });
         added++;
       } else if (info.kind === "cdr" || info.kind === "sketch" || info.kind === "fig") {
@@ -811,6 +811,8 @@ async function loadFiles(fileList, append = false) {
             kind: "image",
             pageIndex: idx,
             rotateDelta: 0,
+            wPx: im.wPx || 0,
+            hPx: im.hPx || 0,
             wPt: im.wPx ? im.wPx * 72 / 96 : 0,
             hPt: im.hPx ? im.hPx * 72 / 96 : 0,
             thumbUrl: im.url,
@@ -831,6 +833,8 @@ async function loadFiles(fileList, append = false) {
           kind: "image",
           pageIndex: 0,
           rotateDelta: 0,
+          wPx: dims.w || 0,
+          hPx: dims.h || 0,
           wPt: dims.w ? dims.w * 72 / 96 : 0,
           hPt: dims.h ? dims.h * 72 / 96 : 0,
           thumbUrl: url,
@@ -1363,18 +1367,25 @@ async function renderPageToExportBlob(p, mime, mode, dpi, maxEdgePx, quality) {
     });
     const natW = img.naturalWidth || img.width || 1;
     const natH = img.naturalHeight || img.height || 1;
+    const rot = (((p.rotateDelta || 0) % 360) + 360) % 360;
     let scale = mode === "px" ? (safeMax / Math.max(natW, natH)) : 1; // native & dpi keep true source pixels
     const MAX_CANVAS_AREA = 64000000;
     if ((natW * scale) * (natH * scale) > MAX_CANVAS_AREA) {
       scale = Math.sqrt(MAX_CANVAS_AREA / Math.max(1, natW * natH));
     }
-    canvas.width = Math.max(1, Math.round(natW * scale));
-    canvas.height = Math.max(1, Math.round(natH * scale));
+    const drawW = Math.max(1, Math.round(natW * scale));
+    const drawH = Math.max(1, Math.round(natH * scale));
+    canvas.width = (rot === 90 || rot === 270) ? drawH : drawW;
+    canvas.height = (rot === 90 || rot === 270) ? drawW : drawH;
     if (isJpeg) {
       ctx.fillStyle = "#FFFFFF";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
     }
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    ctx.save();
+    ctx.translate(canvas.width / 2, canvas.height / 2);
+    if (rot !== 0) ctx.rotate(rot * Math.PI / 180);
+    ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+    ctx.restore();
   }
 
   const rawBlob = await new Promise((resolve, reject) => {
@@ -1509,6 +1520,8 @@ function updateExportCalcHint() {
   const mode = $("expMode").value;
   const dpi = Number($("expDpi").value) || 72;
   const maxPx = Math.max(256, Math.min(12000, Number($("expMaxPx").value) || 4096));
+  const fmt = $("expFmt").value;
+  const dpiNote = fmt === "image/webp" ? "WebP 不写入 DPI 元数据" : `写入 ${mode === "dpi" ? dpi : 72} DPI 元数据`;
   if (cur.kind === "pdf") {
     const bw = cur.wPt || 595, bh = cur.hPt || 842;
     const baseMax = Math.max(bw, bh) || 1;
@@ -1516,7 +1529,7 @@ function updateExportCalcHint() {
       el.textContent = `原精度 1:1：约 ${Math.round(bw)} × ${Math.round(bh)} px (72 DPI)`;
     } else if (mode === "dpi") {
       const s = Math.min(dpi / 72, 12000 / baseMax);
-      el.textContent = `换算约 ${Math.round(bw * s)} × ${Math.round(bh * s)} px（写入 ${dpi} DPI 元数据）`;
+      el.textContent = `换算约 ${Math.round(bw * s)} × ${Math.round(bh * s)} px（${dpiNote}）`;
     } else {
       const s = maxPx / baseMax;
       const eqDpi = Math.max(1, Math.round(maxPx / (baseMax / 72)));
@@ -1527,7 +1540,7 @@ function updateExportCalcHint() {
     if (mode === "px") {
       el.textContent = `最大边 ${maxPx} px（源图 ${nw}×${nh} px）`;
     } else {
-      el.textContent = `原精度 1:1：保持源图 ${nw}×${nh} px（写入 ${mode === "dpi" ? dpi : 72} DPI 元数据）`;
+      el.textContent = `原精度 1:1：保持源图 ${nw}×${nh} px（${dpiNote}）`;
     }
   }
 }
@@ -1549,6 +1562,7 @@ $("btnExportImg").onclick = () => {
 $("expFmt").onchange = () => {
   const isLossy = $("expFmt").value !== "image/png";
   $("expQualityRow").style.display = isLossy ? "flex" : "none";
+  updateExportCalcHint();
 };
 $("expMode").onchange = () => {
   const m = $("expMode").value;
@@ -1558,7 +1572,13 @@ $("expMode").onchange = () => {
   updateExportCalcHint();
 };
 $("expDpi").onchange = () => updateExportCalcHint();
-$("expMaxPx").oninput = () => updateExportCalcHint();
+$("expMaxPx").oninput = () => {
+  const v = $("expMaxPx").value.trim();
+  const preset = $("expSizePreset");
+  const matched = Array.from(preset.options).some(o => o.value === v && v !== "custom");
+  preset.value = matched ? v : "custom";
+  updateExportCalcHint();
+};
 $("expSizePreset").onchange = () => {
   const v = $("expSizePreset").value;
   if (v !== "custom") $("expMaxPx").value = v;
@@ -1609,11 +1629,21 @@ $("singleView").addEventListener("touchend", (e) => {
   }
 }, { passive: true });
 
-// Desktop drag & drop open
+// Desktop drag & drop open (works on both home dropzone and active preview stage)
 const dz = $("dropzone");
-["dragenter", "dragover"].forEach(ev => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add("dragover"); }));
-["dragleave", "drop"].forEach(ev => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove("dragover"); }));
-dz.addEventListener("drop", (e) => loadFiles(e.dataTransfer.files, false));
+["dragenter", "dragover"].forEach(ev => window.addEventListener(ev, (e) => {
+  e.preventDefault();
+  if (dz && !state.pages.length) dz.classList.add("dragover");
+}));
+["dragleave", "drop"].forEach(ev => window.addEventListener(ev, (e) => {
+  e.preventDefault();
+  if (dz) dz.classList.remove("dragover");
+}));
+window.addEventListener("drop", (e) => {
+  if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+    loadFiles(e.dataTransfer.files, false);
+  }
+});
 
 // Keyboard shortcuts
 window.addEventListener("keydown", (e) => {

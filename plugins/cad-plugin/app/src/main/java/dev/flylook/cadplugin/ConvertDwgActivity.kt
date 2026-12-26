@@ -34,6 +34,12 @@ class ConvertDwgActivity : Activity() {
             try {
                 val inFile = File(cacheDir, "in_${System.currentTimeMillis()}.dwg")
                 val outDir = File(cacheDir, "dxf_out").apply { mkdirs() }
+                // Clean stale cached DXF outputs to avoid unbounded disk growth
+                outDir.listFiles()?.forEach { old ->
+                    if (old.isFile && System.currentTimeMillis() - old.lastModified() > 10 * 60 * 1000L) {
+                        try { old.delete() } catch (_: Throwable) {}
+                    }
+                }
                 val outFile = File(outDir, "out_${System.currentTimeMillis()}.dxf")
 
                 contentResolver.openInputStream(inputUri)?.use { ins ->
@@ -43,7 +49,8 @@ class ConvertDwgActivity : Activity() {
                 val rc = nativeConvertDwgToDxf(inFile.absolutePath, outFile.absolutePath)
                 try { inFile.delete() } catch (_: Throwable) {}
 
-                if (rc == 0 && outFile.exists() && outFile.length() > 0) {
+                // LibreDWG may return non-zero warning codes even when producing a valid DXF
+                if (outFile.exists() && outFile.length() > 256L) {
                     val outUri = DwgFileProvider.uriFor("${packageName}.provider", outFile)
                     runOnUiThread {
                         val res = Intent().apply {
@@ -62,6 +69,8 @@ class ConvertDwgActivity : Activity() {
                     setResult(RESULT_CANCELED)
                     finish()
                 }
+            } finally {
+                executor.shutdown()
             }
         }
     }

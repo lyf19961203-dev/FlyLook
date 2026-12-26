@@ -4131,7 +4131,7 @@ static void PaintViewerD2D(HWND hwnd) {
             }
             return w;
         };
-        const std::wstring sep = L"  ·  ";
+        const std::wstring sep = L"   ·   ";
         size_t p1 = leftInfo.find(sep);
         if (p1 != std::wstring::npos) {
             float x0 = 14.0f;
@@ -5264,7 +5264,7 @@ static bool ShowExportImageOptionsDialog(HWND owner, const wchar_t *srcExt, doub
 
     HWND lbl1 = CreateWindowW(L"STATIC", L"导出格式：", WS_CHILD | WS_VISIBLE, 22, 24, 96, 22, dlg, nullptr, hi, nullptr);
     st.hFmt = CreateWindowW(L"COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
-                            120, 20, 246, 160, dlg, reinterpret_cast<HMENU>(101), hi, nullptr);
+                            120, 20, 286, 160, dlg, reinterpret_cast<HMENU>(101), hi, nullptr);
     SendMessageW(st.hFmt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"PNG（无损 · 保留透明通道）"));
     SendMessageW(st.hFmt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"JPEG（高清压缩 · 自动白底）"));
     SendMessageW(st.hFmt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"BMP（无损位图 · 自动白底）"));
@@ -5592,7 +5592,7 @@ static bool ExportCurrentImageToFile(HWND hwnd, const ExportCropRect *crop = nul
                                                           srcFmt, stride, static_cast<UINT>(pxBytes), px.data(), &wb)) && wb) {
                     IWICBitmapSource *src = wb;
                     IWICBitmapClipper *clipper = nullptr;
-                    if (crop && !usedVecCrop && crop->nw > 0.002f && crop->nh > 0.002f) {
+                    if (crop && !usedVecCrop && crop->nw > 0.00001f && crop->nh > 0.00001f) {
                         WICRect wr = {};
                         wr.X = std::max(0, std::min(w - 1, static_cast<int>(std::lround(crop->nx * w))));
                         wr.Y = std::max(0, std::min(h - 1, static_cast<int>(std::lround(crop->ny * h))));
@@ -6603,6 +6603,7 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         }
         case WM_CAPTURECHANGED: {
             g_v.isPanning = false;
+            g_v.cropDragging = false;
             g_v.sidebarSliderDragging = false;
             g_v.pdfDragIdx = g_v.pdfDropInsertIdx = -1;
             g_v.pdfDraggingActive = false;
@@ -6624,17 +6625,42 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 float y1 = std::max(g_v.cropStartY, g_v.cropCurY);
                 g_v.cropSelectMode = false;
                 InvalidateRect(hwnd, nullptr, FALSE);
-                double aw = g_v.lastArtR - g_v.lastArtL;
-                double ah = g_v.lastArtB - g_v.lastArtT;
+                D2D1_RECT_F visBox = g_v.lastArtRectDip;
+                double aw = visBox.right - visBox.left;
+                double ah = visBox.bottom - visBox.top;
                 if (x1 - x0 > 12.0f && y1 - y0 > 12.0f && aw > 1.0 && ah > 1.0) {
-                    ExportCropRect cr;
-                    cr.nx = static_cast<float>(std::max(0.0, std::min(0.99999, (x0 - g_v.lastArtL) / aw)));
-                    cr.ny = static_cast<float>(std::max(0.0, std::min(0.99999, (y0 - g_v.lastArtT) / ah)));
-                    float nx1 = static_cast<float>(std::max(0.00001, std::min(1.0, (x1 - g_v.lastArtL) / aw)));
-                    float ny1 = static_cast<float>(std::max(0.00001, std::min(1.0, (y1 - g_v.lastArtT) / ah)));
-                    cr.nw = std::max(0.00001f, nx1 - cr.nx);
-                    cr.nh = std::max(0.00001f, ny1 - cr.ny);
-                    ExportCurrentImageToFile(hwnd, &cr);
+                    // Screen-normalized crop inside the displayed (possibly rotated/flipped) artwork box
+                    double u0 = std::max(0.0, std::min(1.0, (x0 - visBox.left) / aw));
+                    double v0 = std::max(0.0, std::min(1.0, (y0 - visBox.top) / ah));
+                    double u1 = std::max(0.0, std::min(1.0, (x1 - visBox.left) / aw));
+                    double v1 = std::max(0.0, std::min(1.0, (y1 - visBox.top) / ah));
+                    int effRot = GetEffectiveViewRotateDeg();
+                    bool fh = g_v.viewFlipH;
+                    bool fv = g_v.viewFlipV;
+                    auto invMap = [&](double u, double v, double &ox, double &oy) {
+                        // Inverse of Scale(fh, fv) * Rotation(effRot): un-rotate first, then un-flip
+                        double rx = u, ry = v;
+                        if (effRot == 90)       { rx = v;       ry = 1.0 - u; }
+                        else if (effRot == 180) { rx = 1.0 - u; ry = 1.0 - v; }
+                        else if (effRot == 270) { rx = 1.0 - v; ry = u; }
+                        ox = fh ? (1.0 - rx) : rx;
+                        oy = fv ? (1.0 - ry) : ry;
+                    };
+                    double ox0, oy0, ox1, oy1;
+                    invMap(u0, v0, ox0, oy0);
+                    invMap(u1, v1, ox1, oy1);
+                    double sxMin = std::max(0.0, std::min(0.99999, std::min(ox0, ox1)));
+                    double syMin = std::max(0.0, std::min(0.99999, std::min(oy0, oy1)));
+                    double sxMax = std::max(0.00001, std::min(1.0, std::max(ox0, ox1)));
+                    double syMax = std::max(0.00001, std::min(1.0, std::max(oy0, oy1)));
+                    if (sxMax - sxMin > 0.00001 && syMax - syMin > 0.00001) {
+                        ExportCropRect cr;
+                        cr.nx = static_cast<float>(sxMin);
+                        cr.ny = static_cast<float>(syMin);
+                        cr.nw = static_cast<float>(sxMax - sxMin);
+                        cr.nh = static_cast<float>(syMax - syMin);
+                        ExportCurrentImageToFile(hwnd, &cr);
+                    }
                 }
                 return 0;
             }
@@ -6893,6 +6919,14 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     ToggleAllPagesOverviewMode();
                     return 0;
                 case VK_ESCAPE:
+                    if (g_v.cropSelectMode || g_v.cropDragging) {
+                        g_v.cropSelectMode = false;
+                        g_v.cropDragging = false;
+                        ReleaseCapture();
+                        ShowViewerToast(hwnd, L"已取消框选模式");
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
                     if (g_v.current && g_v.current->kind == PreviewContentKind::PdfOrganizer) GoBackNav();
                     else CloseViewer(hwnd);
                     return 0;
