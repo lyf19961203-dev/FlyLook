@@ -5610,10 +5610,49 @@ static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
         return E_FAIL;
     }
 
+    // Robust outlier rejection (IQR fence) so stray origin/annotation points never shrink the drawing into a corner!
+    if (segs.size() >= 32) {
+        std::vector<double> xs, ys;
+        size_t step = std::max<size_t>(1, segs.size() / 20000);
+        xs.reserve(segs.size() / step + 1);
+        ys.reserve(segs.size() / step + 1);
+        for (size_t i = 0; i < segs.size(); i += step) {
+            xs.push_back(0.5 * (segs[i].x1 + segs[i].x2));
+            ys.push_back(0.5 * (segs[i].y1 + segs[i].y2));
+        }
+        std::sort(xs.begin(), xs.end());
+        std::sort(ys.begin(), ys.end());
+        auto pct = [](const std::vector<double> &v, double p) -> double {
+            size_t idx = std::min(v.size() - 1, static_cast<size_t>(p * (v.size() - 1)));
+            return v[idx];
+        };
+        double xq1 = pct(xs, 0.25), xq3 = pct(xs, 0.75);
+        double yq1 = pct(ys, 0.25), yq3 = pct(ys, 0.75);
+        double xiqr = std::max(1e-3, xq3 - xq1);
+        double yiqr = std::max(1e-3, yq3 - yq1);
+        double xLo = xq1 - 3.0 * xiqr, xHi = xq3 + 3.0 * xiqr;
+        double yLo = yq1 - 3.0 * yiqr, yHi = yq3 + 3.0 * yiqr;
+        double rMinX = 1e30, rMinY = 1e30, rMaxX = -1e30, rMaxY = -1e30;
+        size_t kept = 0;
+        for (const auto &s : segs) {
+            double mx = 0.5 * (s.x1 + s.x2);
+            double my = 0.5 * (s.y1 + s.y2);
+            if (mx < xLo || mx > xHi || my < yLo || my > yHi) continue;
+            rMinX = std::min(rMinX, std::min(s.x1, s.x2));
+            rMaxX = std::max(rMaxX, std::max(s.x1, s.x2));
+            rMinY = std::min(rMinY, std::min(s.y1, s.y2));
+            rMaxY = std::max(rMaxY, std::max(s.y1, s.y2));
+            ++kept;
+        }
+        if (kept >= segs.size() / 2 && rMaxX > rMinX && rMaxY > rMinY) {
+            minX = rMinX; maxX = rMaxX; minY = rMinY; maxY = rMaxY;
+        }
+    }
+
     double spanX = std::max(1e-6, maxX - minX);
     double spanY = std::max(1e-6, maxY - minY);
-    double padX = spanX * 0.05;
-    double padY = spanY * 0.05;
+    double padX = spanX * 0.04;
+    double padY = spanY * 0.04;
     double worldL = minX - padX, worldR = maxX + padX;
     double worldB = minY - padY, worldT = maxY + padY;
     double fullW = worldR - worldL;
@@ -5623,8 +5662,8 @@ static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
     if (fitFromCap) {
         FitDimensions(static_cast<float>(fullW), static_cast<float>(fullH), capEdge, artW, artH);
     }
-    artW = std::max(16, std::min(artW, 3840));
-    artH = std::max(16, std::min(artH, 3840));
+    artW = std::max(16, std::min(artW, 12000));
+    artH = std::max(16, std::min(artH, 12000));
 
     double vx0 = worldL + fullW * std::max(0.0f, std::min(0.999f, normX));
     double vw  = fullW  * std::max(0.001f, std::min(1.0f - normX, normW));

@@ -4543,7 +4543,7 @@ struct ExportImageOptions {
     bool accepted = false;
 };
 
-static ExportImageOptions g_lastExportOpts = { 1, 72, 4096, 0, 92, false, false };
+static ExportImageOptions g_lastExportOpts = { 2, 72, 4096, 0, 92, false, false };
 
 struct ExportDlgState {
     ExportImageOptions opts;
@@ -4566,10 +4566,10 @@ struct ExportDlgState {
 
 static const int kExportDpiPresets[] = { 72, 96, 150, 300, 600 };
 static const wchar_t *kExportDpiLabels[] = {
-    L"72 DPI（常规屏幕 / 网页 · 默认）",
-    L"96 DPI（Windows 标准）",
-    L"150 DPI（清晰预览）",
-    L"300 DPI（印刷标准）",
+    L"72 DPI（常规 / 默认）",
+    L"96 DPI（标准）",
+    L"150 DPI（清晰）",
+    L"300 DPI（印刷）",
     L"600 DPI（超精印刷）"
 };
 static const int kExportSizePresets[] = { 1024, 2048, 3000, 4096, 6000, 8000, 12000 };
@@ -4596,12 +4596,13 @@ static void UpdateExportDlgCalcHint(ExportDlgState *st) {
     if (!st || !st->hCalcHint) return;
     int mode = static_cast<int>(SendMessageW(st->hMode, CB_GETCURSEL, 0, 0));
     bool hasPhys = (st->pageWMm > 0.5 && st->pageHMm > 0.5);
-    EnableWindow(st->hDpiPreset, mode == 1);
-    EnableWindow(st->hDpiEdit, mode == 1);
-    EnableWindow(st->hDpiLbl, mode == 1);
-    EnableWindow(st->hPreset, mode == 2);
-    EnableWindow(st->hCustomPx, mode == 2);
-    EnableWindow(st->hPxLbl, mode == 2);
+    // Keep DPI & Max-PX inputs always readable and editable — auto-switch mode if user types directly!
+    EnableWindow(st->hDpiPreset, TRUE);
+    EnableWindow(st->hDpiEdit, TRUE);
+    EnableWindow(st->hDpiLbl, TRUE);
+    EnableWindow(st->hPreset, TRUE);
+    EnableWindow(st->hCustomPx, TRUE);
+    EnableWindow(st->hPxLbl, TRUE);
 
     wchar_t hint[160] = {};
     if (mode == 0) {
@@ -4650,14 +4651,17 @@ static void ApplyDarkRoundedWindowChrome(HWND hwnd) {
     DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
     DWORD corner = 2 /* DWMWCP_ROUND */;
     DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corner, sizeof(corner));
+    // Subtle Apple Liquid Glass / Windows 11 Mica/Acrylic translucent backdrop
+    DWORD backdrop = 3 /* DWMSBT_TRANSIENTWINDOW (Acrylic) */;
+    DwmSetWindowAttribute(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &backdrop, sizeof(backdrop));
 }
 
 static HBRUSH GetExportDarkBgBrush() {
-    static HBRUSH s_br = CreateSolidBrush(RGB(27, 31, 41)); // #1B1F29
+    static HBRUSH s_br = CreateSolidBrush(RGB(22, 27, 38)); // high-contrast deep glass slate #161B26
     return s_br;
 }
 static HBRUSH GetExportDarkInputBrush() {
-    static HBRUSH s_br = CreateSolidBrush(RGB(37, 43, 56)); // #252B38
+    static HBRUSH s_br = CreateSolidBrush(RGB(34, 41, 56)); // #222938
     return s_br;
 }
 
@@ -4710,6 +4714,7 @@ static LRESULT CALLBACK ExportOptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
                 return 0;
             }
             if (id == 107 && code == CBN_SELCHANGE) {
+                SendMessageW(st->hMode, CB_SETCURSEL, 1, 0);
                 int sel = static_cast<int>(SendMessageW(st->hDpiPreset, CB_GETCURSEL, 0, 0));
                 if (sel >= 0 && sel < static_cast<int>(ARRAYSIZE(kExportDpiPresets))) {
                     wchar_t buf[32] = {};
@@ -4719,11 +4724,18 @@ static LRESULT CALLBACK ExportOptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
                 UpdateExportDlgCalcHint(st);
                 return 0;
             }
-            if ((id == 108 || id == 103) && code == EN_CHANGE) {
+            if (id == 108 && code == EN_CHANGE) {
+                if (GetFocus() == st->hDpiEdit) SendMessageW(st->hMode, CB_SETCURSEL, 1, 0);
+                UpdateExportDlgCalcHint(st);
+                return 0;
+            }
+            if (id == 103 && code == EN_CHANGE) {
+                if (GetFocus() == st->hCustomPx) SendMessageW(st->hMode, CB_SETCURSEL, 2, 0);
                 UpdateExportDlgCalcHint(st);
                 return 0;
             }
             if (id == 102 && code == CBN_SELCHANGE) {
+                SendMessageW(st->hMode, CB_SETCURSEL, 2, 0);
                 int sel = static_cast<int>(SendMessageW(st->hPreset, CB_GETCURSEL, 0, 0));
                 if (sel >= 0 && sel < static_cast<int>(ARRAYSIZE(kExportSizePresets))) {
                     wchar_t buf[32] = {};
