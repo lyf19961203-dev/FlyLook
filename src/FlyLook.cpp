@@ -6050,20 +6050,26 @@ private:
     IStream *m_pStream;
 };
 
-// Universal Thumbnail Provider for ProgID FlyLook.Image (handles BOTH pure WIC images in Explorer & Win11 Details Pane
-// AND PDF/PSD/EPS/SVG files when user associates FlyLook as their default viewer!)
-class NativeUniversalThumbnailProvider final : public IThumbnailProvider, public IInitializeWithStream {
+// Universal Thumbnail Provider for ProgID FlyLook.Image AND Windows Cloud SyncRootManager
+// (handles BOTH IInitializeWithStream for normal Explorer AND IInitializeWithItem for Cloud Sync roots like BaiduSyncdisk!)
+class NativeUniversalThumbnailProvider final : public IThumbnailProvider, public IInitializeWithStream, public IInitializeWithItem {
 public:
     NativeUniversalThumbnailProvider() : m_cRef(1), m_pStream(nullptr) { AddModuleRef(); }
 
     IFACEMETHODIMP QueryInterface(REFIID riid, void **ppv) override {
         if (!ppv) return E_POINTER;
         *ppv = nullptr;
-        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, __uuidof(IThumbnailProvider))) {
+        static const IID kIidThumb = {0xE357FCCD, 0xA995, 0x4576, {0xB0, 0x1F, 0x23, 0x46, 0x30, 0x15, 0x4E, 0x96}};
+        static const IID kIidInitStream = {0xB824B49D, 0x22AC, 0x4161, {0xAC, 0x8A, 0x99, 0x16, 0xE8, 0xFA, 0x3F, 0x7F}};
+        static const IID kIidInitItem = {0x7F73BE3F, 0xFB79, 0x493C, {0xA6, 0xC7, 0x7E, 0xE1, 0x4E, 0x24, 0x58, 0x41}};
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, kIidThumb)) {
             *ppv = static_cast<IThumbnailProvider *>(this); AddRef(); return S_OK;
         }
-        if (IsEqualIID(riid, __uuidof(IInitializeWithStream))) {
+        if (IsEqualIID(riid, kIidInitStream)) {
             *ppv = static_cast<IInitializeWithStream *>(this); AddRef(); return S_OK;
+        }
+        if (IsEqualIID(riid, kIidInitItem)) {
+            *ppv = static_cast<IInitializeWithItem *>(this); AddRef(); return S_OK;
         }
         return E_NOINTERFACE;
     }
@@ -6078,6 +6084,25 @@ public:
         if (m_pStream) return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
         m_pStream = pstream;
         m_pStream->AddRef();
+        return S_OK;
+    }
+    IFACEMETHODIMP Initialize(IShellItem *psi, DWORD) override {
+        if (!psi) return E_INVALIDARG;
+        if (m_pStream) return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
+        PWSTR path = nullptr;
+        if (FAILED(psi->GetDisplayName(SIGDN_FILESYSPATH, &path)) || !path) return E_FAIL;
+        DWORD attrs = GetFileAttributesW(path);
+        // Never force-download dehydrated cloud-only placeholders (OFFLINE / RECALL_ON_OPEN / RECALL_ON_DATA_ACCESS)
+        const DWORD kCloudDehydrated = FILE_ATTRIBUTE_OFFLINE | 0x00040000u | 0x00400000u;
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & kCloudDehydrated)) {
+            CoTaskMemFree(path);
+            return E_FAIL;
+        }
+        IStream *stm = nullptr;
+        HRESULT hr = SHCreateStreamOnFileEx(path, STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, nullptr, &stm);
+        CoTaskMemFree(path);
+        if (FAILED(hr) || !stm) return FAILED(hr) ? hr : E_FAIL;
+        m_pStream = stm;
         return S_OK;
     }
     IFACEMETHODIMP GetThumbnail(UINT cx, HBITMAP *phbmp, WTS_ALPHATYPE *pdwAlpha) override {
