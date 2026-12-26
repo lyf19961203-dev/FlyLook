@@ -1,0 +1,98 @@
+name: Build FlyLook CAD Plugin (LibreDWG arm64-v8a)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'plugins/cad-plugin/**'
+      - '.github/workflows/build-cad-plugin.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-cad-plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK & NDK r26d
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;26.3.11579264 cmake;3.22.1'
+
+      - name: Install autotools build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool pkg-config texinfo python3 xz-utils
+
+      - name: Cross-compile GNU LibreDWG 0.13.3 (arm64-v8a static)
+        run: |
+          set -e
+          NDK_HOME="$ANDROID_HOME/ndk/26.3.11579264"
+          TC="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          export PATH="$TC/bin:$PATH"
+          export CC=aarch64-linux-android26-clang
+          export CXX=aarch64-linux-android26-clang++
+          export AR=llvm-ar
+          export RANLIB=llvm-ranlib
+          export STRIP=llvm-strip
+          PREFIX="$GITHUB_WORKSPACE/plugins/cad-plugin/app/src/main/cpp/prebuilt/arm64-v8a"
+          mkdir -p /tmp/libredwg-build "$PREFIX"
+          cd /tmp/libredwg-build
+          curl -fsSL -o libredwg.tar.xz https://github.com/LibreDWG/libredwg/releases/download/0.13.3/libredwg-0.13.3.tar.xz
+          tar -xf libredwg.tar.xz
+          cd libredwg-0.13.3
+          ./configure \
+            --host=aarch64-linux-android \
+            --prefix="$PREFIX" \
+            --enable-static \
+            --disable-shared \
+            --disable-bindings \
+            --disable-docs \
+            --disable-programs \
+            CFLAGS="-O2 -fPIC"
+          make -j$(nproc)
+          make install
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build FlyLook-CAD-Plugin APK
+        working-directory: plugins/cad-plugin
+        run: gradle assembleDebug --no-daemon
+
+      - name: Publish APK to docs/downloads and update version.json
+        run: |
+          set -e
+          cp plugins/cad-plugin/app/build/outputs/apk/debug/app-debug.apk docs/downloads/FlyLook-CAD-Plugin.apk
+          python3 - <<'PY'
+          import json
+          p = "docs/version.json"
+          with open(p, "r", encoding="utf-8") as f:
+              d = json.load(f)
+          d.setdefault("platforms", {})["cad_plugin"] = {
+              "version": "0.1.0",
+              "status": "ready",
+              "apk_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-CAD-Plugin.apk",
+              "notes": "独立 GPLv3 CAD 插件（内置 GNU LibreDWG 0.13.3 arm64-v8a），支持真矢量 DWG 转 DXF。"
+          }
+          with open(p, "w", encoding="utf-8") as f:
+              json.dump(d, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/downloads/FlyLook-CAD-Plugin.apk docs/version.json
+          git diff --cached --quiet || git commit -m "chore(ci): publish FlyLook-CAD-Plugin.apk (LibreDWG 0.13.3 arm64-v8a)"
+          git push
