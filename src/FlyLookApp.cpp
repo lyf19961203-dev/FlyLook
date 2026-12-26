@@ -950,6 +950,7 @@ struct State {
     std::wstring updDownloadUrl;
     std::wstring updErr;
     int updProgress = 0;
+    bool updSilentCheck = false;
 
     int hoverId = HIT_NONE;
     int pressedId = HIT_NONE;
@@ -1506,6 +1507,13 @@ static void PaintMainWindow(HWND hwnd) {
         const wchar_t *uTxt = isAvail ? L"立即热更新" : (isBusyUpd ? L"处理中…" : L"检查更新");
         br->SetColor(isAvail ? pal.primaryBtnText : (isBusyUpd ? pal.textMuted : pal.textPrimary));
         rt->DrawTextW(uTxt, static_cast<UINT32>(wcslen(uTxt)), g_st.tfSmall, g_st.rcBtnUpdate, br);
+        if (isAvail) {
+            D2D1_ELLIPSE dot = D2D1::Ellipse(D2D1::Point2F(g_st.rcBtnUpdate.right - 2.0f, g_st.rcBtnUpdate.top + 2.0f), 4.5f, 4.5f);
+            br->SetColor(FlyTheme::Hex(0xEF4444));
+            rt->FillEllipse(dot, br);
+            br->SetColor(FlyTheme::Hex(0xFFFFFF, 0.85f));
+            rt->DrawEllipse(dot, br, 1.0f);
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -1949,6 +1957,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 ShowToast(hwnd, g_st.startupToast.c_str());
                 g_st.startupToast.clear();
             }
+            // Quietly check for updates on launch to light up the red dot badge
+            g_st.updSilentCheck = true;
+            FlyUpdater::StartCheckUpdateAsync(hwnd, kAppVersion);
             return 0;
         }
         case FlyUpdater::WM_APP_UPDATE_CHECK_DONE: {
@@ -1959,11 +1970,16 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     g_st.updDownloadUrl = res->downloadUrl;
                     if (res->hasUpdate) {
                         g_st.updState = FlyUpdater::UpdateState::Available;
-                        ShowToast(hwnd, (L"发现新版本 " + res->latestTag + L"，点击「立即热更新」即可在线升级").c_str());
+                        if (!g_st.updSilentCheck) {
+                            ShowToast(hwnd, (L"发现新版本 " + res->latestTag + L"，点击「立即热更新」即可在线升级").c_str());
+                        }
                     } else {
                         g_st.updState = FlyUpdater::UpdateState::UpToDate;
-                        ShowToast(hwnd, (std::wstring(L"当前已是最新版本 ") + kAppVersion).c_str());
+                        if (!g_st.updSilentCheck) {
+                            ShowToast(hwnd, (std::wstring(L"当前已是最新版本 ") + kAppVersion).c_str());
+                        }
                     }
+                    g_st.updSilentCheck = false;
                 } else {
                     g_st.updState = FlyUpdater::UpdateState::Error;
                     g_st.updErr = res->errMsg;
