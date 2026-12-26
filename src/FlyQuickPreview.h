@@ -4645,6 +4645,22 @@ static void UpdateExportDlgCalcHint(ExportDlgState *st) {
 
 static void StartDownloadDwgVectorEngineAsync(HWND owner);
 
+static void ApplyDarkRoundedWindowChrome(HWND hwnd) {
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+    DWORD corner = 2 /* DWMWCP_ROUND */;
+    DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corner, sizeof(corner));
+}
+
+static HBRUSH GetExportDarkBgBrush() {
+    static HBRUSH s_br = CreateSolidBrush(RGB(27, 31, 41)); // #1B1F29
+    return s_br;
+}
+static HBRUSH GetExportDarkInputBrush() {
+    static HBRUSH s_br = CreateSolidBrush(RGB(37, 43, 56)); // #252B38
+    return s_br;
+}
+
 static LRESULT CALLBACK ExportOptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto *st = reinterpret_cast<ExportDlgState *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (msg) {
@@ -4653,6 +4669,30 @@ static LRESULT CALLBACK ExportOptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
             st = cs ? static_cast<ExportDlgState *>(cs->lpCreateParams) : nullptr;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
             return TRUE;
+        }
+        case WM_CREATE:
+            ApplyDarkRoundedWindowChrome(hwnd);
+            return 0;
+        case WM_CTLCOLORSTATIC: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            HWND hCtl = reinterpret_cast<HWND>(lParam);
+            SetBkMode(hdc, TRANSPARENT);
+            if (st && hCtl == st->hCalcHint) SetTextColor(hdc, RGB(125, 211, 252)); // #7DD3FC
+            else SetTextColor(hdc, RGB(226, 232, 240)); // #E2E8F0
+            return reinterpret_cast<LRESULT>(GetExportDarkBgBrush());
+        }
+        case WM_CTLCOLORBTN: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            SetBkColor(hdc, RGB(27, 31, 41));
+            SetTextColor(hdc, RGB(226, 232, 240));
+            return reinterpret_cast<LRESULT>(GetExportDarkBgBrush());
+        }
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            SetBkColor(hdc, RGB(37, 43, 56));
+            SetTextColor(hdc, RGB(241, 245, 249));
+            return reinterpret_cast<LRESULT>(GetExportDarkInputBrush());
         }
         case WM_COMMAND: {
             if (!st) break;
@@ -4795,65 +4835,299 @@ static bool TryConvertDwgToTempDxf(const std::wstring &dwgPath, std::wstring &ou
     return false;
 }
 
-static void StartDownloadDwgVectorEngineAsync(HWND owner) {
-    int ans = MessageBoxW(
-        owner,
-        L"即将从 GitHub 官方源按需下载 LibreDWG 0.15.9622（约 32 MB），\n"
-        L"仅提取 dwg2dxf.exe 与依赖 DLL 至：\n"
-        L"%LOCALAPPDATA%\\FlyLook\\engines\\\n\n"
-        L"• 不增加 FlyLook 主程序体积\n"
-        L"• 独立外部进程调用（符合 GPLv3 边界）\n"
-        L"• 安装后 .dwg 导出将自动转为纯矢量高清渲染\n\n"
-        L"是否立即开始后台下载？",
-        L"安装 DWG 矢量增强模块（可选）",
-        MB_YESNO | MB_ICONQUESTION);
-    if (ans != IDYES) return;
+struct DwgDlState {
+    HWND dlg = nullptr;
+    HWND hStatus = nullptr;
+    HWND hProg = nullptr;
+    HWND hBtnStart = nullptr;
+    HWND hBtnCancel = nullptr;
+    volatile bool cancelled = false;
+    bool running = false;
+    bool finished = false;
+    bool success = false;
+    bool done = false;
+    std::wstring statusText;
+    int percent = 0;
+};
 
-    struct DlCtx { HWND hwnd; };
-    auto *ctx = new DlCtx{ owner };
-    HANDLE hThread = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
-        auto *c = static_cast<DlCtx *>(p);
-        HWND w = c->hwnd;
-        delete c;
-        std::wstring psCmd =
-            L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
-            L"$ErrorActionPreference='Stop'; "
-            L"$dst=Join-Path $env:LOCALAPPDATA 'FlyLook\\engines'; "
-            L"$zip=Join-Path $env:TEMP 'libredwg-0.15.9622-win64.zip'; "
-            L"$tmp=Join-Path $env:TEMP 'libredwg_extract_tmp'; "
-            L"New-Item -ItemType Directory -Force $dst | Out-Null; "
-            L"Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/LibreDWG/libredwg/releases/download/0.15.9622/libredwg-0.15.9622-win64.zip' -OutFile $zip; "
-            L"if(Test-Path $tmp){Remove-Item -Recurse -Force $tmp}; "
-            L"Expand-Archive -Path $zip -DestinationPath $tmp -Force; "
-            L"Get-ChildItem -Path $tmp -Recurse -Include 'dwg2dxf.exe','*.dll' | Copy-Item -Destination $dst -Force; "
-            L"Remove-Item -Force $zip -ErrorAction SilentlyContinue; "
-            L"Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue;\"";
-        std::vector<wchar_t> buf(psCmd.begin(), psCmd.end());
-        buf.push_back(L'\0');
-        STARTUPINFOW si = {};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        PROCESS_INFORMATION pi = {};
-        DWORD code = 1;
-        if (CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE,
-                           CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-            WaitForSingleObject(pi.hProcess, 180000);
-            GetExitCodeProcess(pi.hProcess, &code);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
+static constexpr UINT WM_DWG_DL_PROGRESS = WM_APP + 77;
+static constexpr UINT WM_DWG_DL_DONE     = WM_APP + 78;
+
+static void PostDwgDlStatus(DwgDlState *st, int pct, const std::wstring &txt) {
+    if (!st || !st->dlg || !IsWindow(st->dlg)) return;
+    auto *msgTxt = new std::wstring(txt);
+    PostMessageW(st->dlg, WM_DWG_DL_PROGRESS, static_cast<WPARAM>(pct), reinterpret_cast<LPARAM>(msgTxt));
+}
+
+static LRESULT CALLBACK DwgDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto *st = reinterpret_cast<DwgDlState *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_NCCREATE: {
+            auto *cs = reinterpret_cast<CREATESTRUCTW *>(lParam);
+            st = cs ? static_cast<DwgDlState *>(cs->lpCreateParams) : nullptr;
+            if (st) st->dlg = hwnd;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+            return TRUE;
         }
-        bool ok = (code == 0 && !FindDwgVectorEnginePath().empty());
-        if (w && IsWindow(w)) {
-            MessageBoxW(w,
-                        ok ? L"DWG 矢量增强模块已安装完成！\n现在重新导出 .dwg 将自动走纯矢量高清渲染。"
-                           : L"下载或解压失败，请检查网络连接（GitHub）后重试，或手动将 dwg2dxf.exe 放入 %LOCALAPPDATA%\\FlyLook\\engines\\。",
-                        ok ? L"安装成功 — FlyLook" : L"安装失败 — FlyLook",
-                        ok ? MB_ICONINFORMATION : MB_ICONWARNING);
+        case WM_CREATE:
+            ApplyDarkRoundedWindowChrome(hwnd);
+            return 0;
+        case WM_CTLCOLORSTATIC: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, RGB(226, 232, 240));
+            return reinterpret_cast<LRESULT>(GetExportDarkBgBrush());
         }
-        return 0;
-    }, ctx, 0, nullptr);
-    if (hThread) CloseHandle(hThread);
+        case WM_CTLCOLORBTN: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            SetBkColor(hdc, RGB(27, 31, 41));
+            SetTextColor(hdc, RGB(226, 232, 240));
+            return reinterpret_cast<LRESULT>(GetExportDarkBgBrush());
+        }
+        case WM_DWG_DL_PROGRESS: {
+            auto *txt = reinterpret_cast<std::wstring *>(lParam);
+            if (st) {
+                int pct = std::max(0, std::min(100, static_cast<int>(wParam)));
+                if (st->hProg) SendMessageW(st->hProg, PBM_SETPOS, static_cast<WPARAM>(pct), 0);
+                if (st->hStatus && txt) SetWindowTextW(st->hStatus, txt->c_str());
+            }
+            delete txt;
+            return 0;
+        }
+        case WM_DWG_DL_DONE: {
+            if (st) {
+                st->running = false;
+                st->finished = true;
+                st->success = (wParam != 0);
+                if (st->hProg && st->success) SendMessageW(st->hProg, PBM_SETPOS, 100, 0);
+                if (st->hStatus) {
+                    SetWindowTextW(st->hStatus,
+                                   st->success ? L"✅ 安装完成！重新导出 .dwg 将自动走纯矢量高清渲染。"
+                                               : (st->cancelled ? L"已取消下载。" : L"下载或解压失败，请检查网络连接（GitHub）后重试。"));
+                }
+                if (st->hBtnStart) EnableWindow(st->hBtnStart, FALSE);
+                if (st->hBtnCancel) SetWindowTextW(st->hBtnCancel, L"完成");
+            }
+            return 0;
+        }
+        case WM_COMMAND: {
+            if (!st) break;
+            int id = LOWORD(wParam);
+            if (id == IDOK && !st->running && !st->finished) {
+                st->running = true;
+                st->cancelled = false;
+                EnableWindow(st->hBtnStart, FALSE);
+                SetWindowTextW(st->hStatus, L"正在连接 GitHub 官方源…");
+                SendMessageW(st->hProg, PBM_SETPOS, 0, 0);
+                HANDLE hThread = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+                    auto *s = static_cast<DwgDlState *>(p);
+                    bool ok = false;
+                    wchar_t tmpDir[MAX_PATH] = {};
+                    GetTempPathW(MAX_PATH, tmpDir);
+                    std::wstring zipPath = std::wstring(tmpDir) + L"libredwg-0.15.9622-win64.zip";
+
+                    // Streaming download via WinHTTP (supports system proxy automatically)
+                    HINTERNET hSess = WinHttpOpen(L"FlyLook/1.9.6", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+                    if (!hSess) {
+                        hSess = WinHttpOpen(L"FlyLook/1.9.6", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+                    }
+                    if (hSess) {
+                        DWORD sec = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+                        WinHttpSetOption(hSess, WINHTTP_OPTION_SECURE_PROTOCOLS, &sec, sizeof(sec));
+                        WinHttpSetTimeouts(hSess, 15000, 15000, 30000, 60000);
+                        HINTERNET hConn = WinHttpConnect(hSess, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+                        if (hConn) {
+                            HINTERNET hReq = WinHttpOpenRequest(
+                                hConn, L"GET",
+                                L"/LibreDWG/libredwg/releases/download/0.15.9622/libredwg-0.15.9622-win64.zip",
+                                nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+                            if (hReq) {
+                                DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+                                WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+                                if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0) &&
+                                    WinHttpReceiveResponse(hReq, nullptr)) {
+                                    DWORD code = 0, sz = sizeof(code);
+                                    WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                                        WINHTTP_HEADER_NAME_BY_INDEX, &code, &sz, WINHTTP_NO_HEADER_INDEX);
+                                    if (code >= 200 && code < 300) {
+                                        wchar_t clBuf[64] = {}; DWORD clSz = sizeof(clBuf);
+                                        uint64_t totalBytes = 0;
+                                        if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_LENGTH,
+                                                                WINHTTP_HEADER_NAME_BY_INDEX, clBuf, &clSz, WINHTTP_NO_HEADER_INDEX)) {
+                                            totalBytes = _wcstoui64(clBuf, nullptr, 10);
+                                        }
+                                        if (totalBytes == 0) totalBytes = 33560000ull; // ~32 MB fallback estimate
+                                        HANDLE hf = CreateFileW(zipPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                                        if (hf != INVALID_HANDLE_VALUE) {
+                                            std::vector<uint8_t> buf(65536);
+                                            uint64_t gotTotal = 0;
+                                            ULONGLONG lastUi = 0;
+                                            bool writeOk = true;
+                                            while (!s->cancelled) {
+                                                DWORD avail = 0;
+                                                if (!WinHttpQueryDataAvailable(hReq, &avail) || avail == 0) break;
+                                                DWORD toRead = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
+                                                DWORD got = 0;
+                                                if (!WinHttpReadData(hReq, buf.data(), toRead, &got) || got == 0) break;
+                                                DWORD written = 0;
+                                                if (!WriteFile(hf, buf.data(), got, &written, nullptr) || written != got) {
+                                                    writeOk = false; break;
+                                                }
+                                                gotTotal += got;
+                                                ULONGLONG now = GetTickCount64();
+                                                if (now - lastUi >= 80 || gotTotal >= totalBytes) {
+                                                    lastUi = now;
+                                                    int pct = static_cast<int>(std::min<uint64_t>(95, gotTotal * 95 / totalBytes));
+                                                    wchar_t line[128] = {};
+                                                    _snwprintf(line, 127, L"正在下载：%.1f MB / %.1f MB (%d%%)",
+                                                               gotTotal / 1048576.0, totalBytes / 1048576.0,
+                                                               static_cast<int>(std::min<uint64_t>(100, gotTotal * 100 / totalBytes)));
+                                                    PostDwgDlStatus(s, pct, line);
+                                                }
+                                            }
+                                            CloseHandle(hf);
+                                            if (writeOk && !s->cancelled && gotTotal > 1024 * 1024) {
+                                                PostDwgDlStatus(s, 96, L"下载完成，正在解压 dwg2dxf.exe…");
+                                                std::wstring psCmd =
+                                                    L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
+                                                    L"$ErrorActionPreference='Stop'; "
+                                                    L"$dst=Join-Path $env:LOCALAPPDATA 'FlyLook\\engines'; "
+                                                    L"$zip='" + zipPath + L"'; "
+                                                    L"$tmp=Join-Path $env:TEMP 'libredwg_extract_tmp'; "
+                                                    L"New-Item -ItemType Directory -Force $dst | Out-Null; "
+                                                    L"if(Test-Path $tmp){Remove-Item -Recurse -Force $tmp}; "
+                                                    L"Expand-Archive -Path $zip -DestinationPath $tmp -Force; "
+                                                    L"Get-ChildItem -Path $tmp -Recurse -Include 'dwg2dxf.exe','*.dll' | Copy-Item -Destination $dst -Force; "
+                                                    L"Remove-Item -Force $zip -ErrorAction SilentlyContinue; "
+                                                    L"Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue;\"";
+                                                std::vector<wchar_t> cmdBuf(psCmd.begin(), psCmd.end());
+                                                cmdBuf.push_back(L'\0');
+                                                STARTUPINFOW si = {}; si.cb = sizeof(si);
+                                                si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+                                                PROCESS_INFORMATION pi = {};
+                                                if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
+                                                                   CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                                                    WaitForSingleObject(pi.hProcess, 60000);
+                                                    DWORD ec = 1;
+                                                    GetExitCodeProcess(pi.hProcess, &ec);
+                                                    CloseHandle(pi.hThread);
+                                                    CloseHandle(pi.hProcess);
+                                                    ok = (ec == 0 && !FindDwgVectorEnginePath().empty());
+                                                }
+                                            } else {
+                                                DeleteFileW(zipPath.c_str());
+                                            }
+                                        }
+                                    }
+                                }
+                                WinHttpCloseHandle(hReq);
+                            }
+                            WinHttpCloseHandle(hConn);
+                        }
+                        WinHttpCloseHandle(hSess);
+                    }
+                    if (s->dlg && IsWindow(s->dlg)) {
+                        PostMessageW(s->dlg, WM_DWG_DL_DONE, ok ? 1 : 0, 0);
+                    }
+                    return 0;
+                }, st, 0, nullptr);
+                if (hThread) CloseHandle(hThread);
+                return 0;
+            }
+            if (id == IDCANCEL) {
+                if (st->running) {
+                    st->cancelled = true;
+                    SetWindowTextW(st->hStatus, L"正在取消…");
+                    return 0;
+                }
+                st->done = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            if (st) {
+                if (st->running) {
+                    st->cancelled = true;
+                    return 0;
+                }
+                st->done = true;
+            }
+            DestroyWindow(hwnd);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static void StartDownloadDwgVectorEngineAsync(HWND owner) {
+    static bool s_reg = false;
+    const wchar_t *kCls = L"FlyLookDwgDownloadDlg";
+    if (!s_reg) {
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = DwgDownloadDlgProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = GetExportDarkBgBrush();
+        wc.lpszClassName = kCls;
+        RegisterClassW(&wc);
+        s_reg = true;
+    }
+
+    DwgDlState st;
+    const int W = 440, H = 265;
+    RECT rcOwner = {};
+    GetWindowRect(owner, &rcOwner);
+    int x = rcOwner.left + ((rcOwner.right - rcOwner.left) - W) / 2;
+    int y = rcOwner.top + ((rcOwner.bottom - rcOwner.top) - H) / 2;
+
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, kCls, L"安装 DWG 矢量增强模块（可选）",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        x, y, W, H, owner, nullptr, GetModuleHandleW(nullptr), &st);
+    if (!dlg) return;
+
+    HFONT hFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+    auto setFont = [&](HWND h) { if (h && hFont) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE); };
+    HINSTANCE hi = GetModuleHandleW(nullptr);
+
+    HWND lblDesc = CreateWindowW(
+        L"STATIC",
+        L"将从 GitHub 官方源按需下载 LibreDWG 0.15.9622（约 32 MB），\n"
+        L"仅提取 dwg2dxf.exe 与依赖 DLL 至 %LOCALAPPDATA%\\FlyLook\\engines\\。\n"
+        L"• 不增加主程序体积  • 独立外部进程（符合 GPLv3 边界）\n"
+        L"• 安装后 .dwg 导出将自动转为纯矢量高清渲染",
+        WS_CHILD | WS_VISIBLE, 22, 18, 392, 86, dlg, nullptr, hi, nullptr);
+
+    st.hStatus = CreateWindowW(L"STATIC", L"点击「立即下载」开始获取矢量增强模块。",
+                               WS_CHILD | WS_VISIBLE, 22, 114, 392, 24, dlg, nullptr, hi, nullptr);
+    st.hProg = CreateWindowExW(0, PROGRESS_CLASSW, nullptr,
+                               WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
+                               22, 144, 392, 18, dlg, nullptr, hi, nullptr);
+    SendMessageW(st.hProg, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+
+    st.hBtnStart = CreateWindowW(L"BUTTON", L"立即下载", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
+                                 228, 178, 102, 32, dlg, reinterpret_cast<HMENU>(IDOK), hi, nullptr);
+    st.hBtnCancel = CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                  338, 178, 76, 32, dlg, reinterpret_cast<HMENU>(IDCANCEL), hi, nullptr);
+
+    setFont(lblDesc); setFont(st.hStatus); setFont(st.hBtnStart); setFont(st.hBtnCancel);
+
+    EnableWindow(owner, FALSE);
+    MSG msg = {};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    if (hFont) DeleteObject(hFont);
 }
 
 static bool ShowExportImageOptionsDialog(HWND owner, const wchar_t *srcExt, double pageWMm, double pageHMm, ExportImageOptions &outOpts) {
@@ -4864,7 +5138,7 @@ static bool ShowExportImageOptionsDialog(HWND owner, const wchar_t *srcExt, doub
         wc.lpfnWndProc = ExportOptionsDlgProc;
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.hbrBackground = GetExportDarkBgBrush();
         wc.lpszClassName = kCls;
         RegisterClassW(&wc);
         s_reg = true;

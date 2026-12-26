@@ -23,6 +23,7 @@
 #include <d2d1.h>
 #include <dwrite.h>
 #include <wincodec.h>
+#include <winhttp.h>
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <shellapi.h>
