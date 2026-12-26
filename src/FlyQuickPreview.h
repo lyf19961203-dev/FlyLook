@@ -123,7 +123,7 @@ static bool IsStandardRasterExt(const std::wstring &ext) {
 }
 
 static bool IsLosslessVectorExt(const std::wstring &ext) {
-    return (ext == L".ai" || ext == L".pdf" || ext == L".svg" || ext == L".dxf");
+    return (ext == L".ai" || ext == L".pdf" || ext == L".svg" || ext == L".dxf" || ext == L".dwg");
 }
 
 static bool IsTextPreviewExt(const std::wstring &ext) {
@@ -946,8 +946,13 @@ struct PersistentAuxWorker {
                 bool stale = (!vec->targetWnd || !IsWindow(vec->targetWnd) ||
                               (vec->pLiveGen && InterlockedCompareExchange(const_cast<LONG *>(vec->pLiveGen), 0, 0) != vec->generation));
                 if (!stale && dllOk && g_pfnRenderVectorRegion) {
+                    std::wstring vecTarget = vec->filePath;
+                    if (LowerExt(vecTarget) == L".dwg") {
+                        std::wstring cachedDxf;
+                        if (GetOrConvertDwgDxfCached(vecTarget, cachedDxf)) vecTarget = cachedDxf;
+                    }
                     HBITMAP hb = nullptr;
-                    if (SUCCEEDED(g_pfnRenderVectorRegion(vec->filePath.c_str(), vec->pageIndex,
+                    if (SUCCEEDED(g_pfnRenderVectorRegion(vecTarget.c_str(), vec->pageIndex,
                                                           vec->normX, vec->normY, vec->normW, vec->normH,
                                                           vec->outPxW, vec->outPxH, &hb)) && hb) {
                         auto *res = new VectorTileResult();

@@ -5485,11 +5485,11 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
         if (!isfinite(x1) || !isfinite(y1) || !isfinite(x2) || !isfinite(y2)) return;
         if (fabs(x1) > 1e12 || fabs(y1) > 1e12 || fabs(x2) > 1e12 || fabs(y2) > 1e12) return;
         if (trackBounds) {
-            if (dst.size() >= 600000) return;
+            if (dst.size() >= 900000) return;
             expandPt(x1, y1);
             expandPt(x2, y2);
         } else {
-            if (dst.size() >= 8000) return;
+            if (dst.size() >= 4000) return;
         }
         dst.push_back({x1, y1, x2, y2, rgb});
     };
@@ -5512,6 +5512,8 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
     };
 
     std::unordered_map<std::string, std::vector<DxfSeg>> blocks;
+    struct PendingInsert { std::string name; double x, y, sx, sy, rot; };
+    std::vector<PendingInsert> pendingInserts;
     std::string curBlockName;
     bool inBlocks = false;
     bool inEntities = false;
@@ -5531,11 +5533,12 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
     std::vector<std::pair<double, double>> oldPolyPts;
 
     auto emitBlockInsert = [&](const std::string &name, double ix, double iy, double scaleX, double scaleY, double rotDeg,
-                               std::vector<DxfSeg> &dst, bool trackBounds) {
+                               std::vector<DxfSeg> &dst, bool trackBounds, size_t perInsCap = 400) {
         auto it = blocks.find(name);
         if (it == blocks.end() || it->second.empty()) return;
         double rad = rotDeg * 3.14159265358979323846 / 180.0;
         double cs = cos(rad), sn = sin(rad);
+        size_t emitted = 0;
         for (const auto &bs : it->second) {
             double ax = bs.x1 * scaleX, ay = bs.y1 * scaleY;
             double bx = bs.x2 * scaleX, by = bs.y2 * scaleY;
@@ -5544,7 +5547,8 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
             double rx2 = ix + bx * cs - by * sn;
             double ry2 = iy + bx * sn + by * cs;
             pushSegTo(dst, rx1, ry1, rx2, ry2, bs.rgb, trackBounds);
-            if (trackBounds && dst.size() >= 600000) break;
+            if (++emitted >= perInsCap) break;
+            if (trackBounds && dst.size() >= 900000) break;
         }
     };
 
@@ -5569,7 +5573,14 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
             }
         } else if (curType == "INSERT") {
             if (hasX1 && hasY1 && !insName.empty()) {
-                emitBlockInsert(insName, x1, y1, sx, sy, startDeg, *target, trackBounds);
+                if (trackBounds) {
+                    // Defer block expansion until AFTER all top-level roads/buildings/arcs are parsed!
+                    if (pendingInserts.size() < 40000) {
+                        pendingInserts.push_back({ insName, x1, y1, sx, sy, startDeg });
+                    }
+                } else {
+                    emitBlockInsert(insName, x1, y1, sx, sy, startDeg, *target, false, 200);
+                }
             }
         } else if ((curType == "TEXT" || curType == "MTEXT") && trackBounds && outTexts) {
             if (hasX1 && hasY1 && !txtBuf.empty() && outTexts->size() < 4000) {
@@ -5719,6 +5730,11 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
             else if (code == 62) { colorAci = atoi(valStr.c_str()); if (curType == "POLYLINE") polyColor = AciToRgb(colorAci); }
             else if (code == 70) { flags = atoi(valStr.c_str()); if (curType == "POLYLINE") polyFlags = flags; }
         }
+    }
+    // Expand deferred INSERT blocks SECOND so tree/symbol blocks NEVER starve direct masterplan geometry!
+    for (const auto &pi : pendingInserts) {
+        if (segs.size() >= 900000) break;
+        emitBlockInsert(pi.name, pi.x, pi.y, pi.sx, pi.sy, pi.rot, segs, true, 160);
     }
     return !segs.empty() && maxX >= minX && maxY >= minY;
 }
