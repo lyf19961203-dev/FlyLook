@@ -77,7 +77,7 @@ Write-Host "[2/4] Building FlyLook.dll (x64, zero-dependency C++17)..." -Foregro
     (Join-Path $SrcDir "FlyLook.def") `
     $DllRes `
     -o $OutDll `
-    -lole32 -lshlwapi -lwindowscodecs -ld3d11 -ld2d1 -lgdi32 -luser32 -ladvapi32 -luuid
+    -lole32 -lshlwapi -lwindowscodecs -ld3d11 -ld2d1 -ldwrite -lgdi32 -luser32 -ladvapi32 -luuid
 if ($LASTEXITCODE -ne 0) { throw "Failed to build FlyLook.dll" }
 
 # 3. Build 64-bit Apple-Minimalist Direct2D Control Panel, Installer & Spacebar Viewer (FlyLook.exe)

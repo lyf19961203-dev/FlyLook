@@ -29,6 +29,7 @@
 #define NOMINMAX
 
 #include <windows.h>
+#include <dwrite.h>
 #include <unknwn.h>
 #include <objbase.h>
 #include <shobjidl.h>
@@ -5404,6 +5405,52 @@ struct DxfSeg {
     uint32_t rgb;
 };
 
+struct DxfText {
+    double x, y, h, rotDeg;
+    uint32_t rgb;
+    std::wstring text;
+};
+
+static std::wstring CleanDxfTextToWide(const std::string &raw) {
+    // Strip common MTEXT formatting sequences (\P -> newline, {\...;}, \f...;, \H...;, \C...;, %%d/c/p)
+    std::string s;
+    s.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        char c = raw[i];
+        if (c == '{' || c == '}') continue;
+        if (c == '\\' && i + 1 < raw.size()) {
+            char n = raw[i + 1];
+            if (n == 'P' || n == 'p') { s.push_back('\n'); ++i; continue; }
+            if (n == '\\' || n == '{' || n == '}') { s.push_back(n); ++i; continue; }
+            if (n == 'S' || n == 'f' || n == 'F' || n == 'H' || n == 'h' || n == 'W' || n == 'w' ||
+                n == 'C' || n == 'c' || n == 'Q' || n == 'q' || n == 'T' || n == 't' || n == 'A') {
+                size_t semi = raw.find(';', i + 2);
+                if (semi != std::string::npos && semi - i < 80) { i = semi; continue; }
+            }
+            if (n == 'L' || n == 'l' || n == 'O' || n == 'o' || n == 'K' || n == 'k') { ++i; continue; }
+        }
+        if (c == '%' && i + 2 < raw.size() && raw[i + 1] == '%') {
+            char code = static_cast<char>(tolower(static_cast<unsigned char>(raw[i + 2])));
+            if (code == 'd') { s += "\xC2\xB0"; i += 2; continue; } // °
+            if (code == 'c') { s += "\xE2\x88\x85"; i += 2; continue; } // ∅
+            if (code == 'p') { s += "\xC2\xB1"; i += 2; continue; } // ±
+        }
+        s.push_back(c);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\n')) s.pop_back();
+    if (s.empty()) return {};
+    int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    UINT cp = CP_UTF8;
+    if (need <= 0) {
+        cp = CP_ACP;
+        need = MultiByteToWideChar(cp, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    }
+    if (need <= 0) return {};
+    std::wstring out(static_cast<size_t>(need), L'\0');
+    MultiByteToWideChar(cp, 0, s.data(), static_cast<int>(s.size()), &out[0], need);
+    return out;
+}
+
 static uint32_t AciToRgb(int aci) {
     switch (aci) {
         case 1:  return 0xFF4D4D;
@@ -5420,8 +5467,10 @@ static uint32_t AciToRgb(int aci) {
 }
 
 static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfSeg> &segs,
-                                  double &minX, double &minY, double &maxX, double &maxY) {
+                                  double &minX, double &minY, double &maxX, double &maxY,
+                                  std::vector<DxfText> *outTexts = nullptr) {
     segs.clear();
+    if (outTexts) outTexts->clear();
     minX = minY = 1e30;
     maxX = maxY = -1e30;
 
@@ -5468,6 +5517,7 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
     bool inEntities = false;
     std::string curType;
     std::string insName;
+    std::string txtBuf;
     double x1 = 0, y1 = 0, x2 = 0, y2 = 0, x3 = 0, y3 = 0, x4 = 0, y4 = 0;
     double radius = 0, startDeg = 0, endDeg = 360, ratio = 1.0;
     double sx = 1.0, sy = 1.0;
@@ -5520,6 +5570,14 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
         } else if (curType == "INSERT") {
             if (hasX1 && hasY1 && !insName.empty()) {
                 emitBlockInsert(insName, x1, y1, sx, sy, startDeg, *target, trackBounds);
+            }
+        } else if ((curType == "TEXT" || curType == "MTEXT") && trackBounds && outTexts) {
+            if (hasX1 && hasY1 && !txtBuf.empty() && outTexts->size() < 4000) {
+                std::wstring wt = CleanDxfTextToWide(txtBuf);
+                if (!wt.empty()) {
+                    double th = (radius > 0.01) ? radius : 1.0;
+                    outTexts->push_back({ x1, y1, th, startDeg, col, std::move(wt) });
+                }
             }
         } else if (curType == "CIRCLE") {
             if (hasX1 && hasY1 && radius > 0.0) {
@@ -5611,6 +5669,7 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
             if (valStr == "ENDBLK") { curBlockName.clear(); curType.clear(); continue; }
             curType = valStr;
             insName.clear();
+            txtBuf.clear();
             x1 = y1 = x2 = y2 = x3 = y3 = x4 = y4 = 0.0;
             radius = 0.0; startDeg = 0.0; endDeg = 360.0; ratio = 1.0;
             sx = 1.0; sy = 1.0;
@@ -5638,6 +5697,13 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
             else if (code == 41) { double v = atof(valStr.c_str()); if (fabs(v) > 1e-6) sx = v; }
             else if (code == 42) { double v = atof(valStr.c_str()); if (fabs(v) > 1e-6) sy = v; }
             else if (code == 50) startDeg = atof(valStr.c_str());
+        } else if (curType == "TEXT" || curType == "MTEXT") {
+            if (code == 3 || code == 1) txtBuf += valStr;
+            else if (code == 10) { x1 = atof(valStr.c_str()); hasX1 = true; }
+            else if (code == 20) { y1 = atof(valStr.c_str()); hasY1 = true; }
+            else if (code == 40) { double v = atof(valStr.c_str()); if (v > 0.0) radius = v; }
+            else if (code == 50) startDeg = atof(valStr.c_str());
+            else if (code == 62) colorAci = atoi(valStr.c_str());
         } else {
             if (code == 10) { x1 = atof(valStr.c_str()); hasX1 = true; }
             else if (code == 20) { y1 = atof(valStr.c_str()); hasY1 = true; }
@@ -5667,8 +5733,9 @@ static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
     if (!ReadStreamToVector(stm, 512u * 1024u * 1024u, raw) || raw.size() < 32) return E_FAIL;
 
     std::vector<DxfSeg> segs;
+    std::vector<DxfText> texts;
     double minX = 0, minY = 0, maxX = 0, maxY = 0;
-    if (!ParseAsciiDxfSegments(reinterpret_cast<const char *>(raw.data()), raw.size(), segs, minX, minY, maxX, maxY)) {
+    if (!ParseAsciiDxfSegments(reinterpret_cast<const char *>(raw.data()), raw.size(), segs, minX, minY, maxX, maxY, &texts)) {
         return E_FAIL;
     }
 
@@ -5783,6 +5850,42 @@ static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
                 static_cast<float>( s.rgb        & 0xFF) / 255.0f, 1.0f));
         }
         d2d.d2dCtx->DrawLine(D2D1::Point2F(px1, py1), D2D1::Point2F(px2, py2), br, strokeW);
+    }
+
+    // Draw TEXT / MTEXT annotations when zoomed/large enough to be legible
+    if (!texts.empty() && artW >= 400) {
+        IDWriteFactory *dw = nullptr;
+        IDWriteTextFormat *tf = nullptr;
+        if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                          reinterpret_cast<IUnknown **>(&dw))) && dw) {
+            if (SUCCEEDED(dw->CreateTextFormat(L"Microsoft YaHei UI", nullptr,
+                                               DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                               DWRITE_FONT_STRETCH_NORMAL, 12.0f, L"zh-CN", &tf)) && tf) {
+                tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                for (const auto &t : texts) {
+                    float px = static_cast<float>((t.x - vx0) * sx);
+                    float py = static_cast<float>((vyTop - t.y) * sy);
+                    if (px < -100 || px > artW + 100 || py < -100 || py > artH + 100) continue;
+                    float fpx = static_cast<float>(t.h * sy);
+                    if (fpx < 3.5f) continue;
+                    if (fpx > 120.0f) fpx = 120.0f;
+                    float scaleF = fpx / 12.0f;
+                    br->SetColor(D2D1::ColorF(
+                        static_cast<float>((t.rgb >> 16) & 0xFF) / 255.0f,
+                        static_cast<float>((t.rgb >> 8)  & 0xFF) / 255.0f,
+                        static_cast<float>( t.rgb        & 0xFF) / 255.0f, 0.92f));
+                    D2D1_MATRIX_3X2_F m = D2D1::Matrix3x2F::Scale(scaleF, scaleF, D2D1::Point2F(0, 0)) *
+                                          D2D1::Matrix3x2F::Rotation(static_cast<float>(-t.rotDeg), D2D1::Point2F(0, 0)) *
+                                          D2D1::Matrix3x2F::Translation(px, py - fpx);
+                    d2d.d2dCtx->SetTransform(m);
+                    d2d.d2dCtx->DrawTextW(t.text.c_str(), static_cast<UINT32>(t.text.size()), tf,
+                                          D2D1::RectF(0.0f, 0.0f, 400.0f, 60.0f), br);
+                }
+                d2d.d2dCtx->SetTransform(D2D1::Matrix3x2F::Identity());
+                tf->Release();
+            }
+            dw->Release();
+        }
     }
 
     hr = d2d.d2dCtx->EndDraw();
