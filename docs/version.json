@@ -26,10 +26,11 @@
       "notes": "启动静默检查更新并自动亮起「检查更新」小红点；导出弹窗含实时 DPI/PX 换算提示与一键按需安装 CAD 插件入口，已修复微信/QQ .dwg 分享与真实 DPI 元数据写入。"
     },
     "cad_plugin": {
-      "version": "0.1.0-alpha",
-      "status": "pending_native",
-      "apk_url": "",
-      "notes": "独立插件 APK 骨架已编译通过，待 Linux CI 交叉编译 LibreDWG arm64-v8a 原生库后发布。"
+      "version": "0.1.0",
+      "status": "ready",
+      "size": "~13.4 MB",
+      "apk_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-CAD-Plugin.apk",
+      "notes": "独立 GPLv3 CAD 插件（内置 GNU LibreDWG 0.13.3 arm64-v8a），支持真矢量 DWG 转 DXF。"
     },
     "ios": {
       "version": "scaffold",

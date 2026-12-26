@@ -17,3 +17,10 @@ dist/
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# Android CAD plugin build outputs & prebuilt static archives
+plugins/cad-plugin/local.properties
+plugins/cad-plugin/.gradle/
+plugins/cad-plugin/app/.cxx/
+plugins/cad-plugin/app/build/
+plugins/cad-plugin/app/src/main/cpp/prebuilt/

@@ -1,7 +1,14 @@
 #include <jni.h>
-#include <dwg.h>
-#include <dwg_api.h>
+#include <cstdio>
 #include <cstring>
+
+extern "C" {
+#include "config.h"
+#include "dwg.h"
+#include "common.h"
+#include "bits.h"
+#include "out_dxf.h"
+}
 
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_flylook_cadplugin_ConvertDwgActivity_nativeConvertDwgToDxf(
@@ -26,10 +33,10 @@ Java_dev_flylook_cadplugin_ConvertDwgActivity_nativeConvertDwgToDxf(
         Bit_Chain dat = {};
         dat.version = dwg.header.version;
         dat.from_version = dwg.header.from_version;
-        dat.fh = fopen(outPath, "wb");
+        dat.fh = std::fopen(outPath, "wb");
         if (dat.fh) {
             int wrc = dwg_write_dxf(&dat, &dwg);
-            fclose(dat.fh);
+            std::fclose(dat.fh);
             rc = (wrc == 0 || wrc < DWG_ERR_CRITICAL) ? 0 : wrc;
         } else {
             rc = -3;

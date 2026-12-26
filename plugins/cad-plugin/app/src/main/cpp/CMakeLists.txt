@@ -16,6 +16,8 @@ set_target_properties(redwg PROPERTIES
 
 find_library(log-lib log)
 
+target_link_options(flycad PRIVATE -Wl,--gc-sections)
+
 target_link_libraries(flycad
     redwg
     ${log-lib}
