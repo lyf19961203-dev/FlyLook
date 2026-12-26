@@ -36,34 +36,43 @@ jobs:
 
       - name: Cross-compile GNU LibreDWG 0.13.3 (arm64-v8a static via CMake + NDK)
         run: |
-          set -e
           NDK_HOME="$ANDROID_HOME/ndk/26.3.11579264"
           CMAKE_BIN="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
           NINJA_BIN="$ANDROID_HOME/cmake/3.22.1/bin/ninja"
           PREFIX="$GITHUB_WORKSPACE/plugins/cad-plugin/app/src/main/cpp/prebuilt/arm64-v8a"
           mkdir -p /tmp/libredwg-build "$PREFIX/include" "$PREFIX/lib"
           cd /tmp/libredwg-build
-          curl -fsSL -o libredwg.tar.xz https://github.com/LibreDWG/libredwg/releases/download/0.13.3/libredwg-0.13.3.tar.xz
-          tar -xf libredwg.tar.xz
-          cd libredwg-0.13.3
-          "$CMAKE_BIN" -S . -B build -G Ninja \
-            -DCMAKE_MAKE_PROGRAM="$NINJA_BIN" \
-            -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-26 \
-            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-            -DLIBREDWG_LIBONLY=ON \
-            -DLIBREDWG_DISABLE_JSON=ON \
-            -DLIBREDWG_DISABLE_WRITE=OFF \
-            -DDISABLE_WERROR=ON \
-            -DENABLE_LTO=OFF \
-            -DCMAKE_BUILD_TYPE=Release
-          "$CMAKE_BIN" --build build -j$(nproc)
-          cp include/*.h "$PREFIX/include/"
-          find build -name "libredwg.a" -exec cp {} "$PREFIX/lib/libredwg.a" \;
-          ls -lh "$PREFIX/lib/libredwg.a" "$PREFIX/include/dwg.h"
+          {
+            set -e
+            curl -fsSL -o libredwg.tar.xz https://github.com/LibreDWG/libredwg/releases/download/0.13.3/libredwg-0.13.3.tar.xz
+            tar -xf libredwg.tar.xz
+            cd libredwg-0.13.3
+            "$CMAKE_BIN" -S . -B build -G Ninja \
+              -DCMAKE_MAKE_PROGRAM="$NINJA_BIN" \
+              -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI=arm64-v8a \
+              -DANDROID_PLATFORM=android-26 \
+              -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+              -DBUILD_SHARED_LIBS=OFF \
+              -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+              -DLIBREDWG_LIBONLY=ON \
+              -DLIBREDWG_DISABLE_JSON=ON \
+              -DLIBREDWG_DISABLE_WRITE=OFF \
+              -DDISABLE_WERROR=ON \
+              -DENABLE_LTO=OFF \
+              -DCMAKE_BUILD_TYPE=Release
+            "$CMAKE_BIN" --build build -j$(nproc)
+            cp include/*.h "$PREFIX/include/"
+            find build -name "libredwg.a" -exec cp {} "$PREFIX/lib/libredwg.a" \;
+            ls -lh "$PREFIX/lib/libredwg.a" "$PREFIX/include/dwg.h"
+          } > /tmp/dwg_build.log 2>&1
+          RC=$?
+          cat /tmp/dwg_build.log
+          if [ $RC -ne 0 ]; then
+            ERR=$(tail -n 25 /tmp/dwg_build.log | tr '\n' ' ' | cut -c1-1200)
+            echo "::error title=LibreDWG Build Failed::$ERR"
+            exit $RC
+          fi
 
       - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
