@@ -5562,12 +5562,12 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
         uint32_t col = AciToRgb(colorAci);
         if (curType == "LINE") {
             if (hasX1 && hasY1 && hasX2 && hasY2) emit(x1, y1, x2, y2, col);
-        } else if (curType == "LWPOLYLINE" || curType == "SPLINE" || curType == "HATCH") {
+        } else if (curType == "LWPOLYLINE" || curType == "SPLINE") {
             if (polyPts.size() >= 2) {
                 for (size_t i = 0; i + 1 < polyPts.size(); ++i) {
                     emit(polyPts[i].first, polyPts[i].second, polyPts[i + 1].first, polyPts[i + 1].second, col);
                 }
-                if (((flags & 1) || curType == "HATCH") && polyPts.size() >= 3) {
+                if ((flags & 1) && polyPts.size() >= 3) {
                     emit(polyPts.back().first, polyPts.back().second, polyPts.front().first, polyPts.front().second, col);
                 }
             }
@@ -5696,7 +5696,7 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
             }
             continue;
         }
-        if (curType == "LWPOLYLINE" || curType == "SPLINE" || curType == "HATCH") {
+        if (curType == "LWPOLYLINE" || curType == "SPLINE") {
             if (code == 10 || code == 11) { pendingX = atof(valStr.c_str()); hasPendingX = true; }
             else if ((code == 20 || code == 21) && hasPendingX) { polyPts.emplace_back(pendingX, atof(valStr.c_str())); hasPendingX = false; }
             else if (code == 70) flags = atoi(valStr.c_str());
