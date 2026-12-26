@@ -52,6 +52,7 @@
   .badge.cdr { background: #16A34A; }
   .badge.sketch { background: #9333EA; }
   .badge.svg { background: #0D9488; }
+  .badge.dwg { background: #0097A7; }
   .badge.img { background: #475569; }
   .badge.fly { background: var(--blue); }
   .title {
@@ -184,8 +185,9 @@
     padding-bottom: max(10px, env(safe-area-inset-bottom));
     background: var(--chrome); border-top: 1px solid var(--border);
     flex-shrink: 0; font-size: 12px; color: var(--sub);
+    flex-wrap: wrap;
   }
-  .bottom-actions { display: flex; align-items: center; gap: 6px; }
+  .bottom-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
   .toast {
     position: fixed; bottom: 72px; left: 50%; transform: translateX(-50%);
     background: rgba(17,24,39,.94); color: #fff; border: 1px solid #3B465E;
@@ -198,7 +200,7 @@
     display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 1000;
   }
   .modal-box {
-    width: min(360px, 100%); background: #1A1E28; border: 1px solid var(--border);
+    width: min(360px, 100%); max-height: 90dvh; overflow-y: auto; background: #1A1E28; border: 1px solid var(--border);
     border-radius: 16px; padding: 20px; box-shadow: 0 20px 50px rgba(0,0,0,.55);
   }
   .modal-box h3 { font-size: 16px; margin-bottom: 6px; color: var(--text); }
@@ -216,7 +218,7 @@
     <span id="badge" class="badge fly">FLY</span>
     <div id="docTitle" class="title" title="点击重命名">FlyLook Web</div>
     <button id="btnOpen" class="btn btn-primary btn-sm">打开</button>
-    <input id="fileInput" type="file" accept=".pdf,.ai,.psd,.psb,.cdr,.sketch,.fig,.svg,.png,.jpg,.jpeg,.webp,.gif,.bmp,.ico,.avif,application/pdf,image/*" multiple>
+    <input id="fileInput" type="file" accept=".pdf,.ai,.psd,.psb,.cdr,.sketch,.fig,.svg,.dwg,.png,.jpg,.jpeg,.webp,.gif,.bmp,.ico,.avif,application/pdf,image/*" multiple>
     <input id="mergeInput" type="file" accept=".pdf,.ai,application/pdf" multiple>
   </header>
 
@@ -226,15 +228,15 @@
     <section id="homeView" class="home">
       <div id="dropzone" class="dropzone">
         <div class="logo-big">FlyLook</div>
-        <p class="sub-note">纯本地运行的无损 PDF / AI 预览与合并，同时支持 <strong>PSD / PSB / CDR / Sketch / Fig / SVG</strong> 及常见图片极速预览。🔒 <strong>所有文件仅在你的设备浏览器中处理，零上传。</strong></p>
+        <p class="sub-note">纯本地运行的无损 PDF / AI 预览与合并，同时支持 <strong>PSD / PSB / CDR / Sketch / Fig / SVG / DWG</strong> 及常见图片极速预览。🔒 <strong>所有文件仅在你的设备浏览器中处理，零上传。</strong></p>
         <button id="btnHomeOpen" class="btn btn-primary">选择设计稿 / 图片（PDF / AI 支持多选合并）</button>
         <div class="pill-row">
           <span class="pill">PDF / AI 无损合并</span>
           <span class="pill">PSD / PSB / CDR 秒开</span>
-          <span class="pill">Sketch / Fig / SVG</span>
+          <span class="pill">Sketch / Fig / SVG / DWG</span>
           <span class="pill">纯本地不上传</span>
         </div>
-        <div id="webVer" style="margin-top:14px;font-size:11.5px;color:#64748B;">FlyLook Web v0.9 · <a href="https://lyf19961203-dev.github.io/FlyLook/" target="_blank" rel="noopener" style="color:#60A5FA;text-decoration:none;">官网 ↗</a></div>
+        <div id="webVer" style="margin-top:14px;font-size:11.5px;color:#64748B;">FlyLook Web v1.0 · <a href="https://lyf19961203-dev.github.io/FlyLook/" target="_blank" rel="noopener" style="color:#60A5FA;text-decoration:none;">官网 ↗</a></div>
       </div>
     </section>
 
@@ -418,6 +420,7 @@ function classifyExt(name) {
   if (ext === "psd" || ext === "psb") return { kind: "psd", label: ext.toUpperCase(), cls: "psd" };
   if (ext === "cdr") return { kind: "cdr", label: "CDR", cls: "cdr" };
   if (ext === "sketch" || ext === "fig") return { kind: ext, label: ext.toUpperCase(), cls: "sketch" };
+  if (ext === "dwg") return { kind: "dwg", label: "DWG", cls: "dwg" };
   if (ext === "svg") return { kind: "image", label: "SVG", cls: "svg" };
   if (["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "avif"].includes(ext)) {
     return { kind: "image", label: "IMG", cls: "img" };
@@ -568,6 +571,121 @@ async function readZipPreviewImages(bytes, kind) {
   return results;
 }
 
+function buildBmpFromRawDib(dib) {
+  if (!dib || dib.length < 40) return null;
+  const dv = new DataView(dib.buffer, dib.byteOffset, dib.byteLength);
+  const biSize = dv.getUint32(0, true);
+  if (biSize < 40 || biSize > dib.length) return null;
+  const bpp = dv.getUint16(14, true);
+  const comp = dv.getUint32(16, true);
+  const clrUsed = dv.getUint32(32, true);
+  let palEntries = 0;
+  if (bpp <= 8) palEntries = clrUsed || (1 << bpp);
+  else if (comp === 3 && biSize === 40) palEntries = 3;
+  const pixelOff = 14 + biSize + palEntries * 4;
+  if (pixelOff >= 14 + dib.length) return null;
+  const total = 14 + dib.length;
+  const out = new Uint8Array(total);
+  const odv = new DataView(out.buffer);
+  out[0] = 0x42; out[1] = 0x4D;
+  odv.setUint32(2, total, true);
+  odv.setUint32(10, pixelOff, true);
+  out.set(dib, 14);
+  return out;
+}
+
+function parseDwgPreview(bytes) {
+  if (bytes.length < 32) throw new Error("DWG 文件过小");
+  const sig = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+  if (sig !== "AC10") throw new Error("不是有效的 AutoCAD DWG 文件");
+  const ver = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]);
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const sentinel = [0x1F,0x25,0x6D,0x07,0xD4,0x36,0x28,0x28,0x9D,0x57,0xCA,0x3F,0x9D,0x44,0x10,0x2B];
+  const imgOff = dv.getUint32(0x0D, true);
+  if (imgOff >= 32 && imgOff + 24 < bytes.length) {
+    let match = true;
+    for (let i = 0; i < 16; i++) {
+      if (bytes[imgOff + i] !== sentinel[i]) { match = false; break; }
+    }
+    if (match) {
+      const n = Math.min(16, bytes[imgOff + 20]);
+      const recs = [];
+      for (let i = 0; i < n; i++) {
+        const ro = imgOff + 21 + i * 9;
+        if (ro + 9 > bytes.length) break;
+        recs.push({ code: bytes[ro], start: dv.getUint32(ro + 1, true), sz: dv.getUint32(ro + 5, true) });
+      }
+      for (const r of recs) {
+        if (r.code === 6 && r.sz >= 64 && r.start + r.sz <= bytes.length) {
+          const blob = new Blob([bytes.slice(r.start, r.start + r.sz)], { type: "image/png" });
+          return { url: URL.createObjectURL(blob), extraInfo: `${ver} · 内嵌 PNG 预览` };
+        }
+      }
+      for (const r of recs) {
+        if (r.code === 2 && r.sz >= 40 && r.start + r.sz <= bytes.length) {
+          const bmp = buildBmpFromRawDib(bytes.slice(r.start, r.start + r.sz));
+          if (bmp) {
+            const blob = new Blob([bmp], { type: "image/bmp" });
+            return { url: URL.createObjectURL(blob), extraInfo: `${ver} · 内嵌 BMP 预览` };
+          }
+        }
+      }
+    }
+  }
+  const scanLen = Math.min(bytes.length, 512 * 1024);
+  const pngSig = [0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A];
+  const iend = [0x49,0x45,0x4E,0x44,0xAE,0x42,0x60,0x82];
+  for (let i = 32; i + 64 < scanLen; i++) {
+    if (bytes[i] === 0x89 && pngSig.every((v, k) => bytes[i + k] === v)) {
+      for (let j = i + 32; j + 8 <= scanLen; j++) {
+        if (bytes[j] === 0x49 && iend.every((v, k) => bytes[j + k] === v)) {
+          const blob = new Blob([bytes.slice(i, j + 8)], { type: "image/png" });
+          return { url: URL.createObjectURL(blob), extraInfo: `${ver} · 扫描内嵌 PNG` };
+        }
+      }
+    }
+  }
+  throw new Error("此 DWG 未包含内嵌预览图（如需真矢量请使用 FlyLook 桌面端 + 可选矢量模块）");
+}
+
+function crc32Bytes(u8) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < u8.length; i++) {
+    c ^= u8[i];
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+  }
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+async function injectDpiIntoBlob(blob, mime, dpi) {
+  const safeDpi = Math.max(36, Math.min(1200, Math.round(dpi || 72)));
+  const buf = new Uint8Array(await blob.arrayBuffer());
+  if (mime === "image/png" && buf.length > 33 && buf[0] === 0x89 && buf[1] === 0x50) {
+    const ppm = Math.round(safeDpi / 0.0254);
+    const chunk = new Uint8Array(4 + 4 + 9 + 4);
+    const dv = new DataView(chunk.buffer);
+    dv.setUint32(0, 9, false);
+    chunk[4] = 0x70; chunk[5] = 0x48; chunk[6] = 0x59; chunk[7] = 0x73; // "pHYs"
+    dv.setUint32(8, ppm, false);
+    dv.setUint32(12, ppm, false);
+    chunk[16] = 1;
+    dv.setUint32(17, crc32Bytes(chunk.subarray(4, 17)), false);
+    const out = new Uint8Array(buf.length + chunk.length);
+    out.set(buf.subarray(0, 33), 0);
+    out.set(chunk, 33);
+    out.set(buf.subarray(33), 33 + chunk.length);
+    return new Blob([out], { type: mime });
+  }
+  if (mime === "image/jpeg" && buf.length > 20 && buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF && buf[3] === 0xE0) {
+    const out = buf.slice();
+    out[13] = 1;
+    out[14] = (safeDpi >> 8) & 0xFF; out[15] = safeDpi & 0xFF;
+    out[16] = (safeDpi >> 8) & 0xFF; out[17] = safeDpi & 0xFF;
+    return new Blob([out], { type: mime });
+  }
+  return blob;
+}
+
 async function loadFiles(fileList, append = false) {
   const all = Array.from(fileList || []);
   const files = all.filter(f => classifyExt(f.name) !== null);
@@ -654,6 +772,30 @@ async function loadFiles(fileList, append = false) {
           dimText: `${psd.wPx}×${psd.hPx}px`,
           extraInfo: psd.extraInfo,
           name: file.name
+        });
+        added++;
+      } else if (info.kind === "dwg") {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const dwg = parseDwgPreview(bytes);
+        const dims = await decodeImageDims(dwg.url);
+        state.pages.push({
+          uid: state.uidSeq++,
+          srcId,
+          kind: "dwg",
+          label: "DWG",
+          badgeCls: "dwg",
+          fileName: file.name,
+          pageIndex: 0,
+          wPx: dims.w,
+          hPx: dims.h,
+          wPt: dims.w,
+          hPt: dims.h,
+          thumbUrl: dwg.url,
+          previewUrl: dwg.url,
+          dimText: `${dims.w}×${dims.h}px`,
+          extraInfo: dwg.extraInfo,
+          rotation: 0,
+          rotateDelta: 0
         });
         added++;
       } else if (info.kind === "cdr" || info.kind === "sketch" || info.kind === "fig") {
@@ -1233,9 +1375,10 @@ async function renderPageToExportBlob(p, mime, mode, dpi, maxEdgePx, quality) {
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
   }
 
-  const blob = await new Promise((resolve, reject) => {
+  const rawBlob = await new Promise((resolve, reject) => {
     canvas.toBlob(b => b ? resolve(b) : reject(new Error("编码图片失败")), mime, isJpeg || mime === "image/webp" ? quality : undefined);
   });
+  const blob = await injectDpiIntoBlob(rawBlob, mime, mode === "dpi" ? safeDpi : 72);
   const ext = mime === "image/jpeg" ? ".jpg" : (mime === "image/webp" ? ".webp" : ".png");
   const baseName = (state.docTitle.trim() || "FlyLook").replace(/\.[^.]+$/, "");
   const outName = state.pages.length > 1 ? `${baseName}_p${state.currentIndex + 1}${ext}` : `${baseName}${ext}`;

@@ -4966,7 +4966,7 @@ static bool ShowExportImageOptionsDialog(HWND owner, const wchar_t *srcExt, doub
             : L"🔒 纯本地处理 · 零上传\n矢量文件按所选 DPI/px 重新渲染，并写入真实 DPI 元数据");
     HWND lblTip = CreateWindowW(L"STATIC", tipTxt, WS_CHILD | WS_VISIBLE, 22, 240, 392, 36, dlg, nullptr, hi, nullptr);
     st.hOpenFolder = CreateWindowW(L"BUTTON", L"导出完成后打开所在文件夹", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                                   22, 284, 210, 22, dlg, reinterpret_cast<HMENU>(105), hi, nullptr);
+                                   22, 284, 202, 22, dlg, reinterpret_cast<HMENU>(105), hi, nullptr);
     if (st.opts.openFolder) SendMessageW(st.hOpenFolder, BM_SETCHECK, BST_CHECKED, 0);
 
     HWND btnDwgEng = nullptr;

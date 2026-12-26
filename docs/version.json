@@ -16,14 +16,14 @@
       "notes": "新增 Ctrl+E 三模式导出（1:1 原精度 / 默认 72 DPI 元数据 / 最大边长最高 12000 px），导出 .dwg 时支持一键按需下载可选 LibreDWG 矢量模块（~32 MB，不膨胀主包）；含 PDFium 会话缓存与单进程多窗口预览。"
     },
     "android": {
-      "version": "v0.4.15-beta",
+      "version": "v0.4.16-beta",
       "status": "beta",
       "arch": "Android 8.0+ (APK)",
       "size": "~3.2 MB",
-      "download_url": "./downloads/FlyLook-Android-v0.4.15-beta-debug-apk.zip",
-      "apk_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-Android-v0.4.15-beta.apk",
+      "download_url": "./downloads/FlyLook-Android-v0.4.16-beta-debug-apk.zip",
+      "apk_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-Android-v0.4.16-beta.apk",
       "github_url": "https://github.com/lyf19961203-dev/FlyLook/releases",
-      "notes": "同步三模式导出（1:1 原精度 / 默认 72 DPI / 最大边长最高 12000 px），预留独立「FlyLook CAD 插件」按需检测，支持 .dwg 内嵌预览与国内直连应用内热更新。"
+      "notes": "补齐 PNG/JPEG 真实 DPI 元数据写入与导出弹窗 ScrollView 小屏滚动适配；支持 1:1 / 72 DPI / 12000 px 三模式导出、.dwg 内嵌预览及国内直连热更新。"
     },
     "ios": {
       "version": "scaffold",
@@ -35,10 +35,10 @@
       "notes": "SwiftUI 工程骨架已就绪（含未签名 IPA 与 TestFlight 云端构建工作流）；当前推荐先用 Web PWA 浏览器版添加到主屏幕。"
     },
     "web": {
-      "version": "v0.9-pwa",
+      "version": "v1.0-pwa",
       "status": "beta",
       "arch": "浏览器 PWA（iOS / Android / 桌面通用）",
-      "size": "免安装 · 纯本地运行 · 支持自定义导出",
+      "size": "免安装 · 纯本地运行 · 含 DWG 预览与 DPI 元数据",
       "url": "./web/"
     }
   }
