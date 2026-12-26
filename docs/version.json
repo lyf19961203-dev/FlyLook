@@ -42,10 +42,10 @@
       "notes": "SwiftUI 工程骨架已就绪（含未签名 IPA 与 TestFlight 云端构建工作流）；当前推荐先用 Web PWA 浏览器版添加到主屏幕。"
     },
     "web": {
-      "version": "v1.1-pwa",
+      "version": "v1.2-pwa",
       "status": "beta",
       "arch": "浏览器 PWA（iOS / Android / 桌面通用）",
-      "size": "免安装 · 纯本地运行 · 含 DWG 预览与实时 DPI 换算",
+      "size": "免安装 · 纯本地运行 · 与桌面端预览布局一致",
       "url": "./web/"
     }
   }

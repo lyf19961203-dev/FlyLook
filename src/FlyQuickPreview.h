@@ -1258,6 +1258,7 @@ struct ViewerState {
     D2D1_RECT_F rcBtnPdfBatchDel = {};   // "删(N)"
     D2D1_RECT_F rcBtnPdfMerge = {};      // "+ 合并PDF" in Overview top bar
     D2D1_RECT_F rcBtnAiToPdf = {};       // "转 PDF" in AI top bar (single-page & overview)
+    D2D1_RECT_F rcBtnExportImg = {};     // "导出" in top bar for all visual & overview files
     D2D1_RECT_F rcBtnOpen = {};          // Context-smart: "编辑" / "定位" / "打开目录"
     D2D1_RECT_F rcBtnSettings = {};      // Direct "设置" button!
     D2D1_RECT_F rcBtnMin = {};
@@ -3811,7 +3812,7 @@ static void PaintViewerD2D(HWND hwnd) {
         DrawTextBox(rt, br, g_v.tfSmall, txt, outRc, tc, DWRITE_TEXT_ALIGNMENT_CENTER);
     };
 
-    g_v.rcBtnPdfOrg = g_v.rcBtnPdfSaveAs = g_v.rcBtnPdfUndo = g_v.rcBtnPdfRedo = g_v.rcBtnPdfSelectAll = g_v.rcBtnPdfBatchRot = g_v.rcBtnPdfBatchDel = g_v.rcBtnPdfMerge = g_v.rcBtnAiToPdf = g_v.rcBtnOpen = g_v.rcBtnFit = g_v.rcBtnMin = {};
+    g_v.rcBtnPdfOrg = g_v.rcBtnPdfSaveAs = g_v.rcBtnPdfUndo = g_v.rcBtnPdfRedo = g_v.rcBtnPdfSelectAll = g_v.rcBtnPdfBatchRot = g_v.rcBtnPdfBatchDel = g_v.rcBtnPdfMerge = g_v.rcBtnAiToPdf = g_v.rcBtnExportImg = g_v.rcBtnOpen = g_v.rcBtnFit = g_v.rcBtnMin = {};
     g_v.rcBtnViewAll = {};
     placeTopBtn(g_v.rcBtnClose, 30.0f, L"✕", 4, true);
     placeTopBtn(g_v.rcBtnMax,   30.0f, IsZoomed(hwnd) ? L"❐" : L"□", 3, false);
@@ -3845,6 +3846,7 @@ static void PaintViewerD2D(HWND hwnd) {
         } else if (!g_v.pdfOrgPath.empty() && LowerExt(g_v.pdfOrgPath) == L".ai") {
             placeTopBtn(g_v.rcBtnAiToPdf, 58.0f, L"转 PDF", 36, false, true);
         }
+        placeTopBtn(g_v.rcBtnExportImg, 48.0f, L"导出", 37, false);
         placeTopBtn(g_v.rcBtnViewAll, 52.0f, L"单页", 15, false);
     } else if (g_v.current) {
         std::wstring ext = LowerExt(g_v.current->filePath);
@@ -3856,6 +3858,9 @@ static void PaintViewerD2D(HWND hwnd) {
         }
         if (g_v.current->kind == PreviewContentKind::Visual && ext == L".ai") {
             placeTopBtn(g_v.rcBtnAiToPdf, 58.0f, L"转 PDF", 36, false);
+        }
+        if (g_v.current->kind == PreviewContentKind::Visual) {
+            placeTopBtn(g_v.rcBtnExportImg, 48.0f, L"导出", 37, false);
         }
 
         // Multi-page / Multi-artboard files (.pdf / .ai / .cdr / .tif / .gif): unified crisp "总览" toggle!
@@ -4308,6 +4313,7 @@ static int HitTestButtonsDip(float x, float y) {
     if (InRectF(g_v.rcBtnPdfBatchDel, x, y))   return 31;
     if (InRectF(g_v.rcBtnPdfMerge, x, y))      return 25;
     if (InRectF(g_v.rcBtnAiToPdf, x, y))       return 36;
+    if (InRectF(g_v.rcBtnExportImg, x, y))     return 37;
     if (InRectF(g_v.rcBtnOpen, x, y))          return 2;
     if (InRectF(g_v.rcBtnSettings, x, y))      return 11;
     if (InRectF(g_v.rcBtnMin, x, y))           return 10;
@@ -6023,6 +6029,8 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 if (!aiPath.empty() && LowerExt(aiPath) == L".ai") {
                     ExportAiToPdfLossless(hwnd, aiPath);
                 }
+            } else if (btn == 37) {
+                ExportCurrentImageToFile(hwnd);
             } else if (btn == 18) {
                 g_v.viewRotateDeg = (g_v.viewRotateDeg + 270) % 360;
                 g_v.fitMode = true; g_v.panX = g_v.panY = 0.0; ClearVectorTile();

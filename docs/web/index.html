@@ -217,6 +217,7 @@
     <button id="btnHome" class="btn btn-sm hidden" title="返回首页">‹ 首页</button>
     <span id="badge" class="badge fly">FLY</span>
     <div id="docTitle" class="title" title="点击重命名">FlyLook Web</div>
+    <button id="btnExportImg" class="btn btn-soft btn-sm hidden">导出</button>
     <button id="btnOpen" class="btn btn-primary btn-sm">打开</button>
     <input id="fileInput" type="file" accept=".pdf,.ai,.psd,.psb,.cdr,.sketch,.fig,.svg,.dwg,.png,.jpg,.jpeg,.webp,.gif,.bmp,.ico,.avif,application/pdf,image/*" multiple>
     <input id="mergeInput" type="file" accept=".pdf,.ai,application/pdf" multiple>
@@ -236,7 +237,7 @@
           <span class="pill">Sketch / Fig / SVG / DWG</span>
           <span class="pill">纯本地不上传</span>
         </div>
-        <div id="webVer" style="margin-top:14px;font-size:11.5px;color:#64748B;">FlyLook Web v1.1 · <a href="https://lyf19961203-dev.github.io/FlyLook/" target="_blank" rel="noopener" style="color:#60A5FA;text-decoration:none;">官网 ↗</a></div>
+        <div id="webVer" style="margin-top:14px;font-size:11.5px;color:#64748B;">FlyLook Web v1.2 · <a href="https://lyf19961203-dev.github.io/FlyLook/" target="_blank" rel="noopener" style="color:#60A5FA;text-decoration:none;">官网 ↗</a></div>
       </div>
     </section>
 
@@ -258,7 +259,7 @@
       <button id="btnPrev" class="btn btn-sm">‹ 上页</button>
       <button id="btnNext" class="btn btn-sm">下页 ›</button>
       <button id="btnToggleView" class="btn btn-soft btn-sm">总览</button>
-      <button id="btnExportImg" class="btn btn-primary btn-sm">导出</button>
+      <button id="btnRotate" class="btn btn-sm">旋转</button>
       <button id="btnBg" class="btn btn-sm">透明底</button>
     </div>
   </footer>
@@ -1426,6 +1427,7 @@ function renderUI() {
   updateHeader();
   const hasDoc = state.pages.length > 0;
   $("btnHome").classList.toggle("hidden", !hasDoc);
+  $("btnExportImg").classList.toggle("hidden", !hasDoc);
   $("homeView").classList.toggle("hidden", hasDoc);
   $("overviewView").classList.toggle("hidden", !(hasDoc && state.isOverview));
   $("singleView").classList.toggle("hidden", !(hasDoc && !state.isOverview));
@@ -1493,6 +1495,13 @@ $("mergeInput").onchange = (e) => { loadFiles(e.target.files, true); e.target.va
 $("btnPrev").onclick = () => { if (state.currentIndex > 0) { state.currentIndex--; state.isOverview = false; renderUI(); } };
 $("btnNext").onclick = () => { if (state.currentIndex < state.pages.length - 1) { state.currentIndex++; state.isOverview = false; renderUI(); } };
 $("btnToggleView").onclick = () => { state.isOverview = !state.isOverview; renderUI(); };
+$("btnRotate").onclick = () => {
+  const cur = state.pages[state.currentIndex];
+  if (!cur) return;
+  cur.rotateDelta = ((cur.rotateDelta || 0) + 90) % 360;
+  if (cur.kind === "pdf") state.dirty = true;
+  renderUI();
+};
 function updateExportCalcHint() {
   const el = $("expCalcHint");
   const cur = state.pages[state.currentIndex];
