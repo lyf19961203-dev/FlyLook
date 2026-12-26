@@ -16,14 +16,20 @@
       "notes": "新增 Ctrl+E 三模式导出（1:1 原精度 / 默认 72 DPI 元数据 / 最大边长最高 12000 px），导出 .dwg 时支持一键按需下载可选 LibreDWG 矢量模块（~32 MB，不膨胀主包）；含 PDFium 会话缓存与单进程多窗口预览。"
     },
     "android": {
-      "version": "v0.4.17-beta",
+      "version": "v0.4.18-beta",
       "status": "beta",
       "arch": "Android 8.0+ (APK)",
       "size": "~3.2 MB",
-      "download_url": "./downloads/FlyLook-Android-v0.4.17-beta-debug-apk.zip",
-      "apk_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-Android-v0.4.17-beta.apk",
+      "download_url": "./downloads/FlyLook-Android-v0.4.18-beta-debug-apk.zip",
+      "apk_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-Android-v0.4.18-beta.apk",
       "github_url": "https://github.com/lyf19961203-dev/FlyLook/releases",
-      "notes": "修复微信/QQ 等应用分享 .dwg / .dxf 文件时列表不显示 FlyLook 的问题（补齐 CAD MIME 与 */*）；含 PNG/JPEG 真实 DPI 元数据写入与 1:1 / 72 DPI / 12000 px 三模式导出。"
+      "notes": "导出弹窗新增实时 DPI/PX 换算提示与一键按需安装「FlyLook CAD 插件」入口；含微信/QQ .dwg 分享修复、PNG/JPEG 真实 DPI 元数据写入与 1:1 / 72 DPI / 12000 px 三模式导出。"
+    },
+    "cad_plugin": {
+      "version": "0.1.0-alpha",
+      "status": "pending_native",
+      "apk_url": "",
+      "notes": "独立插件 APK 骨架已编译通过，待 Linux CI 交叉编译 LibreDWG arm64-v8a 原生库后发布。"
     },
     "ios": {
       "version": "scaffold",
@@ -35,10 +41,10 @@
       "notes": "SwiftUI 工程骨架已就绪（含未签名 IPA 与 TestFlight 云端构建工作流）；当前推荐先用 Web PWA 浏览器版添加到主屏幕。"
     },
     "web": {
-      "version": "v1.0-pwa",
+      "version": "v1.1-pwa",
       "status": "beta",
       "arch": "浏览器 PWA（iOS / Android / 桌面通用）",
-      "size": "免安装 · 纯本地运行 · 含 DWG 预览与 DPI 元数据",
+      "size": "免安装 · 纯本地运行 · 含 DWG 预览与实时 DPI 换算",
       "url": "./web/"
     }
   }

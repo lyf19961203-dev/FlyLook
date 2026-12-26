@@ -236,7 +236,7 @@
           <span class="pill">Sketch / Fig / SVG / DWG</span>
           <span class="pill">纯本地不上传</span>
         </div>
-        <div id="webVer" style="margin-top:14px;font-size:11.5px;color:#64748B;">FlyLook Web v1.0 · <a href="https://lyf19961203-dev.github.io/FlyLook/" target="_blank" rel="noopener" style="color:#60A5FA;text-decoration:none;">官网 ↗</a></div>
+        <div id="webVer" style="margin-top:14px;font-size:11.5px;color:#64748B;">FlyLook Web v1.1 · <a href="https://lyf19961203-dev.github.io/FlyLook/" target="_blank" rel="noopener" style="color:#60A5FA;text-decoration:none;">官网 ↗</a></div>
       </div>
     </section>
 
@@ -324,6 +324,7 @@
         <span style="color:var(--sub);flex:0 0 72px;">最大边长</span>
         <input id="expMaxPx" type="number" min="256" max="12000" step="1" value="4096" style="flex:1;background:#10131A;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 10px;" />
       </label>
+      <div id="expCalcHint" style="font-size:12px;color:#7DD3FC;padding:2px 0;">—</div>
       <label id="expQualityRow" style="display:none;align-items:center;justify-content:space-between;gap:10px;">
         <span style="color:var(--sub);flex:0 0 72px;">压缩精度</span>
         <select id="expQuality" style="flex:1;background:#10131A;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 10px;">
@@ -1492,6 +1493,36 @@ $("mergeInput").onchange = (e) => { loadFiles(e.target.files, true); e.target.va
 $("btnPrev").onclick = () => { if (state.currentIndex > 0) { state.currentIndex--; state.isOverview = false; renderUI(); } };
 $("btnNext").onclick = () => { if (state.currentIndex < state.pages.length - 1) { state.currentIndex++; state.isOverview = false; renderUI(); } };
 $("btnToggleView").onclick = () => { state.isOverview = !state.isOverview; renderUI(); };
+function updateExportCalcHint() {
+  const el = $("expCalcHint");
+  const cur = state.pages[state.currentIndex];
+  if (!el || !cur) return;
+  const mode = $("expMode").value;
+  const dpi = Number($("expDpi").value) || 72;
+  const maxPx = Math.max(256, Math.min(12000, Number($("expMaxPx").value) || 4096));
+  if (cur.kind === "pdf") {
+    const bw = cur.wPt || 595, bh = cur.hPt || 842;
+    const baseMax = Math.max(bw, bh) || 1;
+    if (mode === "native") {
+      el.textContent = `原精度 1:1：约 ${Math.round(bw)} × ${Math.round(bh)} px (72 DPI)`;
+    } else if (mode === "dpi") {
+      const s = Math.min(dpi / 72, 12000 / baseMax);
+      el.textContent = `换算约 ${Math.round(bw * s)} × ${Math.round(bh * s)} px（写入 ${dpi} DPI 元数据）`;
+    } else {
+      const s = maxPx / baseMax;
+      const eqDpi = Math.max(1, Math.round(maxPx / (baseMax / 72)));
+      el.textContent = `换算约 ${Math.round(bw * s)} × ${Math.round(bh * s)} px（等效 ≈ ${eqDpi} DPI）`;
+    }
+  } else {
+    const nw = cur.wPx || 0, nh = cur.hPx || 0;
+    if (mode === "px") {
+      el.textContent = `最大边 ${maxPx} px（源图 ${nw}×${nh} px）`;
+    } else {
+      el.textContent = `原精度 1:1：保持源图 ${nw}×${nh} px（写入 ${mode === "dpi" ? dpi : 72} DPI 元数据）`;
+    }
+  }
+}
+
 $("btnExportImg").onclick = () => {
   if (!state.pages.length) return;
   const cur = state.pages[state.currentIndex];
@@ -1503,6 +1534,7 @@ $("btnExportImg").onclick = () => {
   }
   const isLossy = $("expFmt").value !== "image/png";
   $("expQualityRow").style.display = isLossy ? "flex" : "none";
+  updateExportCalcHint();
   $("exportImgModal").classList.remove("hidden");
 };
 $("expFmt").onchange = () => {
@@ -1514,11 +1546,15 @@ $("expMode").onchange = () => {
   $("expDpiRow").style.display = m === "dpi" ? "flex" : "none";
   $("expSizeRow").style.display = m === "px" ? "flex" : "none";
   $("expMaxPxRow").style.display = m === "px" ? "flex" : "none";
+  updateExportCalcHint();
 };
+$("expDpi").onchange = () => updateExportCalcHint();
+$("expMaxPx").oninput = () => updateExportCalcHint();
 $("expSizePreset").onchange = () => {
   const v = $("expSizePreset").value;
   if (v !== "custom") $("expMaxPx").value = v;
   else $("expMaxPx").focus();
+  updateExportCalcHint();
 };
 $("expImgCancel").onclick = () => $("exportImgModal").classList.add("hidden");
 $("expImgDownload").onclick = () => runExportCurrentImage(false);
