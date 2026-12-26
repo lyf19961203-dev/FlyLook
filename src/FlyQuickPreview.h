@@ -4637,6 +4637,8 @@ static void UpdateExportDlgCalcHint(ExportDlgState *st) {
     SetWindowTextW(st->hCalcHint, hint);
 }
 
+static void StartDownloadDwgVectorEngineAsync(HWND owner);
+
 static LRESULT CALLBACK ExportOptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto *st = reinterpret_cast<ExportDlgState *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (msg) {
@@ -4688,6 +4690,10 @@ static LRESULT CALLBACK ExportOptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
                 UpdateExportDlgCalcHint(st);
                 return 0;
             }
+            if (id == 109) {
+                StartDownloadDwgVectorEngineAsync(hwnd);
+                return 0;
+            }
             if (id == IDOK) {
                 st->opts.sizeMode = std::max(0, std::min(2, static_cast<int>(SendMessageW(st->hMode, CB_GETCURSEL, 0, 0))));
                 wchar_t dbuf[32] = {};
@@ -4734,21 +4740,24 @@ static LRESULT CALLBACK ExportOptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-static bool TryConvertDwgToTempDxf(const std::wstring &dwgPath, std::wstring &outTempDxf) {
-    outTempDxf.clear();
+static std::wstring FindDwgVectorEnginePath() {
     std::wstring candidates[2];
     candidates[0] = GetInstallDir() + L"\\engines\\dwg2dxf.exe";
     wchar_t localApp[MAX_PATH] = {};
     if (GetEnvironmentVariableW(L"LOCALAPPDATA", localApp, MAX_PATH) > 0) {
         candidates[1] = std::wstring(localApp) + L"\\FlyLook\\engines\\dwg2dxf.exe";
     }
-    std::wstring exePath;
     for (const auto &c : candidates) {
         if (!c.empty() && GetFileAttributesW(c.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            exePath = c;
-            break;
+            return c;
         }
     }
+    return {};
+}
+
+static bool TryConvertDwgToTempDxf(const std::wstring &dwgPath, std::wstring &outTempDxf) {
+    outTempDxf.clear();
+    std::wstring exePath = FindDwgVectorEnginePath();
     if (exePath.empty()) return false;
 
     wchar_t tmpDir[MAX_PATH] = {};
@@ -4778,6 +4787,67 @@ static bool TryConvertDwgToTempDxf(const std::wstring &dwgPath, std::wstring &ou
     }
     DeleteFileW(tmpDxf.c_str());
     return false;
+}
+
+static void StartDownloadDwgVectorEngineAsync(HWND owner) {
+    int ans = MessageBoxW(
+        owner,
+        L"即将从 GitHub 官方源按需下载 LibreDWG 0.15.9622（约 32 MB），\n"
+        L"仅提取 dwg2dxf.exe 与依赖 DLL 至：\n"
+        L"%LOCALAPPDATA%\\FlyLook\\engines\\\n\n"
+        L"• 不增加 FlyLook 主程序体积\n"
+        L"• 独立外部进程调用（符合 GPLv3 边界）\n"
+        L"• 安装后 .dwg 导出将自动转为纯矢量高清渲染\n\n"
+        L"是否立即开始后台下载？",
+        L"安装 DWG 矢量增强模块（可选）",
+        MB_YESNO | MB_ICONQUESTION);
+    if (ans != IDYES) return;
+
+    struct DlCtx { HWND hwnd; };
+    auto *ctx = new DlCtx{ owner };
+    HANDLE hThread = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+        auto *c = static_cast<DlCtx *>(p);
+        HWND w = c->hwnd;
+        delete c;
+        std::wstring psCmd =
+            L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
+            L"$ErrorActionPreference='Stop'; "
+            L"$dst=Join-Path $env:LOCALAPPDATA 'FlyLook\\engines'; "
+            L"$zip=Join-Path $env:TEMP 'libredwg-0.15.9622-win64.zip'; "
+            L"$tmp=Join-Path $env:TEMP 'libredwg_extract_tmp'; "
+            L"New-Item -ItemType Directory -Force $dst | Out-Null; "
+            L"Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/LibreDWG/libredwg/releases/download/0.15.9622/libredwg-0.15.9622-win64.zip' -OutFile $zip; "
+            L"if(Test-Path $tmp){Remove-Item -Recurse -Force $tmp}; "
+            L"Expand-Archive -Path $zip -DestinationPath $tmp -Force; "
+            L"Get-ChildItem -Path $tmp -Recurse -Include 'dwg2dxf.exe','*.dll' | Copy-Item -Destination $dst -Force; "
+            L"Remove-Item -Force $zip -ErrorAction SilentlyContinue; "
+            L"Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue;\"";
+        std::vector<wchar_t> buf(psCmd.begin(), psCmd.end());
+        buf.push_back(L'\0');
+        STARTUPINFOW si = {};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi = {};
+        DWORD code = 1;
+        if (CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE,
+                           CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, 180000);
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        bool ok = (code == 0 && !FindDwgVectorEnginePath().empty());
+        if (w && IsWindow(w)) {
+            MessageBoxW(w,
+                        ok ? L"DWG 矢量增强模块已安装完成！\n现在重新导出 .dwg 将自动走纯矢量高清渲染。"
+                           : L"下载或解压失败，请检查网络连接（GitHub）后重试，或手动将 dwg2dxf.exe 放入 %LOCALAPPDATA%\\FlyLook\\engines\\。",
+                        ok ? L"安装成功 — FlyLook" : L"安装失败 — FlyLook",
+                        ok ? MB_ICONINFORMATION : MB_ICONWARNING);
+        }
+        return 0;
+    }, ctx, 0, nullptr);
+    if (hThread) CloseHandle(hThread);
 }
 
 static bool ShowExportImageOptionsDialog(HWND owner, const wchar_t *srcExt, double pageWMm, double pageHMm, ExportImageOptions &outOpts) {
@@ -4884,16 +4954,27 @@ static bool ShowExportImageOptionsDialog(HWND owner, const wchar_t *srcExt, doub
     EnableWindow(st.hQualityLbl, isJpg);
 
     std::wstring extCheck = srcExt ? srcExt : L"";
-    bool isEmbedded = (extCheck == L".dwg" || extCheck == L".dwf" || extCheck == L".cdr" ||
+    bool isDwg = (extCheck == L".dwg");
+    bool hasDwgEngine = isDwg && !FindDwgVectorEnginePath().empty();
+    bool isEmbedded = ((isDwg && !hasDwgEngine) || extCheck == L".dwf" || extCheck == L".cdr" ||
                        extCheck == L".sketch" || extCheck == L".fig" ||
                        extCheck == L".afdesign" || extCheck == L".afphoto" || extCheck == L".afpub");
-    const wchar_t *tipTxt = isEmbedded
-        ? L"🔒 纯本地处理 · 零上传\n提示：当前格式仅内嵌预览图（若已装可选模块 dwg2dxf.exe 将自动矢量渲染）"
-        : L"🔒 纯本地处理 · 零上传\n矢量文件按所选 DPI/px 重新渲染，并写入真实 DPI 元数据";
+    const wchar_t *tipTxt = hasDwgEngine
+        ? L"🔒 纯本地处理 · 零上传\n✅ 已安装 DWG 矢量增强模块，将按所选 DPI/px 纯矢量导出"
+        : (isEmbedded
+            ? L"🔒 纯本地处理 · 零上传\n提示：当前格式仅内嵌预览图，放大导出不会提升清晰度"
+            : L"🔒 纯本地处理 · 零上传\n矢量文件按所选 DPI/px 重新渲染，并写入真实 DPI 元数据");
     HWND lblTip = CreateWindowW(L"STATIC", tipTxt, WS_CHILD | WS_VISIBLE, 22, 240, 392, 36, dlg, nullptr, hi, nullptr);
     st.hOpenFolder = CreateWindowW(L"BUTTON", L"导出完成后打开所在文件夹", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                                   22, 284, 240, 22, dlg, reinterpret_cast<HMENU>(105), hi, nullptr);
+                                   22, 284, 210, 22, dlg, reinterpret_cast<HMENU>(105), hi, nullptr);
     if (st.opts.openFolder) SendMessageW(st.hOpenFolder, BM_SETCHECK, BST_CHECKED, 0);
+
+    HWND btnDwgEng = nullptr;
+    if (isDwg && !hasDwgEngine) {
+        btnDwgEng = CreateWindowW(L"BUTTON", L"下载 DWG 矢量模块 (~32MB)", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                  232, 281, 176, 26, dlg, reinterpret_cast<HMENU>(109), hi, nullptr);
+        setFont(btnDwgEng);
+    }
 
     HWND btnOk = CreateWindowW(L"BUTTON", L"选择保存位置…", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
                                200, 326, 122, 32, dlg, reinterpret_cast<HMENU>(IDOK), hi, nullptr);
