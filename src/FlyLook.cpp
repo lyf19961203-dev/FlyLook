@@ -1871,10 +1871,10 @@ static HRESULT RenderPdfPageViaD2DNative(IPdfPage_Local *pPage, const WinRtSize 
 
     PDF_RENDER_PARAMS_Local params = {};
     if (job->useSourceRect) {
-        float nx = std::max(0.0f, std::min(0.999f, job->normX));
-        float ny = std::max(0.0f, std::min(0.999f, job->normY));
-        float nw = std::max(0.001f, std::min(1.0f - nx, job->normW));
-        float nh = std::max(0.001f, std::min(1.0f - ny, job->normH));
+        float nx = std::max(0.0f, std::min(0.99999f, job->normX));
+        float ny = std::max(0.0f, std::min(0.99999f, job->normY));
+        float nw = std::max(0.00001f, std::min(1.0f - nx, job->normW));
+        float nh = std::max(0.00001f, std::min(1.0f - ny, job->normH));
         params.SourceRect.left   = pageSize.Width  * nx;
         params.SourceRect.top    = pageSize.Height * ny;
         params.SourceRect.right  = pageSize.Width  * (nx + nw);
@@ -1972,10 +1972,10 @@ static HRESULT RenderPdfPageViaWinRtStream(IPdfPage_Local *pPage, const WinRtSiz
         }
         if (SUCCEEDED(hr) && pOpts) {
             if (job->useSourceRect) {
-                float nx = std::max(0.0f, std::min(0.999f, job->normX));
-                float ny = std::max(0.0f, std::min(0.999f, job->normY));
-                float nw = std::max(0.001f, std::min(1.0f - nx, job->normW));
-                float nh = std::max(0.001f, std::min(1.0f - ny, job->normH));
+                float nx = std::max(0.0f, std::min(0.99999f, job->normX));
+                float ny = std::max(0.0f, std::min(0.99999f, job->normY));
+                float nw = std::max(0.00001f, std::min(1.0f - nx, job->normW));
+                float nh = std::max(0.00001f, std::min(1.0f - ny, job->normH));
                 WinRtRect sr = {pageSize.Width * nx, pageSize.Height * ny, pageSize.Width * nw, pageSize.Height * nh};
                 pOpts->put_SourceRect(sr);
             }
@@ -2528,10 +2528,10 @@ static HRESULT RenderPdfLoadedDocPageLocked(void *doc, int pageCount, UINT cx, i
     g_pdfium.BitmapFillRect(fbmp, 0, 0, artW, artH, transparentBg ? 0x00000000u : 0xFFFFFFFFu);
 
     if (useSourceRect) {
-        float nx = std::max(0.0f, std::min(0.999f, normX));
-        float ny = std::max(0.0f, std::min(0.999f, normY));
-        float nw = std::max(0.001f, std::min(1.0f - nx, normW));
-        float nh = std::max(0.001f, std::min(1.0f - ny, normH));
+        float nx = std::max(0.0f, std::min(0.9999f, normX));
+        float ny = std::max(0.0f, std::min(0.9999f, normY));
+        float nw = std::max(0.0001f, std::min(1.0f - nx, normW));
+        float nh = std::max(0.0001f, std::min(1.0f - ny, normH));
         int fullW = std::max(artW, static_cast<int>(round(static_cast<double>(artW) / nw)));
         int fullH = std::max(artH, static_cast<int>(round(static_cast<double>(artH) / nh)));
         int startX = -static_cast<int>(round(static_cast<double>(nx) * fullW));
@@ -5810,10 +5810,10 @@ static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
     artW = std::max(16, std::min(artW, 12000));
     artH = std::max(16, std::min(artH, 12000));
 
-    double vx0 = worldL + fullW * std::max(0.0f, std::min(0.999f, normX));
-    double vw  = fullW  * std::max(0.001f, std::min(1.0f - normX, normW));
-    double vyTop = worldT - fullH * std::max(0.0f, std::min(0.999f, normY));
-    double vh  = fullH  * std::max(0.001f, std::min(1.0f - normY, normH));
+    double vx0 = worldL + fullW * std::max(0.0f, std::min(0.99999f, normX));
+    double vw  = fullW  * std::max(0.00001f, std::min(1.0f - normX, normW));
+    double vyTop = worldT - fullH * std::max(0.0f, std::min(0.99999f, normY));
+    double vh  = fullH  * std::max(0.00001f, std::min(1.0f - normY, normH));
 
     struct D2DLockGuard {
         D2DLockGuard() { AcquireSRWLockExclusive(&g_d2dRenderLock); }
@@ -7631,10 +7631,10 @@ static HRESULT RenderSvgVectorRegionD2D(IStream *stm, float normX, float normY, 
     HRESULT hr = d2d.EnsureInit();
     if (FAILED(hr)) return hr;
 
-    float nx = std::max(0.0f, std::min(0.999f, normX));
-    float ny = std::max(0.0f, std::min(0.999f, normY));
-    float nw = std::max(0.001f, std::min(1.0f - nx, normW));
-    float nh = std::max(0.001f, std::min(1.0f - ny, normH));
+    float nx = std::max(0.0f, std::min(0.99999f, normX));
+    float ny = std::max(0.0f, std::min(0.99999f, normY));
+    float nw = std::max(0.00001f, std::min(1.0f - nx, normW));
+    float nh = std::max(0.00001f, std::min(1.0f - ny, normH));
 
     int dstW = std::max(16, std::min(outPxW, 3840));
     int dstH = std::max(16, std::min(outPxH, 3840));

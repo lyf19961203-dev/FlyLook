@@ -3665,7 +3665,7 @@ static void PaintViewerD2D(HWND hwnd) {
                     : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
 
                 if (!hasTransform) {
-                    // VIEWPORT SOURCE-RECT CROPPING (100% eliminates 850%-1600% coordinate overflow & black screen!)
+                    // VIEWPORT SOURCE-RECT CROPPING (eliminates ultra-high zoom coordinate overflow & black screen!)
                     double visL = std::max<double>(artL, rcStage.left);
                     double visT = std::max<double>(artT, rcStage.top);
                     double visR = std::min<double>(artR, rcStage.right);
@@ -3737,7 +3737,7 @@ static void PaintViewerD2D(HWND hwnd) {
                                            D2D1::Matrix3x2F::Rotation(static_cast<float>(effRot), center);
                     rt->SetTransform(xf * oldTf);
 
-                    // Compute stage bounding radius so even at 1600% zoom, drawn rect stays safely within GPU bounds
+                    // Compute stage bounding radius so even at ultra-high zoom, drawn rect stays safely within GPU bounds
                     double stageDiag = hypot(rcStage.right - rcStage.left, rcStage.bottom - rcStage.top) + 64.0;
                     double lL = std::max<double>(artL, cx - stageDiag);
                     double lT = std::max<double>(artT, cy - stageDiag);
@@ -4352,7 +4352,8 @@ static void NavigateSmartStep(HWND hwnd, int delta) {
 static void ZoomAroundPoint(HWND hwnd, double factor, float ptX, float ptY) {
     if (!g_v.current || g_v.current->kind != PreviewContentKind::Visual) return;
     double oldZ = g_v.fitMode ? ComputeFitZoom(hwnd) : g_v.zoom;
-    double newZ = std::max(0.10, std::min(16.0, oldZ * factor)); // Up to 1600% with zero black screen!
+    double maxZ = IsLosslessVectorExt(LowerExt(g_v.current->filePath)) ? 500.0 : 16.0;
+    double newZ = std::max(0.10, std::min(maxZ, oldZ * factor)); // Vector/CAD up to 50000%, raster up to 1600%
     D2D1_RECT_F st = GetCanvasRectDip(hwnd);
     double cx = (st.left + st.right) * 0.5;
     double cy = (st.top + st.bottom) * 0.5;
