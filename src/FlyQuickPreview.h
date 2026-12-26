@@ -4531,10 +4531,11 @@ struct ExportImageOptions {
     int maxEdgePx = 4096;  // 256..12000
     int formatIdx = 0;     // 0=PNG, 1=JPEG, 2=BMP
     int jpegQuality = 95;  // 1..100
+    bool openFolder = false;
     bool accepted = false;
 };
 
-static ExportImageOptions g_lastExportOpts = { 4096, 0, 95, false };
+static ExportImageOptions g_lastExportOpts = { 4096, 0, 95, false, false };
 
 struct ExportDlgState {
     ExportImageOptions opts;
@@ -4543,6 +4544,7 @@ struct ExportDlgState {
     HWND hCustomPx = nullptr;
     HWND hQuality = nullptr;
     HWND hQualityLbl = nullptr;
+    HWND hOpenFolder = nullptr;
     bool done = false;
 };
 
@@ -4610,6 +4612,7 @@ static LRESULT CALLBACK ExportOptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
                 if (qSel >= 0 && qSel < static_cast<int>(ARRAYSIZE(kExportQualityPresets))) {
                     st->opts.jpegQuality = kExportQualityPresets[qSel];
                 }
+                st->opts.openFolder = (SendMessageW(st->hOpenFolder, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 st->opts.accepted = true;
                 st->done = true;
                 DestroyWindow(hwnd);
@@ -4634,7 +4637,7 @@ static LRESULT CALLBACK ExportOptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-static bool ShowExportImageOptionsDialog(HWND owner, ExportImageOptions &outOpts) {
+static bool ShowExportImageOptionsDialog(HWND owner, const wchar_t *srcExt, ExportImageOptions &outOpts) {
     static bool s_reg = false;
     const wchar_t *kCls = L"FlyLookExportOptionsDlg";
     if (!s_reg) {
@@ -4652,7 +4655,7 @@ static bool ShowExportImageOptionsDialog(HWND owner, ExportImageOptions &outOpts
     st.opts = g_lastExportOpts;
     st.opts.accepted = false;
 
-    const int W = 400, H = 260;
+    const int W = 420, H = 315;
     RECT rcOwner = {};
     GetWindowRect(owner, &rcOwner);
     int x = rcOwner.left + ((rcOwner.right - rcOwner.left) - W) / 2;
@@ -4712,15 +4715,28 @@ static bool ShowExportImageOptionsDialog(HWND owner, ExportImageOptions &outOpts
     EnableWindow(st.hQuality, isJpg);
     EnableWindow(st.hQualityLbl, isJpg);
 
+    std::wstring extCheck = srcExt ? srcExt : L"";
+    bool isEmbedded = (extCheck == L".dwg" || extCheck == L".dwf" || extCheck == L".cdr" ||
+                       extCheck == L".sketch" || extCheck == L".fig" ||
+                       extCheck == L".afdesign" || extCheck == L".afphoto" || extCheck == L".afpub");
+    const wchar_t *tipTxt = isEmbedded
+        ? L"🔒 纯本地处理 · 零上传 | 提示：当前格式仅内嵌预览图，放大导出不会提升清晰度"
+        : L"🔒 纯本地处理 · 零上传 | 矢量文件（PDF/AI/SVG/DXF）按所选像素重新渲染";
+    HWND lblTip = CreateWindowW(L"STATIC", tipTxt, WS_CHILD | WS_VISIBLE, 22, 180, 366, 22, dlg, nullptr, hi, nullptr);
+    st.hOpenFolder = CreateWindowW(L"BUTTON", L"导出完成后打开所在文件夹", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+                                   22, 206, 220, 22, dlg, reinterpret_cast<HMENU>(105), hi, nullptr);
+    if (st.opts.openFolder) SendMessageW(st.hOpenFolder, BM_SETCHECK, BST_CHECKED, 0);
+
     HWND btnOk = CreateWindowW(L"BUTTON", L"选择保存位置…", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
-                               160, 184, 120, 30, dlg, reinterpret_cast<HMENU>(IDOK), hi, nullptr);
+                               180, 236, 120, 30, dlg, reinterpret_cast<HMENU>(IDOK), hi, nullptr);
     HWND btnCancel = CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                                   288, 184, 78, 30, dlg, reinterpret_cast<HMENU>(IDCANCEL), hi, nullptr);
+                                   308, 236, 78, 30, dlg, reinterpret_cast<HMENU>(IDCANCEL), hi, nullptr);
 
     setFont(lbl1); setFont(st.hFmt);
     setFont(lbl2); setFont(st.hPreset);
     setFont(lbl3); setFont(st.hCustomPx); setFont(lblUnit);
     setFont(st.hQualityLbl); setFont(st.hQuality);
+    setFont(lblTip); setFont(st.hOpenFolder);
     setFont(btnOk); setFont(btnCancel);
 
     EnableWindow(owner, FALSE);
@@ -4759,8 +4775,9 @@ static bool ExportCurrentImageToFile(HWND hwnd) {
     if (srcPath.empty()) return false;
     if (!EnsureRenderDllLoaded() || !g_pfnRenderPreview) return false;
 
+    std::wstring srcExtForTip = LowerExt(srcPath);
     ExportImageOptions opts;
-    if (!ShowExportImageOptionsDialog(hwnd, opts)) return false;
+    if (!ShowExportImageOptionsDialog(hwnd, srcExtForTip.c_str(), opts)) return false;
 
     int pageIdx = isOverview ? std::max(0, g_v.pdfSelectedCard) : std::max(0, g_v.currentPage);
     int renderPage = pageIdx;
@@ -4971,6 +4988,10 @@ static bool ExportCurrentImageToFile(HWND hwnd) {
         _snwprintf(dimBuf, 63, L"%d×%d", outW, outH);
         std::wstring msg = L"已导出：" + fname + L" (" + dimBuf + (szText.empty() ? L"" : (L" · " + szText)) + L")";
         ShowViewerToast(hwnd, msg.c_str());
+        if (opts.openFolder) {
+            std::wstring arg = L"/select,\"" + dstPath + L"\"";
+            ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+        }
     } else {
         ShowViewerToast(hwnd, L"导出图片失败");
     }

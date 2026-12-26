@@ -16,14 +16,14 @@
       "notes": "新增 Ctrl+E 高清导出图片（支持 PNG/JPEG/BMP、可选 256–12000 px 尺寸与 JPEG 精度，保留透明与旋转镜像），并包含 PDFium 会话缓存与零落盘 CMYK 补丁、3 槽滑窗预取、零拷贝 GPU 上传与单进程多窗口预览。"
     },
     "android": {
-      "version": "v0.4.13-beta",
+      "version": "v0.4.14-beta",
       "status": "beta",
       "arch": "Android 8.0+ (APK)",
       "size": "~3.2 MB",
-      "download_url": "./downloads/FlyLook-Android-v0.4.13-beta-debug-apk.zip",
-      "apk_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-Android-v0.4.13-beta.apk",
+      "download_url": "./downloads/FlyLook-Android-v0.4.14-beta-debug-apk.zip",
+      "apk_url": "https://lyf19961203-dev.github.io/FlyLook/downloads/FlyLook-Android-v0.4.14-beta.apk",
       "github_url": "https://github.com/lyf19961203-dev/FlyLook/releases",
-      "notes": "修复首页版本号动态显示，新增首页「官网 ↗」入口；支持 .dwg 内嵌预览、导出图（PNG/JPEG/WebP、256–12000 px 与精度）及国内直连应用内热更新。"
+      "notes": "统一导出按钮文案与纯本地零上传提示，新增内嵌预览放大提示与导出防连点状态；支持 .dwg 内嵌预览、256–12000 px 图片导出及国内直连应用内热更新。"
     },
     "ios": {
       "version": "scaffold",
@@ -35,10 +35,10 @@
       "notes": "SwiftUI 工程骨架已就绪（含未签名 IPA 与 TestFlight 云端构建工作流）；当前推荐先用 Web PWA 浏览器版添加到主屏幕。"
     },
     "web": {
-      "version": "v0.8-pwa",
+      "version": "v0.9-pwa",
       "status": "beta",
       "arch": "浏览器 PWA（iOS / Android / 桌面通用）",
-      "size": "免安装 · 纯本地运行 · 支持自定义导出图",
+      "size": "免安装 · 纯本地运行 · 支持自定义导出",
       "url": "./web/"
     }
   }

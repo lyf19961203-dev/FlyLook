@@ -257,7 +257,7 @@
       <div class="eyebrow"><i></i>Windows / Android / iOS 多端生态 · 零强依赖 · 开源免费 · 国内直连</div>
       <h1>为设计师打造的极速缩略图、矢量无损看图与多 PDF 合并工具</h1>
       <p class="subtitle">
-        无需安装 Adobe 或 Ghostscript，Windows 主包仅约 520 KB。原生支持 AI、PSD、PDF、SVG、EPS、CDR、CAD (DWG/DXF) 与常见图片；按空格 0.1 秒高清预览、1600% 矢量无损放大，支持多选整组拖拽排序、32 步撤销/重做与全链路国内直连热升级。
+        无需安装 Adobe 或 Ghostscript，Windows 主包仅约 550 KB。按空格 0.1 秒高清预览 AI、PSD、PDF、SVG、EPS、CDR、CAD 与常见图片；支持 1600% 矢量无损放大、多 PDF 无损合并与最高 12000 px 导出图片。<strong>🔒 纯本地处理 · 零上传 · 开源免费。</strong>
       </p>
       <div class="cta-row">
         <a id="dlPrimary" class="btn btn-primary" href="./downloads/FlyLook-latest-win64.zip" download="FlyLook-latest-win64.zip">
@@ -291,9 +291,10 @@
             极速资源管理器缩略图 + 空格高清矢量预览。v1.9.6 新增 <strong>Ctrl+E 高清导出图片</strong>（可选 PNG/JPEG/BMP、最大边长最高 <strong>12000 px</strong> 与精度），并升级 PDFium 会话缓存、零落盘 CMYK 补丁、3 槽滑窗预取与单进程多窗口预览。
           </p>
           <div class="dl-actions">
-            <a id="winDlBtn" class="btn btn-primary btn-sm" href="./downloads/FlyLook-latest-win64.zip" download="FlyLook-latest-win64.zip">国内直连下载</a>
-            <a id="winGhBtn" class="btn btn-secondary btn-sm" href="https://github.com/lyf19961203-dev/FlyLook/releases" target="_blank">GitHub Releases</a>
+            <a id="winDlBtn" class="btn btn-primary btn-sm" href="./downloads/FlyLook-latest-win64.zip" download="FlyLook-latest-win64.zip">直接下载</a>
+            <a id="winGhBtn" class="btn btn-secondary btn-sm" href="https://github.com/lyf19961203-dev/FlyLook/releases" target="_blank">GitHub 备用</a>
           </div>
+          <div style="margin-top:8px;font-size:11.5px;color:var(--muted);">推荐直接下载（国内直连）· 打不开时用 GitHub 备用</div>
         </article>
 
         <article class="dl-card">
@@ -306,9 +307,10 @@
             修复首页版本号动态显示，新增首页「官网 ↗」入口；支持 <strong>.dwg 内嵌预览图</strong>、<strong>导出图（可选 256–12000 px / PNG·JPEG·WebP / 精度）</strong>与直连官网应用内热更新。
           </p>
           <div class="dl-actions">
-            <a id="andDlBtn" class="btn btn-primary btn-sm" href="./downloads/FlyLook-Android-v0.4.13-beta.apk" download="FlyLook-Android-v0.4.13-beta.apk">下载 APK</a>
-            <a id="andGhBtn" class="btn btn-secondary btn-sm" href="https://github.com/lyf19961203-dev/FlyLook/releases" target="_blank">GitHub 下载</a>
+            <a id="andDlBtn" class="btn btn-primary btn-sm" href="./downloads/FlyLook-Android-v0.4.14-beta.apk" download="FlyLook-Android-v0.4.14-beta.apk">下载 APK</a>
+            <a id="andGhBtn" class="btn btn-secondary btn-sm" href="https://github.com/lyf19961203-dev/FlyLook/releases" target="_blank">GitHub 备用</a>
           </div>
+          <div style="margin-top:8px;font-size:11.5px;color:var(--muted);">推荐直接下载（国内直连）· 打不开时用 GitHub 备用</div>
         </article>
 
         <article class="dl-card">
@@ -329,7 +331,7 @@
 
       <div class="pwa-strip">
         <div>
-          <strong>Web PWA 浏览器版 v0.8（零安装 · 跨平台通用）</strong> — 纯本地浏览器内存处理，不上传任何设计稿；现已支持<strong>可选尺寸（最高 12000 px）/ 格式 / 精度导出图片</strong>与一键转发，支持 iPhone / 安卓 / 桌面浏览器直接打开并「添加到主屏幕」。
+          <strong>Web PWA 浏览器版 v0.9（零安装 · 跨平台通用）</strong> — 🔒 纯本地浏览器内存处理，不上传任何设计稿；支持<strong>可选尺寸（最高 12000 px）/ 格式 / 精度导出图片</strong>与一键转发，支持 iPhone / 安卓 / 桌面浏览器直接打开并「添加到主屏幕」。
         </div>
         <a id="webBtn" class="btn btn-secondary btn-sm" href="./web/">打开网页版 →</a>
       </div>
@@ -418,6 +420,94 @@
         <span class="chip">.jpg</span><span class="chip">.png</span><span class="chip">.webp</span>
         <span class="chip">.gif</span><span class="chip">.bmp</span><span class="chip">.tif</span>
         <span class="chip">.ico</span><span class="chip">.heic / .avif</span>
+      </div>
+    </section>
+
+    <section class="help-box" id="support-matrix" style="margin-top:28px;">
+      <div class="help-head">
+        <h2>各端支持格式与导出清晰度说明</h2>
+        <span class="help-tag">矢量无损 vs 内嵌预览</span>
+      </div>
+      <div style="overflow-x:auto;">
+        <table style="width:100%;border-collapse:collapse;font-size:13.5px;text-align:left;">
+          <thead>
+            <tr style="border-bottom:1px solid var(--border);color:var(--muted);">
+              <th style="padding:10px 12px;">格式类别</th>
+              <th style="padding:10px 12px;">Windows 桌面版</th>
+              <th style="padding:10px 12px;">Android 手机版</th>
+              <th style="padding:10px 12px;">Web PWA 网页版</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr style="border-bottom:1px solid var(--border);">
+              <td style="padding:10px 12px;"><strong>.pdf / .ai</strong>（含 PDF 流）</td>
+              <td style="padding:10px 12px;">✅ 纯矢量无损（导出任意清晰）</td>
+              <td style="padding:10px 12px;">✅ 矢量渲染（支持导出）</td>
+              <td style="padding:10px 12px;">✅ 矢量渲染（支持导出）</td>
+            </tr>
+            <tr style="border-bottom:1px solid var(--border);">
+              <td style="padding:10px 12px;"><strong>.svg</strong></td>
+              <td style="padding:10px 12px;">✅ 纯矢量无损</td>
+              <td style="padding:10px 12px;">✅ 矢量 / 预览</td>
+              <td style="padding:10px 12px;">✅ 浏览器原生矢量</td>
+            </tr>
+            <tr style="border-bottom:1px solid var(--border);">
+              <td style="padding:10px 12px;"><strong>.dxf</strong>（ASCII CAD）</td>
+              <td style="padding:10px 12px;">✅ 纯矢量无损</td>
+              <td style="padding:10px 12px;">— 暂未支持</td>
+              <td style="padding:10px 12px;">— 暂未支持</td>
+            </tr>
+            <tr style="border-bottom:1px solid var(--border);">
+              <td style="padding:10px 12px;"><strong>.psd / .psb</strong></td>
+              <td style="padding:10px 12px;">✅ 流式合成大图 + ICC</td>
+              <td style="padding:10px 12px;">⚠️ 内嵌预览图</td>
+              <td style="padding:10px 12px;">⚠️ 内嵌预览图</td>
+            </tr>
+            <tr style="border-bottom:1px solid var(--border);">
+              <td style="padding:10px 12px;"><strong>.dwg</strong>（AutoCAD）</td>
+              <td style="padding:10px 12px;">⚠️ 内嵌预览图（非矢量）</td>
+              <td style="padding:10px 12px;">⚠️ 内嵌预览图（非矢量）</td>
+              <td style="padding:10px 12px;">— 暂未支持</td>
+            </tr>
+            <tr style="border-bottom:1px solid var(--border);">
+              <td style="padding:10px 12px;"><strong>.cdr / .sketch / .fig / .af*</strong></td>
+              <td style="padding:10px 12px;">⚠️ 内嵌预览图</td>
+              <td style="padding:10px 12px;">⚠️ 内嵌预览图</td>
+              <td style="padding:10px 12px;">⚠️ 仅新版 ZIP 容器</td>
+            </tr>
+            <tr>
+              <td style="padding:10px 12px;"><strong>.jpg / .png / .webp / .gif 等</strong></td>
+              <td style="padding:10px 12px;">✅ 原生高清 + EXIF</td>
+              <td style="padding:10px 12px;">✅ 原生高清</td>
+              <td style="padding:10px 12px;">✅ 原生高清</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="help-box" id="faq" style="margin-top:28px;">
+      <div class="help-head">
+        <h2>常见问题（FAQ）</h2>
+        <span class="help-tag">安装 · 导出 · 隐私</span>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;">
+        <div style="padding:14px;border:1px solid var(--border);border-radius:12px;">
+          <h3 style="margin:0 0 6px;font-size:15px;">为什么导出 DWG 选了 10000 px 还是不够清晰？</h3>
+          <p style="margin:0;font-size:13px;color:var(--muted);line-height:1.6;">DWG 为闭源二进制格式，当前零依赖版仅提取文件内嵌预览图（而非矢量图元），放大导出只是插值放大。需要纯矢量导出请优先使用 <code>.dxf</code>、<code>.pdf</code>、<code>.ai</code> 或 <code>.svg</code>。</p>
+        </div>
+        <div style="padding:14px;border:1px solid var(--border);border-radius:12px;">
+          <h3 style="margin:0 0 6px;font-size:15px;">「直接下载」和「GitHub 备用」有什么区别？</h3>
+          <p style="margin:0;font-size:13px;color:var(--muted);line-height:1.6;">文件完全一致。直接下载走国内直连同源 CDN，速度更快；打不开时再点「GitHub 备用」前往 Releases 下载。</p>
+        </div>
+        <div style="padding:14px;border:1px solid var(--border);border-radius:12px;">
+          <h3 style="margin:0 0 6px;font-size:15px;">设计稿会上传到服务器吗？</h3>
+          <p style="margin:0;font-size:13px;color:var(--muted);line-height:1.6;">绝不上传。三端所有解析、预览、合并与导出图片均在你的设备本地完成，断网也能正常使用。</p>
+        </div>
+        <div style="padding:14px;border:1px solid var(--border);border-radius:12px;">
+          <h3 style="margin:0 0 6px;font-size:15px;">应用设置后文件夹缩略图还是旧的？</h3>
+          <p style="margin:0;font-size:13px;color:var(--muted);line-height:1.6;">这是 Windows 资源管理器缓存所致。在 FlyLook 设置窗点击「刷新缩略图缓存」，并在资源管理器按 <code>F5</code> 即可刷新。</p>
+        </div>
       </div>
     </section>
 
@@ -525,7 +615,7 @@
             if (a.github_url) {
               const gh = document.getElementById('andGhBtn');
               gh.href = a.github_url;
-              gh.textContent = 'GitHub 下载';
+              gh.textContent = 'GitHub 备用';
               gh.setAttribute('target', '_blank');
               gh.removeAttribute('download');
             }
