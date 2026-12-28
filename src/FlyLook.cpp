@@ -5403,12 +5403,20 @@ private:
 struct DxfSeg {
     double x1, y1, x2, y2;
     uint32_t rgb;
+    uint16_t layerId;
 };
 
 struct DxfText {
     double x, y, h, rotDeg;
     uint32_t rgb;
+    uint16_t layerId;
     std::wstring text;
+};
+
+struct DxfLayerInfo {
+    std::wstring name;
+    uint32_t rgb = 0xE8EDF5;
+    uint32_t count = 0;
 };
 
 static std::wstring CleanDxfTextToWide(const std::string &raw) {
@@ -5468,11 +5476,31 @@ static uint32_t AciToRgb(int aci) {
 
 static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfSeg> &segs,
                                   double &minX, double &minY, double &maxX, double &maxY,
-                                  std::vector<DxfText> *outTexts = nullptr) {
+                                  std::vector<DxfText> *outTexts = nullptr,
+                                  std::vector<DxfLayerInfo> *outLayers = nullptr,
+                                  int *outInsUnits = nullptr) {
     segs.clear();
     if (outTexts) outTexts->clear();
+    if (outLayers) outLayers->clear();
+    if (outInsUnits) *outInsUnits = 0;
     minX = minY = 1e30;
     maxX = maxY = -1e30;
+
+    std::unordered_map<std::string, uint16_t> layerMap;
+    auto getLayerId = [&](const std::string &name, uint32_t rgb) -> uint16_t {
+        if (!outLayers) return 0;
+        const std::string &key = name.empty() ? std::string("0") : name;
+        auto it = layerMap.find(key);
+        if (it != layerMap.end()) return it->second;
+        if (outLayers->size() >= 65534) return 0;
+        uint16_t id = static_cast<uint16_t>(outLayers->size());
+        layerMap.emplace(key, id);
+        std::wstring wname = CleanDxfTextToWide(key);
+        if (wname.empty()) wname = L"0";
+        outLayers->push_back({ std::move(wname), rgb, 0 });
+        return id;
+    };
+    uint16_t activeLayerId = 0;
 
     auto expandPt = [&](double x, double y) {
         if (!isfinite(x) || !isfinite(y) || fabs(x) > 1e12 || fabs(y) > 1e12) return;
@@ -5481,20 +5509,21 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
         if (y < minY) minY = y;
         if (y > maxY) maxY = y;
     };
-    auto pushSegTo = [&](std::vector<DxfSeg> &dst, double x1, double y1, double x2, double y2, uint32_t rgb, bool trackBounds) {
+    auto pushSegTo = [&](std::vector<DxfSeg> &dst, double x1, double y1, double x2, double y2, uint32_t rgb, bool trackBounds, uint16_t lid) {
         if (!isfinite(x1) || !isfinite(y1) || !isfinite(x2) || !isfinite(y2)) return;
         if (fabs(x1) > 1e12 || fabs(y1) > 1e12 || fabs(x2) > 1e12 || fabs(y2) > 1e12) return;
         if (trackBounds) {
             if (dst.size() >= 900000) return;
             expandPt(x1, y1);
             expandPt(x2, y2);
+            if (outLayers && lid < outLayers->size()) (*outLayers)[lid].count++;
         } else {
             if (dst.size() >= 4000) return;
         }
-        dst.push_back({x1, y1, x2, y2, rgb});
+        dst.push_back({x1, y1, x2, y2, rgb, lid});
     };
     auto pushSeg = [&](double x1, double y1, double x2, double y2, uint32_t rgb) {
-        pushSegTo(segs, x1, y1, x2, y2, rgb, true);
+        pushSegTo(segs, x1, y1, x2, y2, rgb, true, activeLayerId);
     };
 
     size_t pos = 0;
@@ -5512,13 +5541,16 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
     };
 
     std::unordered_map<std::string, std::vector<DxfSeg>> blocks;
-    struct PendingInsert { std::string name; double x, y, sx, sy, rot; };
+    struct PendingInsert { std::string name; double x, y, sx, sy, rot; uint16_t layerId; };
     std::vector<PendingInsert> pendingInserts;
     std::string curBlockName;
+    bool inHeader = false;
+    bool expectInsUnits = false;
     bool inBlocks = false;
     bool inEntities = false;
     std::string curType;
     std::string insName;
+    std::string curLayer;
     std::string txtBuf;
     double x1 = 0, y1 = 0, x2 = 0, y2 = 0, x3 = 0, y3 = 0, x4 = 0, y4 = 0;
     double radius = 0, startDeg = 0, endDeg = 360, ratio = 1.0;
@@ -5535,7 +5567,7 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
     std::vector<std::pair<double, double>> oldPolyPts;
 
     auto emitBlockInsert = [&](const std::string &name, double ix, double iy, double scaleX, double scaleY, double rotDeg,
-                               std::vector<DxfSeg> &dst, bool trackBounds, size_t perInsCap = 400) {
+                               std::vector<DxfSeg> &dst, bool trackBounds, size_t perInsCap = 400, uint16_t insLid = 0) {
         auto it = blocks.find(name);
         if (it == blocks.end() || it->second.empty()) return;
         double rad = rotDeg * 3.14159265358979323846 / 180.0;
@@ -5548,7 +5580,7 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
             double ry1 = iy + ax * sn + ay * cs;
             double rx2 = ix + bx * cs - by * sn;
             double ry2 = iy + bx * sn + by * cs;
-            pushSegTo(dst, rx1, ry1, rx2, ry2, bs.rgb, trackBounds);
+            pushSegTo(dst, rx1, ry1, rx2, ry2, bs.rgb, trackBounds, insLid);
             if (++emitted >= perInsCap) break;
             if (trackBounds && dst.size() >= 900000) break;
         }
@@ -5558,10 +5590,11 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
         bool trackBounds = inEntities && !inBlocks;
         std::vector<DxfSeg> *target = trackBounds ? &segs : (inBlocks && !curBlockName.empty() ? &blocks[curBlockName] : nullptr);
         if (!target) return;
-        auto emit = [&](double ax, double ay, double bx, double by, uint32_t c) {
-            pushSegTo(*target, ax, ay, bx, by, c, trackBounds);
-        };
         uint32_t col = AciToRgb(colorAci);
+        activeLayerId = trackBounds ? getLayerId(curLayer, col) : 0;
+        auto emit = [&](double ax, double ay, double bx, double by, uint32_t c) {
+            pushSegTo(*target, ax, ay, bx, by, c, trackBounds, activeLayerId);
+        };
         if (curType == "LINE") {
             if (hasX1 && hasY1 && hasX2 && hasY2) emit(x1, y1, x2, y2, col);
         } else if (curType == "LWPOLYLINE" || curType == "SPLINE") {
@@ -5578,17 +5611,18 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
                 if (trackBounds) {
                     // Defer block expansion until AFTER all top-level roads/buildings/arcs are parsed!
                     if (pendingInserts.size() < 40000) {
-                        pendingInserts.push_back({ insName, x1, y1, sx, sy, startDeg });
+                        pendingInserts.push_back({ insName, x1, y1, sx, sy, startDeg, activeLayerId });
                     }
                 } else {
-                    emitBlockInsert(insName, x1, y1, sx, sy, startDeg, *target, false, 200);
+                    emitBlockInsert(insName, x1, y1, sx, sy, startDeg, *target, false, 200, 0);
                 }
             }
         } else if ((curType == "TEXT" || curType == "MTEXT") && trackBounds && outTexts) {
             if (hasX1 && hasY1 && !txtBuf.empty() && radius > 0.0 && outTexts->size() < 4000) {
                 std::wstring wt = CleanDxfTextToWide(txtBuf);
                 if (!wt.empty()) {
-                    outTexts->push_back({ x1, y1, radius, startDeg, col, std::move(wt) });
+                    if (outLayers && activeLayerId < outLayers->size()) (*outLayers)[activeLayerId].count++;
+                    outTexts->push_back({ x1, y1, radius, startDeg, col, activeLayerId, std::move(wt) });
                 }
             }
         } else if (curType == "CIRCLE") {
@@ -5674,8 +5708,15 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
     while (readLine(codeStr) && readLine(valStr)) {
         int code = atoi(codeStr.c_str());
         if (code == 2 && !inEntities && !inBlocks) {
-            if (valStr == "BLOCKS") { inBlocks = true; curBlockName.clear(); }
-            else if (valStr == "ENTITIES") { inEntities = true; }
+            if (valStr == "HEADER") { inHeader = true; expectInsUnits = false; }
+            else if (valStr == "BLOCKS") { inHeader = false; inBlocks = true; curBlockName.clear(); }
+            else if (valStr == "ENTITIES") { inHeader = false; inEntities = true; }
+            continue;
+        }
+        if (inHeader) {
+            if (code == 0 && valStr == "ENDSEC") { inHeader = false; expectInsUnits = false; }
+            else if (code == 9) expectInsUnits = (valStr == "$INSUNITS");
+            else if (expectInsUnits && code == 70 && outInsUnits) { *outInsUnits = atoi(valStr.c_str()); expectInsUnits = false; }
             continue;
         }
         if (inBlocks && curType == "BLOCK" && code == 2 && curBlockName.empty()) {
@@ -5696,6 +5737,7 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
             if (valStr == "ENDBLK") { curBlockName.clear(); curType.clear(); continue; }
             curType = valStr;
             insName.clear();
+            curLayer.clear();
             txtBuf.clear();
             x1 = y1 = x2 = y2 = x3 = y3 = x4 = y4 = 0.0;
             radius = 0.0; startDeg = 0.0; endDeg = 360.0; ratio = 1.0;
@@ -5714,6 +5756,7 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
             }
             continue;
         }
+        if (code == 8) { curLayer = valStr; continue; }
         if (curType == "LWPOLYLINE" || curType == "SPLINE") {
             if (code == 10 || code == 11) { pendingX = atof(valStr.c_str()); hasPendingX = true; }
             else if ((code == 20 || code == 21) && hasPendingX) { polyPts.emplace_back(pendingX, atof(valStr.c_str())); hasPendingX = false; }
@@ -5755,7 +5798,7 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
     // Expand deferred INSERT blocks SECOND so tree/symbol blocks NEVER starve direct masterplan geometry!
     for (const auto &pi : pendingInserts) {
         if (segs.size() >= 900000) break;
-        emitBlockInsert(pi.name, pi.x, pi.y, pi.sx, pi.sy, pi.rot, segs, true, 160);
+        emitBlockInsert(pi.name, pi.x, pi.y, pi.sx, pi.sy, pi.rot, segs, true, 160, pi.layerId);
     }
     return !segs.empty() && maxX >= minX && maxY >= minY;
 }
@@ -5765,7 +5808,11 @@ struct DxfParsedCacheEntry {
     uint64_t hash = 0;
     std::vector<DxfSeg> segs;
     std::vector<DxfText> texts;
+    std::vector<DxfLayerInfo> layers;
+    std::vector<uint8_t> hidden;
+    int insUnits = 0;
     double minX = 0, minY = 0, maxX = 0, maxY = 0;
+    double worldL = 0, worldB = 0, worldR = 0, worldT = 0;
     bool valid = false;
 };
 static SRWLOCK g_dxfCacheLock = SRWLOCK_INIT;
@@ -5805,6 +5852,7 @@ static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
 
     std::vector<DxfSeg> localSegs;
     std::vector<DxfText> localTexts;
+    std::vector<uint8_t> localHidden;
     double minX = 0, minY = 0, maxX = 0, maxY = 0;
     bool cacheHit = false;
 
@@ -5815,6 +5863,7 @@ static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
             maxX = g_dxfCache.maxX; maxY = g_dxfCache.maxY;
             localSegs = g_dxfCache.segs;
             localTexts = g_dxfCache.texts;
+            localHidden = g_dxfCache.hidden;
             cacheHit = true;
         }
         ReleaseSRWLockShared(&g_dxfCacheLock);
@@ -5823,7 +5872,9 @@ static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
     if (!cacheHit) {
         std::vector<uint8_t> raw;
         if (!ReadStreamToVector(stm, 512u * 1024u * 1024u, raw) || raw.size() < 32) return E_FAIL;
-        if (!ParseAsciiDxfSegments(reinterpret_cast<const char *>(raw.data()), raw.size(), localSegs, minX, minY, maxX, maxY, &localTexts)) {
+        std::vector<DxfLayerInfo> localLayers;
+        int localInsUnits = 0;
+        if (!ParseAsciiDxfSegments(reinterpret_cast<const char *>(raw.data()), raw.size(), localSegs, minX, minY, maxX, maxY, &localTexts, &localLayers, &localInsUnits)) {
             return E_FAIL;
         }
         // Robust outlier rejection (IQR fence) so stray origin/annotation points never shrink the drawing into a corner!
@@ -5865,13 +5916,25 @@ static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
             }
         }
         if (totalSize >= 32 && keyHash != 0) {
+            double spX = std::max(1e-6, maxX - minX);
+            double spY = std::max(1e-6, maxY - minY);
+            double pX = spX * 0.04, pY = spY * 0.04;
             AcquireSRWLockExclusive(&g_dxfCacheLock);
+            bool sameFile = (g_dxfCache.valid && g_dxfCache.sizeBytes == totalSize && g_dxfCache.hash == keyHash);
             g_dxfCache.sizeBytes = totalSize;
             g_dxfCache.hash = keyHash;
             g_dxfCache.segs = localSegs;
             g_dxfCache.texts = localTexts;
+            g_dxfCache.layers = std::move(localLayers);
+            g_dxfCache.insUnits = localInsUnits;
+            if (!sameFile || g_dxfCache.hidden.size() != g_dxfCache.layers.size()) {
+                g_dxfCache.hidden.assign(g_dxfCache.layers.size(), 0);
+            }
+            localHidden = g_dxfCache.hidden;
             g_dxfCache.minX = minX; g_dxfCache.minY = minY;
             g_dxfCache.maxX = maxX; g_dxfCache.maxY = maxY;
+            g_dxfCache.worldL = minX - pX; g_dxfCache.worldR = maxX + pX;
+            g_dxfCache.worldB = minY - pY; g_dxfCache.worldT = maxY + pY;
             g_dxfCache.valid = true;
             ReleaseSRWLockExclusive(&g_dxfCacheLock);
         }
@@ -5951,6 +6014,7 @@ static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
     double sy = static_cast<double>(artH) / vh;
 
     for (const auto &s : segs) {
+        if (s.layerId < localHidden.size() && localHidden[s.layerId]) continue;
         float px1 = static_cast<float>((s.x1 - vx0) * sx);
         float py1 = static_cast<float>((vyTop - s.y1) * sy);
         float px2 = static_cast<float>((s.x2 - vx0) * sx);
@@ -5980,6 +6044,7 @@ static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
                                                DWRITE_FONT_STRETCH_NORMAL, 12.0f, L"zh-CN", &tf)) && tf) {
                 tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 for (const auto &t : texts) {
+                    if (t.layerId < localHidden.size() && localHidden[t.layerId]) continue;
                     float px = static_cast<float>((t.x - vx0) * sx);
                     float py = static_cast<float>((vyTop - t.y) * sy);
                     if (px < -100 || px > artW + 100 || py < -100 || py > artH + 100) continue;
@@ -8019,6 +8084,108 @@ extern "C" HRESULT WINAPI FlyLookRenderVectorRegionW(
             }
         }
         return E_FAIL;
+    } catch (...) {
+        return E_FAIL;
+    }
+}
+
+extern "C" HRESULT WINAPI FlyLookGetDxfInfoW(
+    const wchar_t *filePath,
+    int *outInsUnits,
+    double *outWorldL,
+    double *outWorldB,
+    double *outWorldR,
+    double *outWorldT,
+    wchar_t *outLayersBuf,
+    int bufCap) {
+    try {
+        if (!filePath || !filePath[0]) return E_INVALIDARG;
+        IStream *stm = nullptr;
+        HRESULT hr = SHCreateStreamOnFileEx(filePath, STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, nullptr, &stm);
+        if (FAILED(hr) || !stm) return FAILED(hr) ? hr : E_FAIL;
+        STATSTG st = {};
+        uint64_t totalSize = 0;
+        if (SUCCEEDED(stm->Stat(&st, STATFLAG_NONAME))) totalSize = st.cbSize.QuadPart;
+        uint64_t keyHash = (totalSize >= 32) ? HashStreamHeadTail(stm, totalSize) : 0;
+
+        bool hit = false;
+        AcquireSRWLockShared(&g_dxfCacheLock);
+        hit = (g_dxfCache.valid && g_dxfCache.sizeBytes == totalSize && g_dxfCache.hash == keyHash);
+        ReleaseSRWLockShared(&g_dxfCacheLock);
+
+        if (!hit) {
+            HBITMAP dummy = nullptr;
+            hr = RenderDxfVectorRegionD2D(stm, 64, 64, 0.0f, 0.0f, 1.0f, 1.0f, true, 64, &dummy);
+            if (dummy) DeleteObject(dummy);
+            if (FAILED(hr)) { SafeRelease(stm); return hr; }
+        }
+        SafeRelease(stm);
+
+        AcquireSRWLockShared(&g_dxfCacheLock);
+        if (!g_dxfCache.valid || g_dxfCache.sizeBytes != totalSize || g_dxfCache.hash != keyHash) {
+            ReleaseSRWLockShared(&g_dxfCacheLock);
+            return E_FAIL;
+        }
+        if (outInsUnits) *outInsUnits = g_dxfCache.insUnits;
+        if (outWorldL) *outWorldL = g_dxfCache.worldL;
+        if (outWorldB) *outWorldB = g_dxfCache.worldB;
+        if (outWorldR) *outWorldR = g_dxfCache.worldR;
+        if (outWorldT) *outWorldT = g_dxfCache.worldT;
+        if (outLayersBuf && bufCap > 1) {
+            std::wstring acc;
+            acc.reserve(g_dxfCache.layers.size() * 32);
+            wchar_t hdr[96] = {};
+            for (size_t i = 0; i < g_dxfCache.layers.size(); ++i) {
+                const auto &ly = g_dxfCache.layers[i];
+                if (ly.count == 0) continue;
+                int hid = (i < g_dxfCache.hidden.size() && g_dxfCache.hidden[i]) ? 1 : 0;
+                _snwprintf(hdr, 95, L"%zu\t%06X\t%u\t%d\t", i, ly.rgb, ly.count, hid);
+                if (acc.size() + wcslen(hdr) + ly.name.size() + 2 >= static_cast<size_t>(bufCap)) break;
+                acc += hdr;
+                acc += ly.name;
+                acc += L"\n";
+            }
+            wcsncpy(outLayersBuf, acc.c_str(), static_cast<size_t>(bufCap - 1));
+            outLayersBuf[bufCap - 1] = L'\0';
+        }
+        ReleaseSRWLockShared(&g_dxfCacheLock);
+        return S_OK;
+    } catch (...) {
+        return E_FAIL;
+    }
+}
+
+extern "C" HRESULT WINAPI FlyLookSetDxfLayerHiddenW(
+    const wchar_t *filePath,
+    const int *hiddenIds,
+    int hiddenCount) {
+    try {
+        if (!filePath || !filePath[0]) return E_INVALIDARG;
+        IStream *stm = nullptr;
+        HRESULT hr = SHCreateStreamOnFileEx(filePath, STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, nullptr, &stm);
+        if (FAILED(hr) || !stm) return FAILED(hr) ? hr : E_FAIL;
+        STATSTG st = {};
+        uint64_t totalSize = 0;
+        if (SUCCEEDED(stm->Stat(&st, STATFLAG_NONAME))) totalSize = st.cbSize.QuadPart;
+        uint64_t keyHash = (totalSize >= 32) ? HashStreamHeadTail(stm, totalSize) : 0;
+        SafeRelease(stm);
+
+        AcquireSRWLockExclusive(&g_dxfCacheLock);
+        if (!g_dxfCache.valid || g_dxfCache.sizeBytes != totalSize || g_dxfCache.hash != keyHash) {
+            ReleaseSRWLockExclusive(&g_dxfCacheLock);
+            return S_FALSE;
+        }
+        g_dxfCache.hidden.assign(g_dxfCache.layers.size(), 0);
+        if (hiddenIds && hiddenCount > 0) {
+            for (int i = 0; i < hiddenCount; ++i) {
+                int id = hiddenIds[i];
+                if (id >= 0 && static_cast<size_t>(id) < g_dxfCache.hidden.size()) {
+                    g_dxfCache.hidden[static_cast<size_t>(id)] = 1;
+                }
+            }
+        }
+        ReleaseSRWLockExclusive(&g_dxfCacheLock);
+        return S_OK;
     } catch (...) {
         return E_FAIL;
     }

@@ -205,7 +205,12 @@ static HMODULE g_hRenderDll = nullptr;
 static PFN_FlyLookRenderPreviewW      g_pfnRenderPreview      = nullptr;
 static PFN_FlyLookRenderFastPreviewW  g_pfnRenderFastPreview  = nullptr;
 static PFN_FlyLookRenderFolderThumbW  g_pfnRenderFolderThumb  = nullptr;
+using PFN_FlyLookGetDxfInfoW = HRESULT (WINAPI *)(const wchar_t *, int *, double *, double *, double *, double *, wchar_t *, int);
+using PFN_FlyLookSetDxfLayerHiddenW = HRESULT (WINAPI *)(const wchar_t *, const int *, int);
+
 static PFN_FlyLookRenderVectorRegionW g_pfnRenderVectorRegion = nullptr;
+static PFN_FlyLookGetDxfInfoW       g_pfnGetDxfInfo         = nullptr;
+static PFN_FlyLookSetDxfLayerHiddenW g_pfnSetDxfLayerHidden  = nullptr;
 static SRWLOCK g_dllLoadLock = SRWLOCK_INIT;
 
 static bool EnsureRenderDllLoaded() {
@@ -232,6 +237,8 @@ static bool EnsureRenderDllLoaded() {
                     g_pfnRenderFastPreview  = reinterpret_cast<PFN_FlyLookRenderFastPreviewW>(GetProcAddress(hm, "FlyLookRenderFastPreviewW"));
                     g_pfnRenderFolderThumb  = reinterpret_cast<PFN_FlyLookRenderFolderThumbW>(GetProcAddress(hm, "FlyLookRenderFolderThumbW"));
                     g_pfnRenderVectorRegion = reinterpret_cast<PFN_FlyLookRenderVectorRegionW>(GetProcAddress(hm, "FlyLookRenderVectorRegionW"));
+                    g_pfnGetDxfInfo         = reinterpret_cast<PFN_FlyLookGetDxfInfoW>(GetProcAddress(hm, "FlyLookGetDxfInfoW"));
+                    g_pfnSetDxfLayerHidden  = reinterpret_cast<PFN_FlyLookSetDxfLayerHiddenW>(GetProcAddress(hm, "FlyLookSetDxfLayerHiddenW"));
                     ReleaseSRWLockExclusive(&g_dllLoadLock);
                     return true;
                 }
@@ -1316,10 +1323,22 @@ struct ViewerState {
     D2D1_RECT_F rcBtnAiToPdf = {};       // "转 PDF" in AI top bar (single-page & overview)
     D2D1_RECT_F rcBtnExportImg = {};     // "导出" in top bar for all visual & overview files
     D2D1_RECT_F rcBtnCropExport = {};    // "框选" crop-export toggle in top bar
+    D2D1_RECT_F rcBtnLayers = {};        // "图层" CAD layer panel toggle (.dwg/.dxf)
+    D2D1_RECT_F rcBtnMeasure = {};       // "测量" CAD distance measure toggle (.dwg/.dxf)
     bool cropSelectMode = false;
     bool cropDragging = false;
     float cropStartX = 0.0f, cropStartY = 0.0f;
     float cropCurX = 0.0f, cropCurY = 0.0f;
+    bool measureMode = false;
+    bool measureHasA = false;
+    bool measureHasB = false;
+    double measureAxNorm = 0.0, measureAyNorm = 0.0;
+    double measureBxNorm = 0.0, measureByNorm = 0.0;
+    bool dxfInfoValid = false;
+    int dxfInsUnits = 0;
+    double dxfWorldL = 0.0, dxfWorldB = 0.0, dxfWorldR = 0.0, dxfWorldT = 0.0;
+    std::wstring dxfCachedPath;
+    std::wstring dxfInfoForFile;
     double lastArtL = 0.0, lastArtT = 0.0, lastArtR = 0.0, lastArtB = 0.0;
     D2D1_RECT_F rcBtnOpen = {};          // Context-smart: "编辑" / "定位" / "打开目录"
     D2D1_RECT_F rcBtnSettings = {};      // Direct "设置" button!
@@ -3769,6 +3788,56 @@ static void PaintViewerD2D(HWND hwnd) {
                     br->SetColor(FlyTheme::Hex(0x38BDF8, 0.95f));
                     rt->DrawRectangle(cr, br, 1.8f);
                 }
+                if (g_v.measureMode && g_v.measureHasA && (g_v.lastArtR - g_v.lastArtL > 1.0) && (g_v.lastArtB - g_v.lastArtT > 1.0)) {
+                    double aw = g_v.lastArtR - g_v.lastArtL;
+                    double ah = g_v.lastArtB - g_v.lastArtT;
+                    float ax = static_cast<float>(g_v.lastArtL + g_v.measureAxNorm * aw);
+                    float ay = static_cast<float>(g_v.lastArtT + g_v.measureAyNorm * ah);
+                    float bx = g_v.measureHasB ? static_cast<float>(g_v.lastArtL + g_v.measureBxNorm * aw) : g_v.mouseDipX;
+                    float by = g_v.measureHasB ? static_cast<float>(g_v.lastArtT + g_v.measureByNorm * ah) : g_v.mouseDipY;
+                    double nbx = g_v.measureHasB ? g_v.measureBxNorm : ((bx - g_v.lastArtL) / aw);
+                    double nby = g_v.measureHasB ? g_v.measureByNorm : ((by - g_v.lastArtT) / ah);
+
+                    br->SetColor(FlyTheme::Hex(0x22D3EE, 0.95f));
+                    rt->DrawLine(D2D1::Point2F(ax, ay), D2D1::Point2F(bx, by), br, 2.0f);
+                    auto drawPin = [&](float px, float py) {
+                        br->SetColor(FlyTheme::Hex(0x0F172A, 0.95f));
+                        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px, py), 5.0f, 5.0f), br);
+                        br->SetColor(FlyTheme::Hex(0x22D3EE, 1.0f));
+                        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(px, py), 5.0f, 5.0f), br, 1.8f);
+                    };
+                    drawPin(ax, ay);
+                    drawPin(bx, by);
+
+                    if (g_v.dxfInfoValid && (g_v.dxfWorldR - g_v.dxfWorldL > 1e-9)) {
+                        double wx = (nbx - g_v.measureAxNorm) * (g_v.dxfWorldR - g_v.dxfWorldL);
+                        double wy = -(nby - g_v.measureAyNorm) * (g_v.dxfWorldT - g_v.dxfWorldB);
+                        double dist = sqrt(wx * wx + wy * wy);
+                        double ang = atan2(wy, wx) * 180.0 / 3.14159265358979323846;
+                        const wchar_t *unit = L"单位";
+                        switch (g_v.dxfInsUnits) {
+                            case 1: unit = L"in"; break;
+                            case 2: unit = L"ft"; break;
+                            case 4: unit = L"mm"; break;
+                            case 5: unit = L"cm"; break;
+                            case 6: unit = L"m"; break;
+                            default: unit = L"单位"; break;
+                        }
+                        wchar_t mBuf[160] = {};
+                        _snwprintf(mBuf, 159, L"%.2f %ls  (ΔX %.2f, ΔY %.2f, %.1f°)", dist, unit, wx, wy, ang);
+                        float mx = (ax + bx) * 0.5f;
+                        float my = (ay + by) * 0.5f - 22.0f;
+                        float pw = static_cast<float>(wcslen(mBuf)) * 7.2f + 22.0f;
+                        pw = std::max(140.0f, std::min(380.0f, pw));
+                        D2D1_RECT_F pill = D2D1::RectF(mx - pw * 0.5f, my - 13.0f, mx + pw * 0.5f, my + 13.0f);
+                        if (pill.left < 8.0f) { float s = 8.0f - pill.left; pill.left += s; pill.right += s; }
+                        if (pill.right > W - 8.0f) { float s = pill.right - (W - 8.0f); pill.left -= s; pill.right -= s; }
+                        if (pill.top < 50.0f) { float s = 50.0f - pill.top; pill.top += s; pill.bottom += s; }
+                        FillRoundRect(rt, br, pill, 7.0f, FlyTheme::Hex(0x0F172A, 0.90f));
+                        StrokeRoundRect(rt, br, pill, 7.0f, FlyTheme::Hex(0x22D3EE, 0.85f), 1.2f);
+                        DrawTextBox(rt, br, g_v.tfSmall, mBuf, pill, FlyTheme::Hex(0xE0F2FE), DWRITE_TEXT_ALIGNMENT_CENTER);
+                    }
+                }
             }
         } else if (g_v.current->kind == PreviewContentKind::Text) {
             rt->PushAxisAlignedClip(rcStage, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -3886,7 +3955,7 @@ static void PaintViewerD2D(HWND hwnd) {
         DrawTextBox(rt, br, g_v.tfSmall, txt, outRc, tc, DWRITE_TEXT_ALIGNMENT_CENTER);
     };
 
-    g_v.rcBtnPdfOrg = g_v.rcBtnPdfSaveAs = g_v.rcBtnPdfUndo = g_v.rcBtnPdfRedo = g_v.rcBtnPdfSelectAll = g_v.rcBtnPdfBatchRot = g_v.rcBtnPdfBatchDel = g_v.rcBtnPdfMerge = g_v.rcBtnAiToPdf = g_v.rcBtnExportImg = g_v.rcBtnCropExport = g_v.rcBtnOpen = g_v.rcBtnFit = g_v.rcBtnMin = {};
+    g_v.rcBtnPdfOrg = g_v.rcBtnPdfSaveAs = g_v.rcBtnPdfUndo = g_v.rcBtnPdfRedo = g_v.rcBtnPdfSelectAll = g_v.rcBtnPdfBatchRot = g_v.rcBtnPdfBatchDel = g_v.rcBtnPdfMerge = g_v.rcBtnAiToPdf = g_v.rcBtnExportImg = g_v.rcBtnCropExport = g_v.rcBtnLayers = g_v.rcBtnMeasure = g_v.rcBtnOpen = g_v.rcBtnFit = g_v.rcBtnMin = {};
     g_v.rcBtnViewAll = {};
     placeTopBtn(g_v.rcBtnClose, 30.0f, L"✕", 4, true);
     placeTopBtn(g_v.rcBtnMax,   30.0f, IsZoomed(hwnd) ? L"❐" : L"□", 3, false);
@@ -3936,6 +4005,10 @@ static void PaintViewerD2D(HWND hwnd) {
         if (g_v.current->kind == PreviewContentKind::Visual) {
             placeTopBtn(g_v.rcBtnCropExport, 48.0f, g_v.cropSelectMode ? L"取消" : L"框选", 38, g_v.cropSelectMode);
             placeTopBtn(g_v.rcBtnExportImg, 48.0f, L"导出", 37, false);
+            if (ext == L".dwg" || ext == L".dxf") {
+                placeTopBtn(g_v.rcBtnMeasure, 48.0f, g_v.measureMode ? L"退出" : L"测量", 40, g_v.measureMode);
+                placeTopBtn(g_v.rcBtnLayers,  48.0f, L"图层", 39, false);
+            }
         }
 
         // Multi-page / Multi-artboard files (.pdf / .ai / .cdr / .tif / .gif): unified crisp "总览" toggle!
@@ -4391,6 +4464,8 @@ static int HitTestButtonsDip(float x, float y) {
     if (InRectF(g_v.rcBtnAiToPdf, x, y))       return 36;
     if (InRectF(g_v.rcBtnExportImg, x, y))     return 37;
     if (InRectF(g_v.rcBtnCropExport, x, y))    return 38;
+    if (InRectF(g_v.rcBtnLayers, x, y))        return 39;
+    if (InRectF(g_v.rcBtnMeasure, x, y))       return 40;
     if (InRectF(g_v.rcBtnOpen, x, y))          return 2;
     if (InRectF(g_v.rcBtnSettings, x, y))      return 11;
     if (InRectF(g_v.rcBtnMin, x, y))           return 10;
@@ -5393,6 +5468,342 @@ static bool ShowExportImageOptionsDialog(HWND owner, const wchar_t *srcExt, doub
     return false;
 }
 
+static bool EnsureDxfInfoLoaded(HWND hwnd, std::wstring *outLayersText = nullptr) {
+    if (!g_v.current || g_v.current->kind != PreviewContentKind::Visual) return false;
+    if (!EnsureRenderDllLoaded() || !g_pfnGetDxfInfo) return false;
+    std::wstring srcPath = g_v.current->filePath;
+    std::wstring ext = LowerExt(srcPath);
+    if (ext != L".dwg" && ext != L".dxf") return false;
+
+    std::wstring dxfPath = srcPath;
+    if (ext == L".dwg") {
+        if (!GetOrConvertDwgDxfCached(srcPath, dxfPath)) {
+            ShowViewerToast(hwnd, L"请先安装 DWG 矢量增强模块");
+            return false;
+        }
+    }
+    const int kBufCap = 262144;
+    std::vector<wchar_t> buf(kBufCap, L'\0');
+    int units = 0;
+    double wl = 0, wb = 0, wr = 0, wt = 0;
+    HRESULT hr = g_pfnGetDxfInfo(dxfPath.c_str(), &units, &wl, &wb, &wr, &wt, buf.data(), kBufCap);
+    if (FAILED(hr)) return false;
+    g_v.dxfCachedPath = dxfPath;
+    g_v.dxfInfoForFile = srcPath;
+    g_v.dxfInsUnits = units;
+    g_v.dxfWorldL = wl; g_v.dxfWorldB = wb; g_v.dxfWorldR = wr; g_v.dxfWorldT = wt;
+    g_v.dxfInfoValid = (wr > wl && wt > wb);
+    if (outLayersText) *outLayersText = buf.data();
+    return true;
+}
+
+struct DxfLayerRow {
+    int id = 0;
+    uint32_t rgb = 0xE8EDF5;
+    uint32_t count = 0;
+    bool hidden = false;
+    std::wstring name;
+};
+
+struct DxfLayerDlgState {
+    HWND viewerHwnd = nullptr;
+    std::wstring dxfPath;
+    std::vector<DxfLayerRow> allRows;
+    std::vector<int> visibleIdx;
+    HWND hSearch = nullptr;
+    HWND hList = nullptr;
+    HWND hInfo = nullptr;
+    bool updatingChecks = false;
+    HBRUSH hBg = nullptr;
+    HBRUSH hEditBg = nullptr;
+    HFONT hFont = nullptr;
+    bool done = false;
+};
+
+static void ApplyDxfLayersLive(DxfLayerDlgState *st) {
+    if (!st || !g_pfnSetDxfLayerHidden) return;
+    std::vector<int> hiddenIds;
+    int shownCount = 0;
+    for (const auto &r : st->allRows) {
+        if (r.hidden) hiddenIds.push_back(r.id);
+        else ++shownCount;
+    }
+    g_pfnSetDxfLayerHidden(st->dxfPath.c_str(),
+                           hiddenIds.empty() ? nullptr : hiddenIds.data(),
+                           static_cast<int>(hiddenIds.size()));
+    if (st->hInfo) {
+        wchar_t ibuf[128] = {};
+        _snwprintf(ibuf, 127, L"共 %zu 个图层 · 当前显示 %d 个（导出时自动同步）", st->allRows.size(), shownCount);
+        SetWindowTextW(st->hInfo, ibuf);
+    }
+    // Re-render current viewer bitmap & clear vector tile instantly from cached DXF memory!
+    if (st->viewerHwnd && IsWindow(st->viewerHwnd) && g_v.current && g_v.current->kind == PreviewContentKind::Visual && g_pfnRenderPreview) {
+        ClearVectorTile();
+        FlyPreviewResult nr = {};
+        if (SUCCEEDED(g_pfnRenderPreview(st->dxfPath.c_str(), 2200, 0, &nr)) && nr.hBitmap) {
+            if (g_v.current->visual.hBitmap) DeleteObject(g_v.current->visual.hBitmap);
+            g_v.current->visual.hBitmap = nr.hBitmap;
+            g_v.current->visual.renderedWidth = nr.renderedWidth;
+            g_v.current->visual.renderedHeight = nr.renderedHeight;
+            if (g_v.current->d2dBmp) { g_v.current->d2dBmp->Release(); g_v.current->d2dBmp = nullptr; }
+            if (g_v.rt) g_v.current->d2dBmp = CreateD2DBitmapFromHBitmap(g_v.rt, nr.hBitmap, nr.hasTransparency != FALSE);
+            ScheduleVectorRefineIfNeeded(st->viewerHwnd);
+            InvalidateRect(st->viewerHwnd, nullptr, FALSE);
+        }
+    }
+}
+
+static void RefreshDxfLayerList(DxfLayerDlgState *st) {
+    if (!st || !st->hList) return;
+    wchar_t qbuf[128] = {};
+    if (st->hSearch) GetWindowTextW(st->hSearch, qbuf, 127);
+    std::wstring q = qbuf;
+    for (auto &ch : q) ch = static_cast<wchar_t>(towlower(ch));
+
+    st->updatingChecks = true;
+    SendMessageW(st->hList, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(st->hList);
+    st->visibleIdx.clear();
+    for (size_t i = 0; i < st->allRows.size(); ++i) {
+        const auto &r = st->allRows[i];
+        if (!q.empty()) {
+            std::wstring nm = r.name;
+            for (auto &ch : nm) ch = static_cast<wchar_t>(towlower(ch));
+            if (nm.find(q) == std::wstring::npos) continue;
+        }
+        int row = static_cast<int>(st->visibleIdx.size());
+        st->visibleIdx.push_back(static_cast<int>(i));
+        LVITEMW lvi = {};
+        lvi.mask = LVIF_TEXT;
+        lvi.iItem = row;
+        lvi.iSubItem = 0;
+        lvi.pszText = const_cast<wchar_t *>(r.hidden ? L"隐藏" : L"显示");
+        ListView_InsertItem(st->hList, &lvi);
+        ListView_SetItemText(st->hList, row, 1, const_cast<wchar_t *>(r.name.c_str()));
+        wchar_t cbuf[32] = {};
+        _snwprintf(cbuf, 31, L"%u", r.count);
+        ListView_SetItemText(st->hList, row, 2, cbuf);
+        ListView_SetCheckState(st->hList, row, r.hidden ? FALSE : TRUE);
+    }
+    SendMessageW(st->hList, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(st->hList, nullptr, TRUE);
+    st->updatingChecks = false;
+}
+
+static LRESULT CALLBACK DxfLayerDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto *st = reinterpret_cast<DxfLayerDlgState *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_CREATE: {
+            auto *cs = reinterpret_cast<CREATESTRUCTW *>(lParam);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            return 0;
+        }
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORDLG:
+            if (st && st->hBg) {
+                HDC hdc = reinterpret_cast<HDC>(wParam);
+                SetTextColor(hdc, RGB(236, 240, 247));
+                SetBkColor(hdc, RGB(24, 28, 36));
+                return reinterpret_cast<LRESULT>(st->hBg);
+            }
+            break;
+        case WM_CTLCOLOREDIT:
+            if (st && st->hEditBg) {
+                HDC hdc = reinterpret_cast<HDC>(wParam);
+                SetTextColor(hdc, RGB(244, 247, 252));
+                SetBkColor(hdc, RGB(34, 40, 52));
+                return reinterpret_cast<LRESULT>(st->hEditBg);
+            }
+            break;
+        case WM_NOTIFY: {
+            auto *nm = reinterpret_cast<NMHDR *>(lParam);
+            if (st && nm && nm->hwndFrom == st->hList && nm->code == LVN_ITEMCHANGED && !st->updatingChecks) {
+                auto *lv = reinterpret_cast<NMLISTVIEW *>(lParam);
+                if ((lv->uChanged & LVIF_STATE) && ((lv->uNewState ^ lv->uOldState) & LVIS_STATEIMAGEMASK)) {
+                    int row = lv->iItem;
+                    if (row >= 0 && row < static_cast<int>(st->visibleIdx.size())) {
+                        BOOL checked = ((lv->uNewState & LVIS_STATEIMAGEMASK) >> 12) == 2;
+                        auto &data = st->allRows[static_cast<size_t>(st->visibleIdx[row])];
+                        data.hidden = !checked;
+                        st->updatingChecks = true;
+                        ListView_SetItemText(st->hList, row, 0, const_cast<wchar_t *>(data.hidden ? L"隐藏" : L"显示"));
+                        st->updatingChecks = false;
+                        ApplyDxfLayersLive(st);
+                    }
+                }
+            }
+            return 0;
+        }
+        case WM_COMMAND: {
+            if (!st) break;
+            int id = LOWORD(wParam);
+            int code = HIWORD(wParam);
+            if (id == 201 && code == EN_CHANGE) {
+                RefreshDxfLayerList(st);
+                return 0;
+            }
+            if (id == 202) { // 全显
+                for (int idx : st->visibleIdx) st->allRows[static_cast<size_t>(idx)].hidden = false;
+                RefreshDxfLayerList(st);
+                ApplyDxfLayersLive(st);
+                return 0;
+            }
+            if (id == 203) { // 全隐
+                for (int idx : st->visibleIdx) st->allRows[static_cast<size_t>(idx)].hidden = true;
+                RefreshDxfLayerList(st);
+                ApplyDxfLayersLive(st);
+                return 0;
+            }
+            if (id == 204) { // 仅看选中
+                int sel = ListView_GetNextItem(st->hList, -1, LVNI_SELECTED);
+                if (sel >= 0 && sel < static_cast<int>(st->visibleIdx.size())) {
+                    int keepId = st->allRows[static_cast<size_t>(st->visibleIdx[sel])].id;
+                    for (auto &r : st->allRows) r.hidden = (r.id != keepId);
+                    RefreshDxfLayerList(st);
+                    ApplyDxfLayersLive(st);
+                }
+                return 0;
+            }
+            if (id == 205) { // 反选
+                for (int idx : st->visibleIdx) st->allRows[static_cast<size_t>(idx)].hidden = !st->allRows[static_cast<size_t>(idx)].hidden;
+                RefreshDxfLayerList(st);
+                ApplyDxfLayersLive(st);
+                return 0;
+            }
+            if (id == IDOK || id == IDCANCEL) {
+                st->done = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            if (st) st->done = true;
+            DestroyWindow(hwnd);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static void ShowDxfLayerPanelDialog(HWND hwnd) {
+    std::wstring rawText;
+    if (!EnsureDxfInfoLoaded(hwnd, &rawText) || rawText.empty()) {
+        ShowViewerToast(hwnd, L"未读取到 CAD 图层信息");
+        return;
+    }
+    DxfLayerDlgState st;
+    st.viewerHwnd = hwnd;
+    st.dxfPath = g_v.dxfCachedPath;
+    size_t pos = 0;
+    while (pos < rawText.size()) {
+        size_t nl = rawText.find(L'\n', pos);
+        if (nl == std::wstring::npos) nl = rawText.size();
+        std::wstring line = rawText.substr(pos, nl - pos);
+        pos = nl + 1;
+        if (line.empty()) continue;
+        // id \t rgbHex \t count \t hidden \t name
+        size_t t1 = line.find(L'\t');
+        size_t t2 = (t1 != std::wstring::npos) ? line.find(L'\t', t1 + 1) : std::wstring::npos;
+        size_t t3 = (t2 != std::wstring::npos) ? line.find(L'\t', t2 + 1) : std::wstring::npos;
+        size_t t4 = (t3 != std::wstring::npos) ? line.find(L'\t', t3 + 1) : std::wstring::npos;
+        if (t4 == std::wstring::npos) continue;
+        DxfLayerRow row;
+        row.id = _wtoi(line.substr(0, t1).c_str());
+        row.rgb = static_cast<uint32_t>(wcstoul(line.substr(t1 + 1, t2 - t1 - 1).c_str(), nullptr, 16));
+        row.count = static_cast<uint32_t>(wcstoul(line.substr(t2 + 1, t3 - t2 - 1).c_str(), nullptr, 10));
+        row.hidden = (_wtoi(line.substr(t3 + 1, t4 - t3 - 1).c_str()) != 0);
+        row.name = line.substr(t4 + 1);
+        st.allRows.push_back(std::move(row));
+    }
+    std::sort(st.allRows.begin(), st.allRows.end(), [](const DxfLayerRow &a, const DxfLayerRow &b) {
+        return a.count > b.count;
+    });
+
+    static bool reg = false;
+    HINSTANCE hi = GetModuleHandleW(nullptr);
+    if (!reg) {
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = DxfLayerDlgProc;
+        wc.hInstance = hi;
+        wc.lpszClassName = L"FlyLookDxfLayerDlg";
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = nullptr;
+        RegisterClassW(&wc);
+        reg = true;
+    }
+
+    st.hBg = CreateSolidBrush(RGB(24, 28, 36));
+    st.hEditBg = CreateSolidBrush(RGB(34, 40, 52));
+    st.hFont = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+
+    int dlgW = 460, dlgH = 540;
+    RECT prc = {}; GetWindowRect(hwnd, &prc);
+    int dx = prc.right - dlgW - 24;
+    int dy = prc.top + 56;
+    if (dx < prc.left + 12) dx = prc.left + (prc.right - prc.left - dlgW) / 2;
+
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"FlyLookDxfLayerDlg", L"CAD 图层管理（勾选 = 显示 · 实时同步导出）",
+                               WS_POPUP | WS_CAPTION | WS_SYSMENU, dx, dy, dlgW, dlgH, hwnd, nullptr, hi, &st);
+    if (!dlg) { DeleteObject(st.hBg); DeleteObject(st.hEditBg); DeleteObject(st.hFont); return; }
+
+    DWORD dwmDark = 1;
+    DwmSetWindowAttribute(dlg, 20, &dwmDark, sizeof(dwmDark));
+
+    auto setF = [&](HWND h) { if (h && st.hFont) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(st.hFont), TRUE); };
+    HWND lbl = CreateWindowW(L"STATIC", L"搜索：", WS_CHILD | WS_VISIBLE, 14, 15, 44, 22, dlg, nullptr, hi, nullptr); setF(lbl);
+    st.hSearch = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
+                                 58, 12, 382, 26, dlg, reinterpret_cast<HMENU>(201), hi, nullptr); setF(st.hSearch);
+
+    st.hList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+                               WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP,
+                               14, 48, 426, 376, dlg, nullptr, hi, nullptr);
+    setF(st.hList);
+    ListView_SetExtendedListViewStyle(st.hList, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    ListView_SetBkColor(st.hList, RGB(30, 35, 45));
+    ListView_SetTextBkColor(st.hList, RGB(30, 35, 45));
+    ListView_SetTextColor(st.hList, RGB(236, 240, 247));
+
+    LVCOLUMNW col = {};
+    col.mask = LVCF_TEXT | LVCF_WIDTH;
+    col.cx = 64; col.pszText = const_cast<wchar_t *>(L"👁 状态");
+    ListView_InsertColumn(st.hList, 0, &col);
+    col.cx = 270; col.pszText = const_cast<wchar_t *>(L"图层名称");
+    ListView_InsertColumn(st.hList, 1, &col);
+    col.cx = 72; col.pszText = const_cast<wchar_t *>(L"数量");
+    ListView_InsertColumn(st.hList, 2, &col);
+
+    st.hInfo = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 14, 434, 426, 20, dlg, nullptr, hi, nullptr); setF(st.hInfo);
+    HWND b1 = CreateWindowW(L"BUTTON", L"全显",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 14,  462, 72, 30, dlg, reinterpret_cast<HMENU>(202), hi, nullptr); setF(b1);
+    HWND b2 = CreateWindowW(L"BUTTON", L"全隐",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 92,  462, 72, 30, dlg, reinterpret_cast<HMENU>(203), hi, nullptr); setF(b2);
+    HWND b3 = CreateWindowW(L"BUTTON", L"仅看选中", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 170, 462, 86, 30, dlg, reinterpret_cast<HMENU>(204), hi, nullptr); setF(b3);
+    HWND b4 = CreateWindowW(L"BUTTON", L"反选",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 262, 462, 72, 30, dlg, reinterpret_cast<HMENU>(205), hi, nullptr); setF(b4);
+    HWND b5 = CreateWindowW(L"BUTTON", L"完成",     WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 360, 462, 80, 30, dlg, reinterpret_cast<HMENU>(IDOK), hi, nullptr); setF(b5);
+
+    RefreshDxfLayerList(&st);
+    int shownCount = 0;
+    for (const auto &r : st.allRows) if (!r.hidden) ++shownCount;
+    wchar_t ibuf[128] = {};
+    _snwprintf(ibuf, 127, L"共 %zu 个图层 · 当前显示 %d 个（导出时自动同步）", st.allRows.size(), shownCount);
+    SetWindowTextW(st.hInfo, ibuf);
+
+    EnableWindow(hwnd, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    MSG msg = {};
+    while (!st.done && IsWindow(dlg) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    EnableWindow(hwnd, TRUE);
+    SetForegroundWindow(hwnd);
+    DeleteObject(st.hBg);
+    DeleteObject(st.hEditBg);
+    DeleteObject(st.hFont);
+}
+
 struct ExportCropRect {
     float nx = 0.0f, ny = 0.0f, nw = 1.0f, nh = 1.0f;
 };
@@ -6276,6 +6687,9 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
+            if (g_v.measureMode && g_v.measureHasA && !g_v.measureHasB) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             if (g_v.sidebarSliderDragging) {
                 UpdateSidebarSliderFromX(hwnd, dx);
                 return 0;
@@ -6396,6 +6810,25 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
 
             int btn = HitTestButtonsDip(dx, dy);
+            if (btn == 0 && g_v.measureMode && g_v.current && g_v.current->kind == PreviewContentKind::Visual && dy >= 44.0f) {
+                double aw = g_v.lastArtR - g_v.lastArtL;
+                double ah = g_v.lastArtB - g_v.lastArtT;
+                if (aw > 1.0 && ah > 1.0) {
+                    double nx = (dx - g_v.lastArtL) / aw;
+                    double ny = (dy - g_v.lastArtT) / ah;
+                    if (!g_v.measureHasA || g_v.measureHasB) {
+                        g_v.measureAxNorm = nx; g_v.measureAyNorm = ny;
+                        g_v.measureHasA = true; g_v.measureHasB = false;
+                        ShowViewerToast(hwnd, L"已设起点，点击终点查看距离（Esc 退出）");
+                    } else {
+                        g_v.measureBxNorm = nx; g_v.measureByNorm = ny;
+                        g_v.measureHasB = true;
+                        ShowViewerToast(hwnd, L"已固定测量，再次点击可重新测量（Esc 退出）");
+                    }
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
             if (btn == 0 && g_v.cropSelectMode && g_v.current && g_v.current->kind == PreviewContentKind::Visual && dy >= 44.0f) {
                 g_v.cropDragging = true;
                 g_v.cropStartX = g_v.cropCurX = dx;
@@ -6464,7 +6897,21 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             } else if (btn == 38) {
                 g_v.cropSelectMode = !g_v.cropSelectMode;
                 g_v.cropDragging = false;
+                if (g_v.cropSelectMode) { g_v.measureMode = false; g_v.measureHasA = g_v.measureHasB = false; }
                 ShowViewerToast(hwnd, g_v.cropSelectMode ? L"拖拽框选要导出的区域（Esc 取消）" : L"已取消框选模式");
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (btn == 39) {
+                ShowDxfLayerPanelDialog(hwnd);
+            } else if (btn == 40) {
+                g_v.measureMode = !g_v.measureMode;
+                g_v.measureHasA = g_v.measureHasB = false;
+                if (g_v.measureMode) {
+                    g_v.cropSelectMode = false; g_v.cropDragging = false;
+                    EnsureDxfInfoLoaded(hwnd, nullptr);
+                    ShowViewerToast(hwnd, L"点击起点再点击终点测量距离（Esc 退出）");
+                } else {
+                    ShowViewerToast(hwnd, L"已退出测量模式");
+                }
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (btn == 18) {
                 g_v.viewRotateDeg = (g_v.viewRotateDeg + 270) % 360;
@@ -6919,6 +7366,13 @@ static LRESULT CALLBACK ViewerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     ToggleAllPagesOverviewMode();
                     return 0;
                 case VK_ESCAPE:
+                    if (g_v.measureMode) {
+                        g_v.measureMode = false;
+                        g_v.measureHasA = g_v.measureHasB = false;
+                        ShowViewerToast(hwnd, L"已退出测量模式");
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
                     if (g_v.cropSelectMode || g_v.cropDragging) {
                         g_v.cropSelectMode = false;
                         g_v.cropDragging = false;

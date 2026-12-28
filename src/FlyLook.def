@@ -6,3 +6,5 @@ EXPORTS
     FlyLookRenderFastPreviewW
     FlyLookRenderFolderThumbW
     FlyLookRenderVectorRegionW
+    FlyLookGetDxfInfoW
+    FlyLookSetDxfLayerHiddenW
