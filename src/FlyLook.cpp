@@ -6100,6 +6100,15 @@ public:
         }
         IStream *stm = nullptr;
         HRESULT hr = SHCreateStreamOnFileEx(path, STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, nullptr, &stm);
+        if (SUCCEEDED(hr) && stm) {
+            std::wstring pStr(path);
+            size_t dot = pStr.find_last_of(L'.');
+            if (dot != std::wstring::npos) {
+                std::wstring ext = pStr.substr(dot);
+                for (auto &ch : ext) ch = static_cast<wchar_t>(towlower(ch));
+                m_ext = ext;
+            }
+        }
         CoTaskMemFree(path);
         if (FAILED(hr) || !stm) return FAILED(hr) ? hr : E_FAIL;
         m_pStream = stm;
@@ -6111,6 +6120,42 @@ public:
             *phbmp = nullptr; *pdwAlpha = WTSAT_UNKNOWN;
             if (!m_pStream) return E_UNEXPECTED;
 
+            auto delegate = [&](IThumbnailProvider *tp) -> HRESULT {
+                if (!tp) return E_OUTOFMEMORY;
+                IInitializeWithStream *iws = nullptr;
+                HRESULT hr = tp->QueryInterface(__uuidof(IInitializeWithStream), reinterpret_cast<void **>(&iws));
+                if (SUCCEEDED(hr) && iws) {
+                    StreamSeekAbs(m_pStream, 0);
+                    hr = iws->Initialize(m_pStream, STGM_READ);
+                    iws->Release();
+                }
+                if (SUCCEEDED(hr)) hr = tp->GetThumbnail(cx, phbmp, pdwAlpha);
+                tp->Release();
+                return hr;
+            };
+
+            // 0. Exact extension dispatch first (prevents .ai PDF-stream files from getting a red PDF banner,
+            //    and ensures .dwg/.dxf/.cdr/.sketch/.fig/.tga/.hdr/.dds/.dwf/.af* render inside Cloud Sync roots!)
+            if (!m_ext.empty()) {
+                if (m_ext == L".ai")       return delegate(new (std::nothrow) NativePdfAiThumbnailProvider(kStyleAi));
+                if (m_ext == L".pdf")      return delegate(new (std::nothrow) NativePdfAiThumbnailProvider(kStylePdf));
+                if (m_ext == L".psd")      return delegate(new (std::nothrow) NativePsdThumbnailProvider(kStylePsd));
+                if (m_ext == L".psb")      return delegate(new (std::nothrow) NativePsdThumbnailProvider(kStylePsb));
+                if (m_ext == L".svg")      return delegate(new (std::nothrow) NativeSvgThumbnailProvider());
+                if (m_ext == L".eps")      return delegate(new (std::nothrow) NativeEpsThumbnailProvider());
+                if (m_ext == L".cdr")      return delegate(new (std::nothrow) NativeZipPreviewProvider(ZipFormatType::Cdr));
+                if (m_ext == L".sketch")   return delegate(new (std::nothrow) NativeZipPreviewProvider(ZipFormatType::Sketch));
+                if (m_ext == L".fig")      return delegate(new (std::nothrow) NativeZipPreviewProvider(ZipFormatType::Fig));
+                if (m_ext == L".afdesign" || m_ext == L".afphoto" || m_ext == L".afpub")
+                                           return delegate(new (std::nothrow) NativeAffinityThumbnailProvider());
+                if (m_ext == L".tga")      return delegate(new (std::nothrow) NativeTgaThumbnailProvider());
+                if (m_ext == L".hdr")      return delegate(new (std::nothrow) NativeHdrThumbnailProvider());
+                if (m_ext == L".dds")      return delegate(new (std::nothrow) NativeDdsThumbnailProvider());
+                if (m_ext == L".dwg")      return delegate(new (std::nothrow) NativeDwgThumbnailProvider());
+                if (m_ext == L".dxf")      return delegate(new (std::nothrow) NativeDxfThumbnailProvider());
+                if (m_ext == L".dwf")      return delegate(new (std::nothrow) NativeZipPreviewProvider(ZipFormatType::Dwf));
+            }
+
             uint8_t hdr[32] = {};
             ULONG got = 0;
             StreamSeekAbs(m_pStream, 0);
@@ -6118,7 +6163,11 @@ public:
             StreamSeekAbs(m_pStream, 0);
             if (got < 4) return E_FAIL;
 
-            // 1. PDF (%PDF-) -> FlyLook PDF engine (crisp vector + red PDF banner)
+            // 1. DWG (AC10xx)
+            if (got >= 6 && memcmp(hdr, "AC10", 4) == 0) {
+                return delegate(new (std::nothrow) NativeDwgThumbnailProvider());
+            }
+            // 2. PDF (%PDF-) -> FlyLook PDF engine (crisp vector + red PDF banner)
             if (got >= 5 && memcmp(hdr, "%PDF-", 5) == 0) {
                 auto *p = new (std::nothrow) NativePdfAiThumbnailProvider(kStylePdf);
                 if (!p) return E_OUTOFMEMORY;
@@ -6251,6 +6300,7 @@ private:
     ~NativeUniversalThumbnailProvider() { SafeRelease(m_pStream); ReleaseModuleRef(); }
     volatile LONG m_cRef;
     IStream *m_pStream;
+    std::wstring m_ext;
 };
 
 // ============================================================================
