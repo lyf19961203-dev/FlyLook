@@ -53,6 +53,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -5474,6 +5475,9 @@ static uint32_t AciToRgb(int aci) {
     }
 }
 
+static inline int FastParseInt(const char *s, const char *e);
+static inline double FastParseDouble(const char *s, const char *e);
+
 static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfSeg> &segs,
                                   double &minX, double &minY, double &maxX, double &maxY,
                                   std::vector<DxfText> *outTexts = nullptr,
@@ -5527,7 +5531,7 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
     };
 
     size_t pos = 0;
-    auto readLine = [&](std::string &out) -> bool {
+    auto readSpan = [&](const char *&outS, const char *&outE) -> bool {
         if (pos >= len) return false;
         size_t s = pos;
         while (pos < len && data[pos] != '\n' && data[pos] != '\r') ++pos;
@@ -5536,8 +5540,14 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
         if (pos < len && data[pos] == '\n') ++pos;
         while (s < e && (data[s] == ' ' || data[s] == '\t')) ++s;
         while (e > s && (data[e - 1] == ' ' || data[e - 1] == '\t')) --e;
-        out.assign(data + s, e - s);
+        outS = data + s;
+        outE = data + e;
         return true;
+    };
+    auto spanEq = [](const char *s, const char *e, const char *lit) -> bool {
+        size_t n = static_cast<size_t>(e - s);
+        size_t ln = strlen(lit);
+        return n == ln && memcmp(s, lit, ln) == 0;
     };
 
     std::unordered_map<std::string, std::vector<DxfSeg>> blocks;
@@ -5704,38 +5714,38 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
         }
     };
 
-    std::string codeStr, valStr;
-    while (readLine(codeStr) && readLine(valStr)) {
-        int code = atoi(codeStr.c_str());
+    const char *cs = nullptr, *ce = nullptr, *vs = nullptr, *ve = nullptr;
+    while (readSpan(cs, ce) && readSpan(vs, ve)) {
+        int code = FastParseInt(cs, ce);
         if (code == 2 && !inEntities && !inBlocks) {
-            if (valStr == "HEADER") { inHeader = true; expectInsUnits = false; }
-            else if (valStr == "BLOCKS") { inHeader = false; inBlocks = true; curBlockName.clear(); }
-            else if (valStr == "ENTITIES") { inHeader = false; inEntities = true; }
+            if (spanEq(vs, ve, "HEADER")) { inHeader = true; expectInsUnits = false; }
+            else if (spanEq(vs, ve, "BLOCKS")) { inHeader = false; inBlocks = true; curBlockName.clear(); }
+            else if (spanEq(vs, ve, "ENTITIES")) { inHeader = false; inEntities = true; }
             continue;
         }
         if (inHeader) {
-            if (code == 0 && valStr == "ENDSEC") { inHeader = false; expectInsUnits = false; }
-            else if (code == 9) expectInsUnits = (valStr == "$INSUNITS");
-            else if (expectInsUnits && code == 70 && outInsUnits) { *outInsUnits = atoi(valStr.c_str()); expectInsUnits = false; }
+            if (code == 0 && spanEq(vs, ve, "ENDSEC")) { inHeader = false; expectInsUnits = false; }
+            else if (code == 9) expectInsUnits = spanEq(vs, ve, "$INSUNITS");
+            else if (expectInsUnits && code == 70 && outInsUnits) { *outInsUnits = FastParseInt(vs, ve); expectInsUnits = false; }
             continue;
         }
         if (inBlocks && curType == "BLOCK" && code == 2 && curBlockName.empty()) {
-            curBlockName = valStr;
+            curBlockName.assign(vs, static_cast<size_t>(ve - vs));
             continue;
         }
         if (!inBlocks && !inEntities) continue;
         if (code == 0) {
             flushEntity();
-            if (valStr == "ENDSEC") {
+            if (spanEq(vs, ve, "ENDSEC")) {
                 inBlocks = false;
                 inEntities = false;
                 curBlockName.clear();
                 curType.clear();
                 continue;
             }
-            if (valStr == "EOF") break;
-            if (valStr == "ENDBLK") { curBlockName.clear(); curType.clear(); continue; }
-            curType = valStr;
+            if (spanEq(vs, ve, "EOF")) break;
+            if (spanEq(vs, ve, "ENDBLK")) { curBlockName.clear(); curType.clear(); continue; }
+            curType.assign(vs, static_cast<size_t>(ve - vs));
             insName.clear();
             curLayer.clear();
             txtBuf.clear();
@@ -5756,43 +5766,43 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
             }
             continue;
         }
-        if (code == 8) { curLayer = valStr; continue; }
+        if (code == 8) { curLayer.assign(vs, static_cast<size_t>(ve - vs)); continue; }
         if (curType == "LWPOLYLINE" || curType == "SPLINE") {
-            if (code == 10 || code == 11) { pendingX = atof(valStr.c_str()); hasPendingX = true; }
-            else if ((code == 20 || code == 21) && hasPendingX) { polyPts.emplace_back(pendingX, atof(valStr.c_str())); hasPendingX = false; }
-            else if (code == 70) flags = atoi(valStr.c_str());
-            else if (code == 62) colorAci = atoi(valStr.c_str());
+            if (code == 10 || code == 11) { pendingX = FastParseDouble(vs, ve); hasPendingX = true; }
+            else if ((code == 20 || code == 21) && hasPendingX) { polyPts.emplace_back(pendingX, FastParseDouble(vs, ve)); hasPendingX = false; }
+            else if (code == 70) flags = FastParseInt(vs, ve);
+            else if (code == 62) colorAci = FastParseInt(vs, ve);
         } else if (curType == "INSERT") {
-            if (code == 2) insName = valStr;
-            else if (code == 10) { x1 = atof(valStr.c_str()); hasX1 = true; }
-            else if (code == 20) { y1 = atof(valStr.c_str()); hasY1 = true; }
-            else if (code == 41) { double v = atof(valStr.c_str()); if (fabs(v) > 1e-6) sx = v; }
-            else if (code == 42) { double v = atof(valStr.c_str()); if (fabs(v) > 1e-6) sy = v; }
-            else if (code == 50) startDeg = atof(valStr.c_str());
+            if (code == 2) insName.assign(vs, static_cast<size_t>(ve - vs));
+            else if (code == 10) { x1 = FastParseDouble(vs, ve); hasX1 = true; }
+            else if (code == 20) { y1 = FastParseDouble(vs, ve); hasY1 = true; }
+            else if (code == 41) { double v = FastParseDouble(vs, ve); if (fabs(v) > 1e-6) sx = v; }
+            else if (code == 42) { double v = FastParseDouble(vs, ve); if (fabs(v) > 1e-6) sy = v; }
+            else if (code == 50) startDeg = FastParseDouble(vs, ve);
         } else if (curType == "TEXT" || curType == "MTEXT") {
-            if (code == 3 || code == 1) txtBuf += valStr;
-            else if (code == 10) { x1 = atof(valStr.c_str()); hasX1 = true; }
-            else if (code == 20) { y1 = atof(valStr.c_str()); hasY1 = true; }
-            else if (code == 40) { double v = atof(valStr.c_str()); if (v > 0.0) radius = v; }
-            else if (code == 50) startDeg = atof(valStr.c_str());
-            else if (code == 62) colorAci = atoi(valStr.c_str());
+            if (code == 3 || code == 1) txtBuf.append(vs, static_cast<size_t>(ve - vs));
+            else if (code == 10) { x1 = FastParseDouble(vs, ve); hasX1 = true; }
+            else if (code == 20) { y1 = FastParseDouble(vs, ve); hasY1 = true; }
+            else if (code == 40) { double v = FastParseDouble(vs, ve); if (v > 0.0) radius = v; }
+            else if (code == 50) startDeg = FastParseDouble(vs, ve);
+            else if (code == 62) colorAci = FastParseInt(vs, ve);
         } else {
-            if (code == 10) { x1 = atof(valStr.c_str()); hasX1 = true; }
-            else if (code == 20) { y1 = atof(valStr.c_str()); hasY1 = true; }
-            else if (code == 11) { x2 = atof(valStr.c_str()); hasX2 = true; }
-            else if (code == 21) { y2 = atof(valStr.c_str()); hasY2 = true; }
-            else if (code == 12) x3 = atof(valStr.c_str());
-            else if (code == 22) y3 = atof(valStr.c_str());
-            else if (code == 13) x4 = atof(valStr.c_str());
-            else if (code == 23) y4 = atof(valStr.c_str());
-            else if (code == 40) { if (curType == "ELLIPSE") ratio = atof(valStr.c_str()); else radius = atof(valStr.c_str()); }
-            else if (code == 41 && curType == "ELLIPSE") ellStart = atof(valStr.c_str());
-            else if (code == 42 && curType == "ELLIPSE") ellEnd = atof(valStr.c_str());
-            else if (code == 50) startDeg = atof(valStr.c_str());
-            else if (code == 51) endDeg = atof(valStr.c_str());
-            else if (code == 230) extrZ = atof(valStr.c_str());
-            else if (code == 62) { colorAci = atoi(valStr.c_str()); if (curType == "POLYLINE") polyColor = AciToRgb(colorAci); }
-            else if (code == 70) { flags = atoi(valStr.c_str()); if (curType == "POLYLINE") polyFlags = flags; }
+            if (code == 10) { x1 = FastParseDouble(vs, ve); hasX1 = true; }
+            else if (code == 20) { y1 = FastParseDouble(vs, ve); hasY1 = true; }
+            else if (code == 11) { x2 = FastParseDouble(vs, ve); hasX2 = true; }
+            else if (code == 21) { y2 = FastParseDouble(vs, ve); hasY2 = true; }
+            else if (code == 12) x3 = FastParseDouble(vs, ve);
+            else if (code == 22) y3 = FastParseDouble(vs, ve);
+            else if (code == 13) x4 = FastParseDouble(vs, ve);
+            else if (code == 23) y4 = FastParseDouble(vs, ve);
+            else if (code == 40) { if (curType == "ELLIPSE") ratio = FastParseDouble(vs, ve); else radius = FastParseDouble(vs, ve); }
+            else if (code == 41 && curType == "ELLIPSE") ellStart = FastParseDouble(vs, ve);
+            else if (code == 42 && curType == "ELLIPSE") ellEnd = FastParseDouble(vs, ve);
+            else if (code == 50) startDeg = FastParseDouble(vs, ve);
+            else if (code == 51) endDeg = FastParseDouble(vs, ve);
+            else if (code == 230) extrZ = FastParseDouble(vs, ve);
+            else if (code == 62) { colorAci = FastParseInt(vs, ve); if (curType == "POLYLINE") polyColor = AciToRgb(colorAci); }
+            else if (code == 70) { flags = FastParseInt(vs, ve); if (curType == "POLYLINE") polyFlags = flags; }
         }
     }
     // Expand deferred INSERT blocks SECOND so tree/symbol blocks NEVER starve direct masterplan geometry!
@@ -5803,20 +5813,361 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
     return !segs.empty() && maxX >= minX && maxY >= minY;
 }
 
-struct DxfParsedCacheEntry {
+struct DxfSegF {
+    float x1, y1, x2, y2; // relative to (originX, originY)
+    uint32_t rgb;
+    uint16_t layerId;
+    uint16_t pad;
+};
+static_assert(sizeof(DxfSegF) == 24, "DxfSegF must be 24 bytes");
+
+struct DxfLayerSpan {
+    uint32_t offset = 0;
+    uint32_t count = 0;
+    float minX = 0, minY = 0, maxX = 0, maxY = 0;
+};
+
+static constexpr int kDxfGridRes = 128;
+
+struct DxfParsedData {
     uint64_t sizeBytes = 0;
     uint64_t hash = 0;
-    std::vector<DxfSeg> segs;
-    std::vector<DxfText> texts;
-    std::vector<DxfLayerInfo> layers;
-    std::vector<uint8_t> hidden;
     int insUnits = 0;
+    double originX = 0, originY = 0;
     double minX = 0, minY = 0, maxX = 0, maxY = 0;
     double worldL = 0, worldB = 0, worldR = 0, worldT = 0;
+    std::vector<DxfSegF> segs;
+    std::vector<DxfText> texts;
+    std::vector<DxfLayerInfo> layers;
+    std::vector<DxfLayerSpan> spans;
+    // 128x128 CSR uniform spatial grid for O(visible) zoomed tile rendering
+    std::vector<uint32_t> gridOffsets;    // size = kDxfGridRes*kDxfGridRes + 1
+    std::vector<uint32_t> gridSegIndices; // flattened segment indices into `segs`
+    std::vector<uint32_t> largeSegIndices;// segments spanning >20% of world width/height
+};
+
+struct DxfCacheState {
+    uint64_t sizeBytes = 0;
+    uint64_t hash = 0;
+    std::shared_ptr<const DxfParsedData> data;
+    std::vector<uint8_t> hidden;
     bool valid = false;
 };
 static SRWLOCK g_dxfCacheLock = SRWLOCK_INIT;
-static DxfParsedCacheEntry g_dxfCache;
+static DxfCacheState g_dxfCache;
+
+static inline int FastParseInt(const char *s, const char *e) {
+    bool neg = false;
+    if (s < e && (*s == '-' || *s == '+')) { neg = (*s == '-'); ++s; }
+    int v = 0;
+    while (s < e) {
+        unsigned d = static_cast<unsigned>(*s - '0');
+        if (d > 9u) break;
+        v = v * 10 + static_cast<int>(d);
+        ++s;
+    }
+    return neg ? -v : v;
+}
+
+static inline double FastParseDouble(const char *s, const char *e) {
+    bool neg = false;
+    if (s < e && (*s == '-' || *s == '+')) { neg = (*s == '-'); ++s; }
+    double val = 0.0;
+    while (s < e) {
+        unsigned d = static_cast<unsigned>(*s - '0');
+        if (d > 9u) break;
+        val = val * 10.0 + static_cast<double>(d);
+        ++s;
+    }
+    if (s < e && *s == '.') {
+        ++s;
+        double frac = 0.0, div = 1.0;
+        while (s < e) {
+            unsigned d = static_cast<unsigned>(*s - '0');
+            if (d > 9u) break;
+            if (div < 1e15) { frac = frac * 10.0 + static_cast<double>(d); div *= 10.0; }
+            ++s;
+        }
+        val += frac / div;
+    }
+    if (s < e && (*s == 'e' || *s == 'E')) {
+        ++s;
+        bool eneg = false;
+        if (s < e && (*s == '-' || *s == '+')) { eneg = (*s == '-'); ++s; }
+        int exp = 0;
+        while (s < e) {
+            unsigned d = static_cast<unsigned>(*s - '0');
+            if (d > 9u) break;
+            if (exp < 300) exp = exp * 10 + static_cast<int>(d);
+            ++s;
+        }
+        if (exp != 0) {
+            static const double kPow10[16] = {
+                1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15
+            };
+            double mult = (exp < 16) ? kPow10[exp] : pow(10.0, static_cast<double>(exp));
+            val = eneg ? (val / mult) : (val * mult);
+        }
+    }
+    return neg ? -val : val;
+}
+
+static std::wstring GetFlyCadCachePath(uint64_t totalSize, uint64_t keyHash) {
+    wchar_t tmpDir[MAX_PATH] = {};
+    DWORD n = GetTempPathW(MAX_PATH, tmpDir);
+    if (n == 0 || n >= MAX_PATH) return {};
+    wchar_t buf[MAX_PATH + 80] = {};
+    _snwprintf(buf, ARRAYSIZE(buf) - 1, L"%lsflylook_cad_%llX_%llX.flycad",
+               tmpDir, static_cast<unsigned long long>(totalSize), static_cast<unsigned long long>(keyHash));
+    return buf;
+}
+
+struct FlyCadFileHeader {
+    uint32_t magic;      // 'FLYC' = 0x43594C46
+    uint32_t version;    // 1
+    uint64_t sizeBytes;
+    uint64_t hash;
+    int32_t  insUnits;
+    int32_t  gridRes;
+    double   originX, originY;
+    double   minX, minY, maxX, maxY;
+    double   worldL, worldB, worldR, worldT;
+    uint32_t segCount;
+    uint32_t textCount;
+    uint32_t layerCount;
+    uint32_t spanCount;
+    uint32_t gridOffsetCount;
+    uint32_t gridSegCount;
+    uint32_t largeSegCount;
+    uint32_t reserved;
+};
+
+static bool SaveFlyCadCache(const std::wstring &path, const DxfParsedData &d) {
+    if (path.empty()) return false;
+    std::wstring tmpPath = path + L".tmp";
+    HANDLE hf = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+
+    auto writeAll = [&](const void *ptr, size_t bytes) -> bool {
+        const uint8_t *p = static_cast<const uint8_t *>(ptr);
+        while (bytes > 0) {
+            DWORD chunk = static_cast<DWORD>(std::min<size_t>(bytes, 64u * 1024u * 1024u));
+            DWORD written = 0;
+            if (!WriteFile(hf, p, chunk, &written, nullptr) || written != chunk) return false;
+            p += written; bytes -= written;
+        }
+        return true;
+    };
+
+    FlyCadFileHeader h = {};
+    h.magic = 0x43594C46u;
+    h.version = 1u;
+    h.sizeBytes = d.sizeBytes;
+    h.hash = d.hash;
+    h.insUnits = d.insUnits;
+    h.gridRes = kDxfGridRes;
+    h.originX = d.originX; h.originY = d.originY;
+    h.minX = d.minX; h.minY = d.minY; h.maxX = d.maxX; h.maxY = d.maxY;
+    h.worldL = d.worldL; h.worldB = d.worldB; h.worldR = d.worldR; h.worldT = d.worldT;
+    h.segCount = static_cast<uint32_t>(d.segs.size());
+    h.textCount = static_cast<uint32_t>(d.texts.size());
+    h.layerCount = static_cast<uint32_t>(d.layers.size());
+    h.spanCount = static_cast<uint32_t>(d.spans.size());
+    h.gridOffsetCount = static_cast<uint32_t>(d.gridOffsets.size());
+    h.gridSegCount = static_cast<uint32_t>(d.gridSegIndices.size());
+    h.largeSegCount = static_cast<uint32_t>(d.largeSegIndices.size());
+
+    bool ok = writeAll(&h, sizeof(h));
+    if (ok && h.segCount)        ok = writeAll(d.segs.data(), d.segs.size() * sizeof(DxfSegF));
+    if (ok && h.spanCount)       ok = writeAll(d.spans.data(), d.spans.size() * sizeof(DxfLayerSpan));
+    if (ok && h.gridOffsetCount) ok = writeAll(d.gridOffsets.data(), d.gridOffsets.size() * sizeof(uint32_t));
+    if (ok && h.gridSegCount)    ok = writeAll(d.gridSegIndices.data(), d.gridSegIndices.size() * sizeof(uint32_t));
+    if (ok && h.largeSegCount)   ok = writeAll(d.largeSegIndices.data(), d.largeSegIndices.size() * sizeof(uint32_t));
+    for (uint32_t i = 0; ok && i < h.layerCount; ++i) {
+        const auto &ly = d.layers[i];
+        uint32_t nlen = static_cast<uint32_t>(ly.name.size());
+        ok = writeAll(&ly.rgb, sizeof(uint32_t)) && writeAll(&ly.count, sizeof(uint32_t)) &&
+             writeAll(&nlen, sizeof(uint32_t)) && (nlen == 0 || writeAll(ly.name.data(), nlen * sizeof(wchar_t)));
+    }
+    for (uint32_t i = 0; ok && i < h.textCount; ++i) {
+        const auto &tx = d.texts[i];
+        uint32_t tlen = static_cast<uint32_t>(tx.text.size());
+        ok = writeAll(&tx.x, sizeof(double)) && writeAll(&tx.y, sizeof(double)) &&
+             writeAll(&tx.h, sizeof(double)) && writeAll(&tx.rotDeg, sizeof(double)) &&
+             writeAll(&tx.rgb, sizeof(uint32_t)) && writeAll(&tx.layerId, sizeof(uint16_t)) &&
+             writeAll(&tlen, sizeof(uint32_t)) && (tlen == 0 || writeAll(tx.text.data(), tlen * sizeof(wchar_t)));
+    }
+    CloseHandle(hf);
+    if (!ok) { DeleteFileW(tmpPath.c_str()); return false; }
+    if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    return true;
+}
+
+static std::shared_ptr<DxfParsedData> LoadFlyCadCache(const std::wstring &path, uint64_t expectedSize, uint64_t expectedHash) {
+    if (path.empty()) return nullptr;
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return nullptr;
+
+    auto readAll = [&](void *ptr, size_t bytes) -> bool {
+        uint8_t *p = static_cast<uint8_t *>(ptr);
+        while (bytes > 0) {
+            DWORD chunk = static_cast<DWORD>(std::min<size_t>(bytes, 64u * 1024u * 1024u));
+            DWORD got = 0;
+            if (!ReadFile(hf, p, chunk, &got, nullptr) || got != chunk) return false;
+            p += got; bytes -= got;
+        }
+        return true;
+    };
+
+    FlyCadFileHeader h = {};
+    if (!readAll(&h, sizeof(h)) || h.magic != 0x43594C46u || h.version != 1u ||
+        h.sizeBytes != expectedSize || h.hash != expectedHash ||
+        h.gridRes != kDxfGridRes || h.segCount > 5000000u || h.layerCount > 65536u || h.textCount > 100000u) {
+        CloseHandle(hf);
+        return nullptr;
+    }
+
+    auto d = std::make_shared<DxfParsedData>();
+    d->sizeBytes = h.sizeBytes; d->hash = h.hash; d->insUnits = h.insUnits;
+    d->originX = h.originX; d->originY = h.originY;
+    d->minX = h.minX; d->minY = h.minY; d->maxX = h.maxX; d->maxY = h.maxY;
+    d->worldL = h.worldL; d->worldB = h.worldB; d->worldR = h.worldR; d->worldT = h.worldT;
+    d->segs.resize(h.segCount);
+    d->spans.resize(h.spanCount);
+    d->gridOffsets.resize(h.gridOffsetCount);
+    d->gridSegIndices.resize(h.gridSegCount);
+    d->largeSegIndices.resize(h.largeSegCount);
+    d->layers.resize(h.layerCount);
+    d->texts.resize(h.textCount);
+
+    bool ok = true;
+    if (ok && h.segCount)        ok = readAll(d->segs.data(), d->segs.size() * sizeof(DxfSegF));
+    if (ok && h.spanCount)       ok = readAll(d->spans.data(), d->spans.size() * sizeof(DxfLayerSpan));
+    if (ok && h.gridOffsetCount) ok = readAll(d->gridOffsets.data(), d->gridOffsets.size() * sizeof(uint32_t));
+    if (ok && h.gridSegCount)    ok = readAll(d->gridSegIndices.data(), d->gridSegIndices.size() * sizeof(uint32_t));
+    if (ok && h.largeSegCount)   ok = readAll(d->largeSegIndices.data(), d->largeSegIndices.size() * sizeof(uint32_t));
+    for (uint32_t i = 0; ok && i < h.layerCount; ++i) {
+        uint32_t nlen = 0;
+        ok = readAll(&d->layers[i].rgb, sizeof(uint32_t)) && readAll(&d->layers[i].count, sizeof(uint32_t)) && readAll(&nlen, sizeof(uint32_t));
+        if (ok && nlen > 1024u) ok = false;
+        if (ok && nlen > 0) {
+            d->layers[i].name.resize(nlen);
+            ok = readAll(&d->layers[i].name[0], nlen * sizeof(wchar_t));
+        }
+    }
+    for (uint32_t i = 0; ok && i < h.textCount; ++i) {
+        uint32_t tlen = 0;
+        auto &tx = d->texts[i];
+        ok = readAll(&tx.x, sizeof(double)) && readAll(&tx.y, sizeof(double)) &&
+             readAll(&tx.h, sizeof(double)) && readAll(&tx.rotDeg, sizeof(double)) &&
+             readAll(&tx.rgb, sizeof(uint32_t)) && readAll(&tx.layerId, sizeof(uint16_t)) &&
+             readAll(&tlen, sizeof(uint32_t));
+        if (ok && tlen > 4096u) ok = false;
+        if (ok && tlen > 0) {
+            tx.text.resize(tlen);
+            ok = readAll(&tx.text[0], tlen * sizeof(wchar_t));
+        }
+    }
+    CloseHandle(hf);
+    return ok ? d : nullptr;
+}
+
+static void BuildDxfSpatialIndexAndSort(DxfParsedData &d, std::vector<DxfSeg> &&rawSegs) {
+    d.originX = d.minX;
+    d.originY = d.minY;
+    d.segs.resize(rawSegs.size());
+    for (size_t i = 0; i < rawSegs.size(); ++i) {
+        const auto &s = rawSegs[i];
+        d.segs[i] = {
+            static_cast<float>(s.x1 - d.originX),
+            static_cast<float>(s.y1 - d.originY),
+            static_cast<float>(s.x2 - d.originX),
+            static_cast<float>(s.y2 - d.originY),
+            s.rgb, s.layerId, 0
+        };
+    }
+    rawSegs.clear();
+    rawSegs.shrink_to_fit();
+
+    // Sort by (layerId, rgb) -> O(1) hidden-layer skip + minimal brush color switches!
+    std::sort(d.segs.begin(), d.segs.end(), [](const DxfSegF &a, const DxfSegF &b) {
+        if (a.layerId != b.layerId) return a.layerId < b.layerId;
+        return a.rgb < b.rgb;
+    });
+
+    // Build per-layer contiguous spans + local bboxes
+    d.spans.assign(d.layers.size(), DxfLayerSpan{});
+    for (size_t i = 0; i < d.segs.size(); ++i) {
+        const auto &s = d.segs[i];
+        if (s.layerId >= d.spans.size()) continue;
+        auto &sp = d.spans[s.layerId];
+        float sminX = std::min(s.x1, s.x2), smaxX = std::max(s.x1, s.x2);
+        float sminY = std::min(s.y1, s.y2), smaxY = std::max(s.y1, s.y2);
+        if (sp.count == 0) {
+            sp.offset = static_cast<uint32_t>(i);
+            sp.minX = sminX; sp.maxX = smaxX; sp.minY = sminY; sp.maxY = smaxY;
+        } else {
+            if (sminX < sp.minX) sp.minX = sminX;
+            if (smaxX > sp.maxX) sp.maxX = smaxX;
+            if (sminY < sp.minY) sp.minY = sminY;
+            if (smaxY > sp.maxY) sp.maxY = smaxY;
+        }
+        sp.count++;
+    }
+
+    // Build 128x128 CSR uniform spatial grid (relative to worldL/B..worldR/T in origin-shifted coords)
+    const int G = kDxfGridRes;
+    const int numCells = G * G;
+    float gwL = static_cast<float>(d.worldL - d.originX);
+    float gwB = static_cast<float>(d.worldB - d.originY);
+    float gwW = std::max(1e-6f, static_cast<float>(d.worldR - d.worldL));
+    float gwH = std::max(1e-6f, static_cast<float>(d.worldT - d.worldB));
+    float invW = static_cast<float>(G) / gwW;
+    float invH = static_cast<float>(G) / gwH;
+    float largeThreshX = gwW * 0.20f;
+    float largeThreshY = gwH * 0.20f;
+
+    std::vector<uint32_t> counts(numCells, 0);
+    d.largeSegIndices.clear();
+    for (size_t i = 0; i < d.segs.size(); ++i) {
+        const auto &s = d.segs[i];
+        float sminX = std::min(s.x1, s.x2), smaxX = std::max(s.x1, s.x2);
+        float sminY = std::min(s.y1, s.y2), smaxY = std::max(s.y1, s.y2);
+        if (smaxX - sminX > largeThreshX || smaxY - sminY > largeThreshY) {
+            d.largeSegIndices.push_back(static_cast<uint32_t>(i));
+            continue;
+        }
+        int cx0 = std::max(0, std::min(G - 1, static_cast<int>((sminX - gwL) * invW)));
+        int cx1 = std::max(0, std::min(G - 1, static_cast<int>((smaxX - gwL) * invW)));
+        int cy0 = std::max(0, std::min(G - 1, static_cast<int>((sminY - gwB) * invH)));
+        int cy1 = std::max(0, std::min(G - 1, static_cast<int>((smaxY - gwB) * invH)));
+        for (int cy = cy0; cy <= cy1; ++cy) {
+            int row = cy * G;
+            for (int cx = cx0; cx <= cx1; ++cx) counts[row + cx]++;
+        }
+    }
+    d.gridOffsets.assign(numCells + 1, 0);
+    for (int i = 0; i < numCells; ++i) d.gridOffsets[i + 1] = d.gridOffsets[i] + counts[i];
+    d.gridSegIndices.resize(d.gridOffsets[numCells]);
+    std::vector<uint32_t> cursor = d.gridOffsets;
+    for (size_t i = 0; i < d.segs.size(); ++i) {
+        const auto &s = d.segs[i];
+        float sminX = std::min(s.x1, s.x2), smaxX = std::max(s.x1, s.x2);
+        float sminY = std::min(s.y1, s.y2), smaxY = std::max(s.y1, s.y2);
+        if (smaxX - sminX > largeThreshX || smaxY - sminY > largeThreshY) continue;
+        int cx0 = std::max(0, std::min(G - 1, static_cast<int>((sminX - gwL) * invW)));
+        int cx1 = std::max(0, std::min(G - 1, static_cast<int>((smaxX - gwL) * invW)));
+        int cy0 = std::max(0, std::min(G - 1, static_cast<int>((sminY - gwB) * invH)));
+        int cy1 = std::max(0, std::min(G - 1, static_cast<int>((smaxY - gwB) * invH)));
+        for (int cy = cy0; cy <= cy1; ++cy) {
+            int row = cy * G;
+            for (int cx = cx0; cx <= cx1; ++cx) d.gridSegIndices[cursor[row + cx]++] = static_cast<uint32_t>(i);
+        }
+    }
+}
 
 static uint64_t HashStreamHeadTail(IStream *stm, uint64_t totalSize) {
     uint64_t h = 14695981039346656037ull ^ totalSize;
@@ -5850,105 +6201,105 @@ static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
     if (SUCCEEDED(stm->Stat(&st, STATFLAG_NONAME))) totalSize = st.cbSize.QuadPart;
     uint64_t keyHash = (totalSize >= 32) ? HashStreamHeadTail(stm, totalSize) : 0;
 
-    std::vector<DxfSeg> localSegs;
-    std::vector<DxfText> localTexts;
+    std::shared_ptr<const DxfParsedData> data;
     std::vector<uint8_t> localHidden;
-    double minX = 0, minY = 0, maxX = 0, maxY = 0;
-    bool cacheHit = false;
 
     if (totalSize >= 32 && keyHash != 0) {
         AcquireSRWLockShared(&g_dxfCacheLock);
-        if (g_dxfCache.valid && g_dxfCache.sizeBytes == totalSize && g_dxfCache.hash == keyHash) {
-            minX = g_dxfCache.minX; minY = g_dxfCache.minY;
-            maxX = g_dxfCache.maxX; maxY = g_dxfCache.maxY;
-            localSegs = g_dxfCache.segs;
-            localTexts = g_dxfCache.texts;
+        if (g_dxfCache.valid && g_dxfCache.sizeBytes == totalSize && g_dxfCache.hash == keyHash && g_dxfCache.data) {
+            data = g_dxfCache.data;
             localHidden = g_dxfCache.hidden;
-            cacheHit = true;
         }
         ReleaseSRWLockShared(&g_dxfCacheLock);
     }
 
-    if (!cacheHit) {
-        std::vector<uint8_t> raw;
-        if (!ReadStreamToVector(stm, 512u * 1024u * 1024u, raw) || raw.size() < 32) return E_FAIL;
-        std::vector<DxfLayerInfo> localLayers;
-        int localInsUnits = 0;
-        if (!ParseAsciiDxfSegments(reinterpret_cast<const char *>(raw.data()), raw.size(), localSegs, minX, minY, maxX, maxY, &localTexts, &localLayers, &localInsUnits)) {
-            return E_FAIL;
-        }
-        // Robust outlier rejection (IQR fence) so stray origin/annotation points never shrink the drawing into a corner!
-        if (localSegs.size() >= 32) {
-            std::vector<double> xs, ys;
-            size_t step = std::max<size_t>(1, localSegs.size() / 20000);
-            xs.reserve(localSegs.size() / step + 1);
-            ys.reserve(localSegs.size() / step + 1);
-            for (size_t i = 0; i < localSegs.size(); i += step) {
-                xs.push_back(0.5 * (localSegs[i].x1 + localSegs[i].x2));
-                ys.push_back(0.5 * (localSegs[i].y1 + localSegs[i].y2));
+    if (!data) {
+        std::wstring cachePath = (totalSize >= 32 && keyHash != 0) ? GetFlyCadCachePath(totalSize, keyHash) : L"";
+        std::shared_ptr<DxfParsedData> loaded = LoadFlyCadCache(cachePath, totalSize, keyHash);
+        if (!loaded) {
+            std::vector<uint8_t> raw;
+            if (!ReadStreamToVector(stm, 512u * 1024u * 1024u, raw) || raw.size() < 32) return E_FAIL;
+            std::vector<DxfSeg> rawSegs;
+            loaded = std::make_shared<DxfParsedData>();
+            loaded->sizeBytes = totalSize;
+            loaded->hash = keyHash;
+            if (!ParseAsciiDxfSegments(reinterpret_cast<const char *>(raw.data()), raw.size(), rawSegs,
+                                       loaded->minX, loaded->minY, loaded->maxX, loaded->maxY,
+                                       &loaded->texts, &loaded->layers, &loaded->insUnits)) {
+                return E_FAIL;
             }
-            std::sort(xs.begin(), xs.end());
-            std::sort(ys.begin(), ys.end());
-            auto pct = [](const std::vector<double> &v, double p) -> double {
-                size_t idx = std::min(v.size() - 1, static_cast<size_t>(p * (v.size() - 1)));
-                return v[idx];
-            };
-            double xq1 = pct(xs, 0.25), xq3 = pct(xs, 0.75);
-            double yq1 = pct(ys, 0.25), yq3 = pct(ys, 0.75);
-            double xiqr = std::max(1e-3, xq3 - xq1);
-            double yiqr = std::max(1e-3, yq3 - yq1);
-            double xLo = xq1 - 4.5 * xiqr, xHi = xq3 + 4.5 * xiqr;
-            double yLo = yq1 - 4.5 * yiqr, yHi = yq3 + 4.5 * yiqr;
-            double rMinX = 1e30, rMinY = 1e30, rMaxX = -1e30, rMaxY = -1e30;
-            size_t kept = 0;
-            for (const auto &s : localSegs) {
-                double mx = 0.5 * (s.x1 + s.x2);
-                double my = 0.5 * (s.y1 + s.y2);
-                if (mx < xLo || mx > xHi || my < yLo || my > yHi) continue;
-                rMinX = std::min(rMinX, std::min(s.x1, s.x2));
-                rMaxX = std::max(rMaxX, std::max(s.x1, s.x2));
-                rMinY = std::min(rMinY, std::min(s.y1, s.y2));
-                rMaxY = std::max(rMaxY, std::max(s.y1, s.y2));
-                ++kept;
+            raw.clear(); raw.shrink_to_fit();
+
+            // Robust outlier rejection (IQR fence) so stray origin/annotation points never shrink the drawing into a corner!
+            if (rawSegs.size() >= 32) {
+                std::vector<double> xs, ys;
+                size_t step = std::max<size_t>(1, rawSegs.size() / 20000);
+                xs.reserve(rawSegs.size() / step + 1);
+                ys.reserve(rawSegs.size() / step + 1);
+                for (size_t i = 0; i < rawSegs.size(); i += step) {
+                    xs.push_back(0.5 * (rawSegs[i].x1 + rawSegs[i].x2));
+                    ys.push_back(0.5 * (rawSegs[i].y1 + rawSegs[i].y2));
+                }
+                std::sort(xs.begin(), xs.end());
+                std::sort(ys.begin(), ys.end());
+                auto pct = [](const std::vector<double> &v, double p) -> double {
+                    size_t idx = std::min(v.size() - 1, static_cast<size_t>(p * (v.size() - 1)));
+                    return v[idx];
+                };
+                double xq1 = pct(xs, 0.25), xq3 = pct(xs, 0.75);
+                double yq1 = pct(ys, 0.25), yq3 = pct(ys, 0.75);
+                double xiqr = std::max(1e-3, xq3 - xq1);
+                double yiqr = std::max(1e-3, yq3 - yq1);
+                double xLo = xq1 - 4.5 * xiqr, xHi = xq3 + 4.5 * xiqr;
+                double yLo = yq1 - 4.5 * yiqr, yHi = yq3 + 4.5 * yiqr;
+                double rMinX = 1e30, rMinY = 1e30, rMaxX = -1e30, rMaxY = -1e30;
+                size_t kept = 0;
+                for (const auto &s : rawSegs) {
+                    double mx = 0.5 * (s.x1 + s.x2);
+                    double my = 0.5 * (s.y1 + s.y2);
+                    if (mx < xLo || mx > xHi || my < yLo || my > yHi) continue;
+                    rMinX = std::min(rMinX, std::min(s.x1, s.x2));
+                    rMaxX = std::max(rMaxX, std::max(s.x1, s.x2));
+                    rMinY = std::min(rMinY, std::min(s.y1, s.y2));
+                    rMaxY = std::max(rMaxY, std::max(s.y1, s.y2));
+                    ++kept;
+                }
+                if (kept >= rawSegs.size() / 2 && rMaxX > rMinX && rMaxY > rMinY) {
+                    loaded->minX = rMinX; loaded->maxX = rMaxX;
+                    loaded->minY = rMinY; loaded->maxY = rMaxY;
+                }
             }
-            if (kept >= localSegs.size() / 2 && rMaxX > rMinX && rMaxY > rMinY) {
-                minX = rMinX; maxX = rMaxX; minY = rMinY; maxY = rMaxY;
-            }
-        }
-        if (totalSize >= 32 && keyHash != 0) {
-            double spX = std::max(1e-6, maxX - minX);
-            double spY = std::max(1e-6, maxY - minY);
+            double spX = std::max(1e-6, loaded->maxX - loaded->minX);
+            double spY = std::max(1e-6, loaded->maxY - loaded->minY);
             double pX = spX * 0.04, pY = spY * 0.04;
+            loaded->worldL = loaded->minX - pX; loaded->worldR = loaded->maxX + pX;
+            loaded->worldB = loaded->minY - pY; loaded->worldT = loaded->maxY + pY;
+
+            BuildDxfSpatialIndexAndSort(*loaded, std::move(rawSegs));
+            if (!cachePath.empty()) SaveFlyCadCache(cachePath, *loaded);
+        }
+
+        if (totalSize >= 32 && keyHash != 0) {
             AcquireSRWLockExclusive(&g_dxfCacheLock);
             bool sameFile = (g_dxfCache.valid && g_dxfCache.sizeBytes == totalSize && g_dxfCache.hash == keyHash);
             g_dxfCache.sizeBytes = totalSize;
             g_dxfCache.hash = keyHash;
-            g_dxfCache.segs = localSegs;
-            g_dxfCache.texts = localTexts;
-            g_dxfCache.layers = std::move(localLayers);
-            g_dxfCache.insUnits = localInsUnits;
-            if (!sameFile || g_dxfCache.hidden.size() != g_dxfCache.layers.size()) {
-                g_dxfCache.hidden.assign(g_dxfCache.layers.size(), 0);
+            g_dxfCache.data = loaded;
+            if (!sameFile || g_dxfCache.hidden.size() != loaded->layers.size()) {
+                g_dxfCache.hidden.assign(loaded->layers.size(), 0);
             }
             localHidden = g_dxfCache.hidden;
-            g_dxfCache.minX = minX; g_dxfCache.minY = minY;
-            g_dxfCache.maxX = maxX; g_dxfCache.maxY = maxY;
-            g_dxfCache.worldL = minX - pX; g_dxfCache.worldR = maxX + pX;
-            g_dxfCache.worldB = minY - pY; g_dxfCache.worldT = maxY + pY;
             g_dxfCache.valid = true;
             ReleaseSRWLockExclusive(&g_dxfCacheLock);
         }
+        data = loaded;
     }
 
-    const std::vector<DxfSeg> &segs = localSegs;
-    const std::vector<DxfText> &texts = localTexts;
-
-    double spanX = std::max(1e-6, maxX - minX);
-    double spanY = std::max(1e-6, maxY - minY);
-    double padX = spanX * 0.04;
-    double padY = spanY * 0.04;
-    double worldL = minX - padX, worldR = maxX + padX;
-    double worldB = minY - padY, worldT = maxY + padY;
+    const auto &segs = data->segs;
+    const auto &texts = data->texts;
+    double worldL = data->worldL, worldR = data->worldR;
+    double worldB = data->worldB, worldT = data->worldT;
+    double originX = data->originX, originY = data->originY;
     double fullW = worldR - worldL;
     double fullH = worldT - worldB;
 
@@ -6013,15 +6364,21 @@ static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
     double sx = static_cast<double>(artW) / vw;
     double sy = static_cast<double>(artH) / vh;
 
-    for (const auto &s : segs) {
-        if (s.layerId < localHidden.size() && localHidden[s.layerId]) continue;
-        float px1 = static_cast<float>((s.x1 - vx0) * sx);
-        float py1 = static_cast<float>((vyTop - s.y1) * sy);
-        float px2 = static_cast<float>((s.x2 - vx0) * sx);
-        float py2 = static_cast<float>((vyTop - s.y2) * sy);
-        if ((px1 < -4 && px2 < -4) || (px1 > artW + 4 && px2 > artW + 4) ||
-            (py1 < -4 && py2 < -4) || (py1 > artH + 4 && py2 > artH + 4)) {
-            continue;
+    float fvx0 = static_cast<float>(vx0 - originX);
+    float fvyTop = static_cast<float>(vyTop - originY);
+    float fvx1 = static_cast<float>(vx0 + vw - originX);
+    float fvyBot = static_cast<float>(vyTop - vh - originY);
+    float fsx = static_cast<float>(sx);
+    float fsy = static_cast<float>(sy);
+
+    auto drawSegF = [&](const DxfSegF &s) {
+        float px1 = (s.x1 - fvx0) * fsx;
+        float py1 = (fvyTop - s.y1) * fsy;
+        float px2 = (s.x2 - fvx0) * fsx;
+        float py2 = (fvyTop - s.y2) * fsy;
+        if ((px1 < -4.0f && px2 < -4.0f) || (px1 > artW + 4.0f && px2 > artW + 4.0f) ||
+            (py1 < -4.0f && py2 < -4.0f) || (py1 > artH + 4.0f && py2 > artH + 4.0f)) {
+            return;
         }
         if (s.rgb != lastRgb) {
             lastRgb = s.rgb;
@@ -6031,6 +6388,60 @@ static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
                 static_cast<float>( s.rgb        & 0xFF) / 255.0f, 1.0f));
         }
         d2d.d2dCtx->DrawLine(D2D1::Point2F(px1, py1), D2D1::Point2F(px2, py2), br, strokeW);
+    };
+
+    const bool useGrid = (!data->gridOffsets.empty() && data->gridOffsets.size() == static_cast<size_t>(kDxfGridRes * kDxfGridRes + 1) &&
+                          (normW < 0.35f || normH < 0.35f));
+    if (useGrid) {
+        const int G = kDxfGridRes;
+        float gwL = static_cast<float>(worldL - originX);
+        float gwB = static_cast<float>(worldB - originY);
+        float invW = static_cast<float>(G) / std::max(1e-6f, static_cast<float>(fullW));
+        float invH = static_cast<float>(G) / std::max(1e-6f, static_cast<float>(fullH));
+        int qx0 = std::max(0, std::min(G - 1, static_cast<int>((fvx0 - gwL) * invW)));
+        int qx1 = std::max(0, std::min(G - 1, static_cast<int>((fvx1 - gwL) * invW)));
+        int qy0 = std::max(0, std::min(G - 1, static_cast<int>((fvyBot - gwB) * invH)));
+        int qy1 = std::max(0, std::min(G - 1, static_cast<int>((fvyTop - gwB) * invH)));
+        for (int cy = qy0; cy <= qy1; ++cy) {
+            int row = cy * G;
+            for (int cx = qx0; cx <= qx1; ++cx) {
+                uint32_t beg = data->gridOffsets[row + cx];
+                uint32_t end = data->gridOffsets[row + cx + 1];
+                for (uint32_t k = beg; k < end; ++k) {
+                    const DxfSegF &s = segs[data->gridSegIndices[k]];
+                    if (s.layerId < localHidden.size() && localHidden[s.layerId]) continue;
+                    // Exact-once ownership check: draw only in the clipped bottom-left cell of this segment
+                    float smx = std::min(s.x1, s.x2);
+                    float smy = std::min(s.y1, s.y2);
+                    int ox = std::max(qx0, std::min(G - 1, static_cast<int>((smx - gwL) * invW)));
+                    int oy = std::max(qy0, std::min(G - 1, static_cast<int>((smy - gwB) * invH)));
+                    if (ox != cx || oy != cy) continue;
+                    drawSegF(s);
+                }
+            }
+        }
+        for (uint32_t idx : data->largeSegIndices) {
+            const DxfSegF &s = segs[idx];
+            if (s.layerId < localHidden.size() && localHidden[s.layerId]) continue;
+            drawSegF(s);
+        }
+    } else if (!data->spans.empty()) {
+        // O(1) hidden-layer & off-screen layer bbox skip!
+        for (size_t lid = 0; lid < data->spans.size(); ++lid) {
+            if (lid < localHidden.size() && localHidden[lid]) continue;
+            const auto &sp = data->spans[lid];
+            if (sp.count == 0) continue;
+            if (sp.maxX < fvx0 || sp.minX > fvx1 || sp.maxY < fvyBot || sp.minY > fvyTop) continue;
+            uint32_t end = sp.offset + sp.count;
+            for (uint32_t i = sp.offset; i < end; ++i) {
+                drawSegF(segs[i]);
+            }
+        }
+    } else {
+        for (const auto &s : segs) {
+            if (s.layerId < localHidden.size() && localHidden[s.layerId]) continue;
+            drawSegF(s);
+        }
     }
 
     // Draw TEXT / MTEXT annotations when zoomed/large enough to be legible
@@ -6341,6 +6752,20 @@ public:
                         dstW = static_cast<int>(srcW); dstH = static_cast<int>(srcH);
                     }
                 }
+                // Skip pixel-by-pixel alpha scan for inherently opaque WIC formats (JPEG / BMP / RGB PNG)
+                bool srcHasAlpha = true;
+                WICPixelFormatGUID srcPf = {};
+                if (SUCCEEDED(baseSrc->GetPixelFormat(&srcPf))) {
+                    if (IsEqualGUID(srcPf, GUID_WICPixelFormat24bppBGR) ||
+                        IsEqualGUID(srcPf, GUID_WICPixelFormat24bppRGB) ||
+                        IsEqualGUID(srcPf, GUID_WICPixelFormat32bppBGR) ||
+                        IsEqualGUID(srcPf, GUID_WICPixelFormat8bppGray) ||
+                        IsEqualGUID(srcPf, GUID_WICPixelFormat16bppGray) ||
+                        IsEqualGUID(srcPf, GUID_WICPixelFormat16bppBGR555) ||
+                        IsEqualGUID(srcPf, GUID_WICPixelFormat16bppBGR565)) {
+                        srcHasAlpha = false;
+                    }
+                }
                 hr = wic->CreateFormatConverter(&conv);
                 if (SUCCEEDED(hr)) {
                     hr = conv->Initialize(src, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
@@ -6361,11 +6786,13 @@ public:
                     if (hOut && pBits) {
                         hr = conv->CopyPixels(nullptr, static_cast<UINT>(dstW * 4), static_cast<UINT>(dstW * dstH * 4), static_cast<BYTE *>(pBits));
                         if (SUCCEEDED(hr)) {
-                            auto *px = static_cast<uint8_t *>(pBits);
-                            const size_t totalPx = static_cast<size_t>(dstW) * static_cast<size_t>(dstH);
                             bool hasAlpha = false;
-                            for (size_t i = 0; i < totalPx; ++i) {
-                                if (px[i * 4 + 3] < 250) { hasAlpha = true; break; }
+                            if (srcHasAlpha) {
+                                auto *px = static_cast<uint8_t *>(pBits);
+                                const size_t totalPx = static_cast<size_t>(dstW) * static_cast<size_t>(dstH);
+                                for (size_t i = 0; i < totalPx; ++i) {
+                                    if (px[i * 4 + 3] < 250) { hasAlpha = true; break; }
+                                }
                             }
                             *phbmp = hOut;
                             *pdwAlpha = hasAlpha ? WTSAT_ARGB : WTSAT_RGB;
@@ -8110,7 +8537,7 @@ extern "C" HRESULT WINAPI FlyLookGetDxfInfoW(
 
         bool hit = false;
         AcquireSRWLockShared(&g_dxfCacheLock);
-        hit = (g_dxfCache.valid && g_dxfCache.sizeBytes == totalSize && g_dxfCache.hash == keyHash);
+        hit = (g_dxfCache.valid && g_dxfCache.sizeBytes == totalSize && g_dxfCache.hash == keyHash && g_dxfCache.data);
         ReleaseSRWLockShared(&g_dxfCacheLock);
 
         if (!hit) {
@@ -8122,21 +8549,22 @@ extern "C" HRESULT WINAPI FlyLookGetDxfInfoW(
         SafeRelease(stm);
 
         AcquireSRWLockShared(&g_dxfCacheLock);
-        if (!g_dxfCache.valid || g_dxfCache.sizeBytes != totalSize || g_dxfCache.hash != keyHash) {
+        if (!g_dxfCache.valid || g_dxfCache.sizeBytes != totalSize || g_dxfCache.hash != keyHash || !g_dxfCache.data) {
             ReleaseSRWLockShared(&g_dxfCacheLock);
             return E_FAIL;
         }
-        if (outInsUnits) *outInsUnits = g_dxfCache.insUnits;
-        if (outWorldL) *outWorldL = g_dxfCache.worldL;
-        if (outWorldB) *outWorldB = g_dxfCache.worldB;
-        if (outWorldR) *outWorldR = g_dxfCache.worldR;
-        if (outWorldT) *outWorldT = g_dxfCache.worldT;
+        auto data = g_dxfCache.data;
+        if (outInsUnits) *outInsUnits = data->insUnits;
+        if (outWorldL) *outWorldL = data->worldL;
+        if (outWorldB) *outWorldB = data->worldB;
+        if (outWorldR) *outWorldR = data->worldR;
+        if (outWorldT) *outWorldT = data->worldT;
         if (outLayersBuf && bufCap > 1) {
             std::wstring acc;
-            acc.reserve(g_dxfCache.layers.size() * 32);
+            acc.reserve(data->layers.size() * 32);
             wchar_t hdr[96] = {};
-            for (size_t i = 0; i < g_dxfCache.layers.size(); ++i) {
-                const auto &ly = g_dxfCache.layers[i];
+            for (size_t i = 0; i < data->layers.size(); ++i) {
+                const auto &ly = data->layers[i];
                 if (ly.count == 0) continue;
                 int hid = (i < g_dxfCache.hidden.size() && g_dxfCache.hidden[i]) ? 1 : 0;
                 _snwprintf(hdr, 95, L"%zu\t%06X\t%u\t%d\t", i, ly.rgb, ly.count, hid);
@@ -8171,11 +8599,11 @@ extern "C" HRESULT WINAPI FlyLookSetDxfLayerHiddenW(
         SafeRelease(stm);
 
         AcquireSRWLockExclusive(&g_dxfCacheLock);
-        if (!g_dxfCache.valid || g_dxfCache.sizeBytes != totalSize || g_dxfCache.hash != keyHash) {
+        if (!g_dxfCache.valid || g_dxfCache.sizeBytes != totalSize || g_dxfCache.hash != keyHash || !g_dxfCache.data) {
             ReleaseSRWLockExclusive(&g_dxfCacheLock);
             return S_FALSE;
         }
-        g_dxfCache.hidden.assign(g_dxfCache.layers.size(), 0);
+        g_dxfCache.hidden.assign(g_dxfCache.data->layers.size(), 0);
         if (hiddenIds && hiddenCount > 0) {
             for (int i = 0; i < hiddenCount; ++i) {
                 int id = hiddenIds[i];
