@@ -5522,6 +5522,8 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
     std::string txtBuf;
     double x1 = 0, y1 = 0, x2 = 0, y2 = 0, x3 = 0, y3 = 0, x4 = 0, y4 = 0;
     double radius = 0, startDeg = 0, endDeg = 360, ratio = 1.0;
+    double ellStart = 0.0, ellEnd = 2.0 * 3.14159265358979323846;
+    double extrZ = 1.0;
     double sx = 1.0, sy = 1.0;
     int colorAci = 7, flags = 0;
     bool hasX1 = false, hasY1 = false, hasX2 = false, hasY2 = false;
@@ -5583,48 +5585,62 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
                 }
             }
         } else if ((curType == "TEXT" || curType == "MTEXT") && trackBounds && outTexts) {
-            if (hasX1 && hasY1 && !txtBuf.empty() && outTexts->size() < 4000) {
+            if (hasX1 && hasY1 && !txtBuf.empty() && radius > 0.0 && outTexts->size() < 4000) {
                 std::wstring wt = CleanDxfTextToWide(txtBuf);
                 if (!wt.empty()) {
-                    double th = (radius > 0.01) ? radius : 1.0;
-                    outTexts->push_back({ x1, y1, th, startDeg, col, std::move(wt) });
+                    outTexts->push_back({ x1, y1, radius, startDeg, col, std::move(wt) });
                 }
             }
         } else if (curType == "CIRCLE") {
             if (hasX1 && hasY1 && radius > 0.0) {
+                double cx = (extrZ < 0.0) ? -x1 : x1;
+                double cy = y1;
                 constexpr int N = 48;
-                double prevX = x1 + radius, prevY = y1;
+                double prevX = cx + radius, prevY = cy;
                 for (int i = 1; i <= N; ++i) {
                     double a = (2.0 * 3.14159265358979323846 * i) / N;
-                    double nx = x1 + radius * cos(a), ny = y1 + radius * sin(a);
+                    double nx = cx + radius * cos(a), ny = cy + radius * sin(a);
                     emit(prevX, prevY, nx, ny, col);
                     prevX = nx; prevY = ny;
                 }
             }
         } else if (curType == "ARC") {
             if (hasX1 && hasY1 && radius > 0.0) {
-                double a0 = startDeg * 3.14159265358979323846 / 180.0;
-                double a1 = endDeg   * 3.14159265358979323846 / 180.0;
-                while (a1 <= a0) a1 += 2.0 * 3.14159265358979323846;
+                constexpr double kPi = 3.14159265358979323846;
+                double cx = (extrZ < 0.0) ? -x1 : x1;
+                double cy = y1;
+                double a0 = startDeg * kPi / 180.0;
+                double a1 = endDeg   * kPi / 180.0;
+                if (extrZ < 0.0) {
+                    double t0 = kPi - a1;
+                    double t1 = kPi - a0;
+                    a0 = t0; a1 = t1;
+                }
+                while (a1 <= a0) a1 += 2.0 * kPi;
                 int steps = std::max(8, std::min(48, static_cast<int>((a1 - a0) * 10.0)));
-                double prevX = x1 + radius * cos(a0), prevY = y1 + radius * sin(a0);
+                double prevX = cx + radius * cos(a0), prevY = cy + radius * sin(a0);
                 for (int i = 1; i <= steps; ++i) {
                     double a = a0 + (a1 - a0) * i / steps;
-                    double nx = x1 + radius * cos(a), ny = y1 + radius * sin(a);
+                    double nx = cx + radius * cos(a), ny = cy + radius * sin(a);
                     emit(prevX, prevY, nx, ny, col);
                     prevX = nx; prevY = ny;
                 }
             }
         } else if (curType == "ELLIPSE") {
             if (hasX1 && hasY1 && (fabs(x2) > 0 || fabs(y2) > 0)) {
+                constexpr double kTwoPi = 2.0 * 3.14159265358979323846;
                 double majLen = sqrt(x2 * x2 + y2 * y2);
                 double rot = atan2(y2, x2);
                 double minLen = majLen * std::max(0.01, ratio);
-                constexpr int N = 40;
+                double e0 = ellStart, e1 = ellEnd;
+                while (e1 <= e0) e1 += kTwoPi;
+                if (e1 - e0 > kTwoPi) e1 = e0 + kTwoPi;
+                int steps = std::max(8, std::min(48, static_cast<int>(ceil((e1 - e0) * 10.0))));
+                double sgn = (extrZ < 0.0) ? -1.0 : 1.0;
                 double px = 0, py = 0;
-                for (int i = 0; i <= N; ++i) {
-                    double a = (2.0 * 3.14159265358979323846 * i) / N;
-                    double lx = majLen * cos(a), ly = minLen * sin(a);
+                for (int i = 0; i <= steps; ++i) {
+                    double a = e0 + (e1 - e0) * i / steps;
+                    double lx = majLen * cos(a), ly = minLen * sin(a) * sgn;
                     double nx = x1 + lx * cos(rot) - ly * sin(rot);
                     double ny = y1 + lx * sin(rot) + ly * cos(rot);
                     if (i > 0) emit(px, py, nx, ny, col);
@@ -5683,6 +5699,8 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
             txtBuf.clear();
             x1 = y1 = x2 = y2 = x3 = y3 = x4 = y4 = 0.0;
             radius = 0.0; startDeg = 0.0; endDeg = 360.0; ratio = 1.0;
+            ellStart = 0.0; ellEnd = 2.0 * 3.14159265358979323846;
+            extrZ = 1.0;
             sx = 1.0; sy = 1.0;
             colorAci = 7; flags = 0;
             hasX1 = hasY1 = hasX2 = hasY2 = false;
@@ -5725,8 +5743,11 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
             else if (code == 13) x4 = atof(valStr.c_str());
             else if (code == 23) y4 = atof(valStr.c_str());
             else if (code == 40) { if (curType == "ELLIPSE") ratio = atof(valStr.c_str()); else radius = atof(valStr.c_str()); }
+            else if (code == 41 && curType == "ELLIPSE") ellStart = atof(valStr.c_str());
+            else if (code == 42 && curType == "ELLIPSE") ellEnd = atof(valStr.c_str());
             else if (code == 50) startDeg = atof(valStr.c_str());
             else if (code == 51) endDeg = atof(valStr.c_str());
+            else if (code == 230) extrZ = atof(valStr.c_str());
             else if (code == 62) { colorAci = atoi(valStr.c_str()); if (curType == "POLYLINE") polyColor = AciToRgb(colorAci); }
             else if (code == 70) { flags = atoi(valStr.c_str()); if (curType == "POLYLINE") polyFlags = flags; }
         }
@@ -5964,7 +5985,8 @@ static HRESULT RenderDxfVectorRegionD2D(IStream *stm, int outW, int outH,
                     if (px < -100 || px > artW + 100 || py < -100 || py > artH + 100) continue;
                     float fpx = static_cast<float>(t.h * sy);
                     if (fpx < 3.5f) continue;
-                    if (fpx > 120.0f) fpx = 120.0f;
+                    float maxFpx = (normW > 0.4f) ? 28.0f : 96.0f;
+                    if (fpx > maxFpx) fpx = maxFpx;
                     float scaleF = fpx / 12.0f;
                     br->SetColor(D2D1::ColorF(
                         static_cast<float>((t.rgb >> 16) & 0xFF) / 255.0f,
