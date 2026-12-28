@@ -5513,7 +5513,7 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
         if (!isfinite(x1) || !isfinite(y1) || !isfinite(x2) || !isfinite(y2)) return;
         if (fabs(x1) > 1e12 || fabs(y1) > 1e12 || fabs(x2) > 1e12 || fabs(y2) > 1e12) return;
         if (trackBounds) {
-            if (dst.size() >= 900000) return;
+            if (dst.size() >= 2500000) return;
             expandPt(x1, y1);
             expandPt(x2, y2);
             if (outLayers && lid < outLayers->size()) (*outLayers)[lid].count++;
@@ -5582,7 +5582,7 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
             double ry2 = iy + bx * sn + by * cs;
             pushSegTo(dst, rx1, ry1, rx2, ry2, bs.rgb, trackBounds, insLid);
             if (++emitted >= perInsCap) break;
-            if (trackBounds && dst.size() >= 900000) break;
+            if (trackBounds && dst.size() >= 2500000) break;
         }
     };
 
@@ -5610,7 +5610,7 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
             if (hasX1 && hasY1 && !insName.empty()) {
                 if (trackBounds) {
                     // Defer block expansion until AFTER all top-level roads/buildings/arcs are parsed!
-                    if (pendingInserts.size() < 40000) {
+                    if (pendingInserts.size() < 80000) {
                         pendingInserts.push_back({ insName, x1, y1, sx, sy, startDeg, activeLayerId });
                     }
                 } else {
@@ -5618,7 +5618,7 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
                 }
             }
         } else if ((curType == "TEXT" || curType == "MTEXT") && trackBounds && outTexts) {
-            if (hasX1 && hasY1 && !txtBuf.empty() && radius > 0.0 && outTexts->size() < 4000) {
+            if (hasX1 && hasY1 && !txtBuf.empty() && radius > 0.0 && outTexts->size() < 10000) {
                 std::wstring wt = CleanDxfTextToWide(txtBuf);
                 if (!wt.empty()) {
                     if (outLayers && activeLayerId < outLayers->size()) (*outLayers)[activeLayerId].count++;
@@ -5797,8 +5797,8 @@ static bool ParseAsciiDxfSegments(const char *data, size_t len, std::vector<DxfS
     }
     // Expand deferred INSERT blocks SECOND so tree/symbol blocks NEVER starve direct masterplan geometry!
     for (const auto &pi : pendingInserts) {
-        if (segs.size() >= 900000) break;
-        emitBlockInsert(pi.name, pi.x, pi.y, pi.sx, pi.sy, pi.rot, segs, true, 160, pi.layerId);
+        if (segs.size() >= 2500000) break;
+        emitBlockInsert(pi.name, pi.x, pi.y, pi.sx, pi.sy, pi.rot, segs, true, 400, pi.layerId);
     }
     return !segs.empty() && maxX >= minX && maxY >= minY;
 }
